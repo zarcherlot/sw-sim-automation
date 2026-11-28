@@ -1,0 +1,30 @@
+{
+  "kind": "criterion",
+  "schema_version": 1,
+  "id": "free_tip_downward",
+  "case_id": "self_weight",
+  "metric": {
+    "quantity": "UY",
+    "region_ref": "free_end_face",
+    "frame": "model_global",
+    "aggregation": "max_downward",
+    "sampling": "nodal",
+    "unit": "mm"
+  },
+  "decision_basis": "point",
+  "limit": {
+    "op": "target",
+    "target": 0.05644642,
+    "absolute_tolerance": 0.000001,
+    "relative_tolerance": 0.005
+  },
+  "limit_source": "官方发布值 0.0022223 in。容差取本设计的软件回归参数，不用于工程许用值。",
+  "required_checks": [
+    "G0.metric_and_conditions_defined",
+    "G1.study_readback_matches",
+    "G2.mesh_and_solve_ok",
+    "G2.results_from_current_run",
+    "G2.reopened_value_matches",
+    "G3.direction_and_location_plausible"
+  ]
+}

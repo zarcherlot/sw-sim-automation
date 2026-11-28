@@ -1,0 +1,539 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SOLIDWORKS 静力学单指标验收契约 v1",
+  "description": "criterion 属于冻结的分析约定，verdict 由原生工具根据本次证据生成。输入单位、区间顺序、来源匹配及跨字段数值一致性由原生语义校验处理。",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/criterion"
+    },
+    {
+      "$ref": "#/$defs/verdict"
+    }
+  ],
+  "$defs": {
+    "criterion": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "criterion"
+        },
+        "schema_version": {
+          "const": 1
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "case_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "metric": {
+          "$ref": "#/$defs/metric"
+        },
+        "decision_basis": {
+          "enum": [
+            "point",
+            "band"
+          ]
+        },
+        "limit": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/limit"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limit_source": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "required_checks": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "pattern": "^G[0-3]\\.[a-z][a-z0-9_]*$"
+          },
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "kind",
+        "schema_version",
+        "id",
+        "case_id",
+        "metric",
+        "decision_basis",
+        "limit",
+        "limit_source",
+        "required_checks"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "limit": {
+                "type": "object"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "limit_source": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      ]
+    },
+    "verdict": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "verdict"
+        },
+        "schema_version": {
+          "const": 1
+        },
+        "contract_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "run_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "design_revision": {
+          "type": "string",
+          "minLength": 1
+        },
+        "case_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "criterion_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 1
+        },
+        "value": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "decision_interval": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "low": {
+                  "type": "number"
+                },
+                "high": {
+                  "type": "number"
+                },
+                "method": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "evidence_refs": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "uniqueItems": true,
+                  "minItems": 1
+                }
+              },
+              "required": [
+                "low",
+                "high",
+                "method",
+                "evidence_refs"
+              ]
+            }
+          ]
+        },
+        "validity": {
+          "enum": [
+            "valid",
+            "insufficient",
+            "invalid"
+          ]
+        },
+        "compliance": {
+          "enum": [
+            "met",
+            "unmet",
+            "indeterminate",
+            "not_evaluated",
+            "not_requested"
+          ]
+        },
+        "nominal_margin": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "nominal_gap": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "reason_code": {
+          "type": "string",
+          "minLength": 1
+        },
+        "suggested_action": {
+          "enum": [
+            "deliver",
+            "request_input",
+            "repair_model",
+            "recover_run",
+            "collect_evidence",
+            "refine_mesh",
+            "revise_design",
+            "audit_reference",
+            "stop_budget",
+            "stop_stalled"
+          ]
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/check"
+          },
+          "minItems": 1
+        },
+        "evidence_refs": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "kind",
+        "schema_version",
+        "contract_id",
+        "run_id",
+        "design_revision",
+        "case_id",
+        "criterion_id",
+        "unit",
+        "value",
+        "decision_interval",
+        "validity",
+        "compliance",
+        "nominal_margin",
+        "nominal_gap",
+        "reason_code",
+        "suggested_action",
+        "checks",
+        "evidence_refs"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "validity": {
+                "enum": [
+                  "invalid",
+                  "insufficient"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "compliance": {
+                "const": "not_evaluated"
+              },
+              "nominal_margin": {
+                "type": "null"
+              },
+              "nominal_gap": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "compliance": {
+                "enum": [
+                  "met",
+                  "unmet",
+                  "indeterminate"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "validity": {
+                "const": "valid"
+              },
+              "nominal_margin": {
+                "type": "number"
+              },
+              "nominal_gap": {
+                "type": "number",
+                "minimum": 0
+              },
+              "value": {
+                "type": "number"
+              },
+              "evidence_refs": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "uniqueItems": true,
+                "minItems": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "compliance": {
+                "const": "not_requested"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "validity": {
+                "const": "valid"
+              },
+              "nominal_margin": {
+                "type": "null"
+              },
+              "nominal_gap": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "metric": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "quantity": {
+          "enum": [
+            "UX",
+            "UY",
+            "UZ",
+            "URES",
+            "VON",
+            "RFX",
+            "RFY",
+            "RFZ",
+            "RFRES"
+          ]
+        },
+        "region_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "frame": {
+          "type": "string",
+          "minLength": 1
+        },
+        "aggregation": {
+          "enum": [
+            "min",
+            "max",
+            "max_downward",
+            "vector_sum_component",
+            "magnitude_of_vector_sum"
+          ]
+        },
+        "sampling": {
+          "enum": [
+            "nodal",
+            "nodal_averaged",
+            "elemental",
+            "support_reactions"
+          ]
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "quantity",
+        "region_ref",
+        "frame",
+        "aggregation",
+        "sampling",
+        "unit"
+      ]
+    },
+    "limit": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "op": {
+              "const": "upper"
+            },
+            "upper": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "op",
+            "upper"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "op": {
+              "const": "lower"
+            },
+            "lower": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "op",
+            "lower"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "op": {
+              "const": "range"
+            },
+            "lower": {
+              "type": "number"
+            },
+            "upper": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "op",
+            "lower",
+            "upper"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "op": {
+              "const": "target"
+            },
+            "target": {
+              "type": "number"
+            },
+            "absolute_tolerance": {
+              "type": "number",
+              "minimum": 0
+            },
+            "relative_tolerance": {
+              "type": "number",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "op",
+            "target",
+            "absolute_tolerance",
+            "relative_tolerance"
+          ]
+        }
+      ]
+    },
+    "check": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^G[0-3]\\.[a-z][a-z0-9_]*$"
+        },
+        "scope": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "enum": [
+            "pass",
+            "fail",
+            "unknown",
+            "not_applicable"
+          ]
+        },
+        "observed": {},
+        "expected": {},
+        "tolerance_source": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "evidence_refs": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "reason_code": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "id",
+        "scope",
+        "status",
+        "observed",
+        "expected",
+        "tolerance_source",
+        "evidence_refs",
+        "reason_code"
+      ]
+    }
+  }
+}

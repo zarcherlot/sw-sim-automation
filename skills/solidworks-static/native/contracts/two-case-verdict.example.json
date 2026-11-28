@@ -1,0 +1,47 @@
+{
+  "kind": "task_verdict",
+  "schema_version": 1,
+  "contract_id": "example_two_case_bracket",
+  "design_revision": "rib_3_0",
+  "overall": "some_unmet",
+  "task_state": "continue",
+  "coverage": {
+    "required": 4,
+    "decided": 1,
+    "pending": 3
+  },
+  "items": [
+    {
+      "case_id": "A",
+      "criterion_id": "max_downward",
+      "validity": "valid",
+      "compliance": "indeterminate",
+      "verdict_ref": "example/A/displacement"
+    },
+    {
+      "case_id": "A",
+      "criterion_id": "hole_von_mises",
+      "validity": "insufficient",
+      "compliance": "not_evaluated",
+      "verdict_ref": "example/A/stress"
+    },
+    {
+      "case_id": "B",
+      "criterion_id": "max_downward",
+      "validity": "valid",
+      "compliance": "unmet",
+      "verdict_ref": "example/B/displacement"
+    },
+    {
+      "case_id": "B",
+      "criterion_id": "hole_von_mises",
+      "validity": "insufficient",
+      "compliance": "not_evaluated",
+      "verdict_ref": "example/B/stress"
+    }
+  ],
+  "reason_code": "FAILED_CONSTRAINT_AND_OPEN_ITEMS",
+  "next_action": "collect_evidence",
+  "remaining_solves": 2,
+  "minimum_additional_solves": null
+}

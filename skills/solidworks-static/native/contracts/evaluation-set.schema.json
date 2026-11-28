@@ -1,0 +1,373 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SOLIDWORKS 静力学多工况评估请求与汇总 v1",
+  "description": "必需工况和指标取自 contract_id。输入清单是本次显式选用的运行。汇总保留每个必需项，包括尚缺运行的项。",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/request"
+    },
+    {
+      "$ref": "#/$defs/summary"
+    }
+  ],
+  "$defs": {
+    "request": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "evaluation_set"
+        },
+        "schema_version": {
+          "const": 1
+        },
+        "contract_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "design_revision": {
+          "type": "string",
+          "minLength": 1
+        },
+        "case_runs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "case_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "primary_run_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "supporting_run_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "case_id",
+              "primary_run_id",
+              "supporting_run_ids"
+            ]
+          }
+        }
+      },
+      "required": [
+        "kind",
+        "schema_version",
+        "contract_id",
+        "design_revision",
+        "case_runs"
+      ]
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "task_verdict"
+        },
+        "schema_version": {
+          "const": 1
+        },
+        "contract_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "design_revision": {
+          "type": "string",
+          "minLength": 1
+        },
+        "overall": {
+          "enum": [
+            "all_met",
+            "some_unmet",
+            "undetermined",
+            "not_requested"
+          ]
+        },
+        "task_state": {
+          "enum": [
+            "continue",
+            "complete",
+            "needs_input",
+            "stopped_budget",
+            "stopped_no_progress"
+          ]
+        },
+        "coverage": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "required": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "decided": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "pending": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "required",
+            "decided",
+            "pending"
+          ]
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "case_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "criterion_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "validity": {
+                "enum": [
+                  "valid",
+                  "insufficient",
+                  "invalid"
+                ]
+              },
+              "compliance": {
+                "enum": [
+                  "met",
+                  "unmet",
+                  "indeterminate",
+                  "not_evaluated",
+                  "not_requested"
+                ]
+              },
+              "verdict_ref": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "case_id",
+              "criterion_id",
+              "validity",
+              "compliance",
+              "verdict_ref"
+            ],
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "compliance": {
+                      "enum": [
+                        "met",
+                        "unmet",
+                        "indeterminate",
+                        "not_requested"
+                      ]
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "validity": {
+                      "const": "valid"
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "validity": {
+                      "enum": [
+                        "invalid",
+                        "insufficient"
+                      ]
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "compliance": {
+                      "const": "not_evaluated"
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "reason_code": {
+          "type": "string",
+          "minLength": 1
+        },
+        "next_action": {
+          "type": "string",
+          "minLength": 1
+        },
+        "remaining_solves": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "minimum_additional_solves": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      },
+      "required": [
+        "kind",
+        "schema_version",
+        "contract_id",
+        "design_revision",
+        "overall",
+        "task_state",
+        "coverage",
+        "items",
+        "reason_code",
+        "next_action",
+        "remaining_solves",
+        "minimum_additional_solves"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "overall": {
+                "const": "all_met"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "items": {
+                "minItems": 1,
+                "items": {
+                  "properties": {
+                    "compliance": {
+                      "const": "met"
+                    },
+                    "validity": {
+                      "const": "valid"
+                    }
+                  }
+                }
+              },
+              "coverage": {
+                "properties": {
+                  "pending": {
+                    "const": 0
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "overall": {
+                "const": "some_unmet"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "items": {
+                "contains": {
+                  "properties": {
+                    "compliance": {
+                      "const": "unmet"
+                    },
+                    "validity": {
+                      "const": "valid"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "overall": {
+                "const": "undetermined"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "items": {
+                "not": {
+                  "contains": {
+                    "properties": {
+                      "compliance": {
+                        "const": "unmet"
+                      },
+                      "validity": {
+                        "const": "valid"
+                      }
+                    }
+                  }
+                }
+              },
+              "coverage": {
+                "properties": {
+                  "pending": {
+                    "minimum": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "overall": {
+                "const": "not_requested"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "items": {
+                "minItems": 1,
+                "items": {
+                  "properties": {
+                    "compliance": {
+                      "const": "not_requested"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

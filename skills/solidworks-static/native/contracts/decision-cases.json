@@ -1,0 +1,675 @@
+{
+  "fixture_version": 1,
+  "description": "仅供离线验证的门禁输入投影。defaults 合并到每条用例后判定。band 是已具备方法依据的测试区间，除明确模拟损坏外成立。正式接口从运行清单加载证据。",
+  "evidence_cases": [
+    {
+      "id": "different-bound-face",
+      "method": "same_binding",
+      "input": {
+        "expected": [
+          "fixed_face",
+          "body-a",
+          34
+        ],
+        "actual": [
+          "loaded_face",
+          "body-a",
+          34
+        ]
+      },
+      "expect": {
+        "status": "fail",
+        "impact": "invalid"
+      }
+    },
+    {
+      "id": "prior-study-result",
+      "method": "same_provenance",
+      "input": {
+        "expected": [
+          "run-02",
+          "design-1",
+          "B"
+        ],
+        "actual": [
+          "run-01",
+          "design-1",
+          "A"
+        ]
+      },
+      "expect": {
+        "status": "fail",
+        "impact": "invalid"
+      }
+    },
+    {
+      "id": "force-ledger-balanced",
+      "method": "balance",
+      "input": {
+        "unit": "N",
+        "ledger_complete": true,
+        "applied": [
+          [
+            0,
+            -100,
+            0
+          ]
+        ],
+        "reaction": [
+          [
+            0,
+            99.7,
+            0
+          ]
+        ],
+        "absolute_tolerance": 0.5,
+        "relative_tolerance": 0.005
+      },
+      "expect": {
+        "status": "pass",
+        "impact": "none",
+        "residual": 0.3,
+        "tolerance": 0.5
+      }
+    },
+    {
+      "id": "force-ledger-exceeds-tolerance",
+      "method": "balance",
+      "input": {
+        "unit": "N",
+        "ledger_complete": true,
+        "applied": [
+          [
+            0,
+            -100,
+            0
+          ]
+        ],
+        "reaction": [
+          [
+            0,
+            98.2,
+            0
+          ]
+        ],
+        "absolute_tolerance": 0.5,
+        "relative_tolerance": 0.005
+      },
+      "expect": {
+        "status": "fail",
+        "impact": "invalid",
+        "residual": 1.8,
+        "tolerance": 0.5
+      }
+    },
+    {
+      "id": "reaction-set-incomplete",
+      "method": "balance",
+      "input": {
+        "unit": "N",
+        "ledger_complete": false,
+        "applied": [
+          [
+            0,
+            -100,
+            0
+          ]
+        ],
+        "reaction": [
+          [
+            0,
+            100,
+            0
+          ]
+        ],
+        "absolute_tolerance": 0.5,
+        "relative_tolerance": 0.005
+      },
+      "expect": {
+        "status": "unknown",
+        "impact": "insufficient"
+      }
+    },
+    {
+      "id": "residual-couple-about-fixed-origin",
+      "method": "balance",
+      "input": {
+        "unit": "N*mm",
+        "origin_mm": [
+          0,
+          0,
+          0
+        ],
+        "ledger_complete": true,
+        "applied": [
+          [
+            0,
+            0,
+            1000
+          ]
+        ],
+        "reaction": [
+          [
+            0,
+            0,
+            -990
+          ]
+        ],
+        "absolute_tolerance": 2,
+        "relative_tolerance": 0.005
+      },
+      "expect": {
+        "status": "fail",
+        "impact": "invalid",
+        "residual": 10,
+        "tolerance": 5
+      }
+    },
+    {
+      "id": "same-design-mesh-change-above-limit",
+      "method": "mesh_change",
+      "input": {
+        "unit": "mm",
+        "physical_keys": [
+          "d1:A:F:tip",
+          "d1:A:F:tip"
+        ],
+        "element_sizes_mm": [
+          3,
+          1.5
+        ],
+        "values": [
+          0.0998,
+          0.1004
+        ],
+        "absolute_tolerance": 0.0001,
+        "relative_tolerance": 0.005
+      },
+      "expect": {
+        "status": "fail",
+        "impact": "insufficient",
+        "change": 0.0006,
+        "tolerance": 0.000502
+      }
+    },
+    {
+      "id": "same-design-mesh-change-small",
+      "method": "mesh_change",
+      "input": {
+        "unit": "mm",
+        "physical_keys": [
+          "d1:A:F:tip",
+          "d1:A:F:tip"
+        ],
+        "element_sizes_mm": [
+          3,
+          1.5
+        ],
+        "values": [
+          0.1003,
+          0.1004
+        ],
+        "absolute_tolerance": 0.0001,
+        "relative_tolerance": 0.005
+      },
+      "expect": {
+        "status": "pass",
+        "impact": "none",
+        "change": 0.0001,
+        "tolerance": 0.000502
+      }
+    },
+    {
+      "id": "previous-design-not-a-mesh-level",
+      "method": "mesh_change",
+      "input": {
+        "unit": "mm",
+        "physical_keys": [
+          "d1:A:F:tip",
+          "d2:A:F:tip"
+        ],
+        "element_sizes_mm": [
+          3,
+          1.5
+        ],
+        "values": [
+          0.1003,
+          0.1004
+        ],
+        "absolute_tolerance": 0.0001,
+        "relative_tolerance": 0.005
+      },
+      "expect": {
+        "status": "unknown",
+        "impact": "insufficient"
+      }
+    }
+  ],
+  "defaults": {
+    "intent": "assess",
+    "upstream_validity": "valid",
+    "basis": "band",
+    "remaining_solves": 2,
+    "design_allowed": false,
+    "dominant_uncertainty": "mesh",
+    "stalled": false,
+    "unit": "mm"
+  },
+  "cases": [
+    {
+      "id": "software-reference-magnitude",
+      "intent": "benchmark",
+      "basis": "point",
+      "limit": {
+        "op": "target",
+        "target": 0.05644642,
+        "absolute_tolerance": 0.000001,
+        "relative_tolerance": 0.005
+      },
+      "value": 0.056447001,
+      "band": null,
+      "expect": {
+        "validity": "valid",
+        "compliance": "met",
+        "action": "deliver",
+        "nominal_margin": 0.0002816511,
+        "nominal_gap": 0
+      }
+    },
+    {
+      "id": "signed-uy-is-not-positive-magnitude",
+      "intent": "benchmark",
+      "basis": "point",
+      "limit": {
+        "op": "target",
+        "target": 0.05644642,
+        "absolute_tolerance": 0.000001,
+        "relative_tolerance": 0.005
+      },
+      "value": -0.056447001,
+      "band": null,
+      "expect": {
+        "validity": "valid",
+        "compliance": "unmet",
+        "action": "audit_reference",
+        "nominal_margin": -0.1126111889,
+        "nominal_gap": 0.1126111889
+      }
+    },
+    {
+      "id": "upper-bound-inclusive",
+      "limit": {
+        "op": "upper",
+        "upper": 0.1
+      },
+      "value": 0.0995,
+      "band": [
+        0.099,
+        0.1
+      ],
+      "expect": {
+        "validity": "valid",
+        "compliance": "met",
+        "action": "deliver",
+        "nominal_margin": 0.0005,
+        "nominal_gap": 0
+      }
+    },
+    {
+      "id": "round-1-nominally-under-but-crosses",
+      "intent": "improve",
+      "design_allowed": true,
+      "limit": {
+        "op": "upper",
+        "upper": 0.1
+      },
+      "value": 0.0998,
+      "band": [
+        0.0988,
+        0.1008
+      ],
+      "expect": {
+        "validity": "valid",
+        "compliance": "indeterminate",
+        "action": "refine_mesh",
+        "nominal_margin": 0.0002,
+        "nominal_gap": 0
+      }
+    },
+    {
+      "id": "round-2-assessment-complete-over-limit",
+      "limit": {
+        "op": "upper",
+        "upper": 0.1
+      },
+      "value": 0.1004,
+      "band": [
+        0.1002,
+        0.1006
+      ],
+      "expect": {
+        "validity": "valid",
+        "compliance": "unmet",
+        "action": "deliver",
+        "nominal_margin": -0.0004,
+        "nominal_gap": 0.0004
+      }
+    },
+    {
+      "id": "round-2-improvement-authorized",
+      "intent": "improve",
+      "design_allowed": true,
+      "limit": {
+        "op": "upper",
+        "upper": 0.1
+      },
+      "value": 0.1004,
+      "band": [
+        0.1002,
+        0.1006
+      ],
+      "expect": {
+        "validity": "valid",
+        "compliance": "unmet",
+        "action": "revise_design",
+        "nominal_margin": -0.0004,
+        "nominal_gap": 0.0004
+      }
+    },
+    {
+      "id": "round-3-new-design-meets",
+      "intent": "improve",
+      "design_allowed": true,
+      "limit": {
+        "op": "upper",
+        "upper": 0.1
+      },
+      "value": 0.096,
+      "band": [
+        0.0956,
+        0.0964
+      ],
+      "expect": {
+        "validity": "valid",
+        "compliance": "met",
+        "action": "deliver",
+        "nominal_margin": 0.004,
+        "nominal_gap": 0
+      }
+    },
+    {
+      "id": "missing-authorization-on-improvement",
+      "intent": "improve",
+      "limit": {
+        "op": "upper",
+        "upper": 0.1
+      },
+      "value": 0.1004,
+      "band": [
+        0.1002,
+        0.1006
+      ],
+      "expect": {
+        "validity": "valid",
+        "compliance": "unmet",
+        "action": "request_input",
+        "nominal_margin": -0.0004,
+        "nominal_gap": 0.0004
+      }
+    },
+    {
+      "id": "untrustworthy-study-has-good-number",
+      "upstream_validity": "invalid",
+      "reason": "MODEL_MISMATCH",
+      "limit": {
+        "op": "upper",
+        "upper": 0.1
+      },
+      "value": 0.091,
+      "band": [
+        0.09,
+        0.092
+      ],
+      "expect": {
+        "validity": "invalid",
+        "compliance": "not_evaluated",
+        "action": "repair_model",
+        "nominal_margin": null,
+        "nominal_gap": null
+      }
+    },
+    {
+      "id": "stale-results-cannot-pass",
+      "upstream_validity": "invalid",
+      "reason": "STALE_RESULT",
+      "limit": {
+        "op": "upper",
+        "upper": 0.1
+      },
+      "value": 0.09,
+      "band": [
+        0.08,
+        0.095
+      ],
+      "expect": {
+        "validity": "invalid",
+        "compliance": "not_evaluated",
+        "action": "recover_run",
+        "nominal_margin": null,
+        "nominal_gap": null
+      }
+    },
+    {
+      "id": "missing-reaction-evidence",
+      "upstream_validity": "insufficient",
+      "reason": "EVIDENCE_MISSING",
+      "limit": {
+        "op": "upper",
+        "upper": 0.1
+      },
+      "value": 0.08,
+      "band": [
+        0.079,
+        0.081
+      ],
+      "expect": {
+        "validity": "insufficient",
+        "compliance": "not_evaluated",
+        "action": "collect_evidence",
+        "nominal_margin": null,
+        "nominal_gap": null
+      }
+    },
+    {
+      "id": "required-band-missing",
+      "limit": {
+        "op": "upper",
+        "upper": 0.1
+      },
+      "value": 0.09,
+      "band": null,
+      "expect": {
+        "validity": "insufficient",
+        "compliance": "not_evaluated",
+        "action": "collect_evidence",
+        "nominal_margin": null,
+        "nominal_gap": null
+      }
+    },
+    {
+      "id": "malformed-evidence-band",
+      "limit": {
+        "op": "upper",
+        "upper": 0.1
+      },
+      "value": 0.099,
+      "band": [
+        0.102,
+        0.096
+      ],
+      "expect": {
+        "validity": "invalid",
+        "compliance": "not_evaluated",
+        "action": "collect_evidence",
+        "nominal_margin": null,
+        "nominal_gap": null
+      }
+    },
+    {
+      "id": "lower-limit-exceeded-in-wrong-direction",
+      "unit": "1",
+      "limit": {
+        "op": "lower",
+        "lower": 1.5
+      },
+      "value": 1.46,
+      "band": [
+        1.45,
+        1.47
+      ],
+      "expect": {
+        "validity": "valid",
+        "compliance": "unmet",
+        "action": "deliver",
+        "nominal_margin": -0.04,
+        "nominal_gap": 0.04
+      }
+    },
+    {
+      "id": "interval-spans-both-range-limits",
+      "limit": {
+        "op": "range",
+        "lower": -0.1,
+        "upper": 0.1
+      },
+      "value": 0,
+      "band": [
+        -0.11,
+        0.11
+      ],
+      "expect": {
+        "validity": "valid",
+        "compliance": "indeterminate",
+        "action": "refine_mesh",
+        "nominal_margin": 0.1,
+        "nominal_gap": 0
+      }
+    },
+    {
+      "id": "range-touches-boundary-from-outside",
+      "limit": {
+        "op": "range",
+        "lower": -0.1,
+        "upper": 0.1
+      },
+      "value": 0.102,
+      "band": [
+        0.1,
+        0.104
+      ],
+      "expect": {
+        "validity": "valid",
+        "compliance": "indeterminate",
+        "action": "refine_mesh",
+        "nominal_margin": -0.002,
+        "nominal_gap": 0.002
+      }
+    },
+    {
+      "id": "zero-reference-uses-absolute-tolerance",
+      "basis": "point",
+      "limit": {
+        "op": "target",
+        "target": 0,
+        "absolute_tolerance": 0.002,
+        "relative_tolerance": 0.01
+      },
+      "value": 0.001,
+      "band": null,
+      "expect": {
+        "validity": "valid",
+        "compliance": "met",
+        "action": "deliver",
+        "nominal_margin": 0.001,
+        "nominal_gap": 0
+      }
+    },
+    {
+      "id": "observable-only-no-limit",
+      "intent": "characterize",
+      "basis": "point",
+      "limit": null,
+      "value": 0.056447,
+      "band": null,
+      "expect": {
+        "validity": "valid",
+        "compliance": "not_requested",
+        "action": "deliver",
+        "nominal_margin": null,
+        "nominal_gap": null
+      }
+    },
+    {
+      "id": "budget-does-not-manufacture-a-pass",
+      "intent": "improve",
+      "design_allowed": true,
+      "remaining_solves": 0,
+      "limit": {
+        "op": "upper",
+        "upper": 0.1
+      },
+      "value": 0.1004,
+      "band": [
+        0.1002,
+        0.1006
+      ],
+      "expect": {
+        "validity": "valid",
+        "compliance": "unmet",
+        "action": "stop_budget",
+        "nominal_margin": -0.0004,
+        "nominal_gap": 0.0004
+      }
+    },
+    {
+      "id": "no-progress-refinement",
+      "stalled": true,
+      "limit": {
+        "op": "upper",
+        "upper": 0.1
+      },
+      "value": 0.0998,
+      "band": [
+        0.0988,
+        0.1008
+      ],
+      "expect": {
+        "validity": "valid",
+        "compliance": "indeterminate",
+        "action": "stop_stalled",
+        "nominal_margin": 0.0002,
+        "nominal_gap": 0
+      }
+    },
+    {
+      "id": "uncertain-physical-load",
+      "dominant_uncertainty": "load",
+      "limit": {
+        "op": "upper",
+        "upper": 0.1
+      },
+      "value": 0.0998,
+      "band": [
+        0.097,
+        0.103
+      ],
+      "expect": {
+        "validity": "valid",
+        "compliance": "indeterminate",
+        "action": "request_input",
+        "nominal_margin": 0.0002,
+        "nominal_gap": 0
+      }
+    }
+  ]
+}
