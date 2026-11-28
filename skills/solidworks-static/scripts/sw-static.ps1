@@ -1,31 +1,74 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('inspect','solve')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('inspect','solve','plan','check','seal','verify')][string]$Action,
     [Parameter(Mandatory)][string]$InputFile,
-    [Parameter(Mandatory)][string]$OutputDirectory
+    [string]$OutputDirectory,
+    [string]$OutputFile,
+    [string]$RunDirectory,
+    [string]$InspectionFile,
+    [string]$InputsFile,
+    [string]$ExpectedSha256
 )
 $ErrorActionPreference = 'Stop'
-$inputPath = (Resolve-Path -LiteralPath $InputFile).ProviderPath
-$outputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
-if (Test-Path -LiteralPath $outputPath) { throw "Choose a new output directory: $outputPath" }
-$clsid = (Get-ItemProperty 'Registry::HKEY_CLASSES_ROOT\SldWorks.Application\CLSID').'(default)'
-$server = (Get-ItemProperty "Registry::HKEY_CLASSES_ROOT\CLSID\$clsid\LocalServer32").'(default)'
-$match = [regex]::Match($server, '(?i)^\s*"?([^"]+?\.exe)')
-if (-not $match.Success) { throw 'Cannot locate the registered SOLIDWORKS executable.' }
-$api = Join-Path (Split-Path $match.Groups[1].Value) 'api\redist'
-$source = Join-Path (Split-Path $PSScriptRoot) 'native\StaticRunner.cs'
-$compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-$cache = Join-Path (Split-Path $outputPath) ('.sw-runtime-' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $cache -Force | Out-Null
-$refs = foreach ($assembly in 'sldworks','cosworks') {
-    $name = "SolidWorks.Interop.$assembly.dll"
-    $reference = Join-Path $api $name
-    if (-not (Test-Path -LiteralPath $reference)) { throw "Missing SOLIDWORKS API assembly $reference" }
-    Copy-Item -LiteralPath $reference -Destination $cache
-    '/reference:' + (Join-Path $cache $name)
+function FullPath([string]$PathValue) {
+    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PathValue)
 }
-$exe = Join-Path $cache 'sw-static.exe'
-& $compiler /nologo /platform:x64 /target:exe /reference:System.Web.Extensions.dll @refs "/out:$exe" $source
-if ($LASTEXITCODE -ne 0) { throw 'Native adapter compilation failed.' }
-& $exe $Action $inputPath $outputPath
-exit $LASTEXITCODE
+$inputPath = (Resolve-Path -LiteralPath $InputFile).ProviderPath
+$outputPath = '-'
+if ($Action -in 'inspect','solve','plan') {
+    if (!$OutputDirectory) { throw "$Action requires -OutputDirectory" }
+    $outputPath = FullPath $OutputDirectory
+} elseif ($Action -eq 'seal') {
+    if (!$OutputFile) { throw 'seal requires -OutputFile' }
+    $outputPath = FullPath $OutputFile
+}
+if ($outputPath -ne '-' -and (Test-Path -LiteralPath $outputPath)) { throw "Choose a new output path: $outputPath" }
+$online = $Action -in 'inspect','solve'
+if ($Action -in 'verify','seal' -and !$InputsFile) { throw "$Action requires -InputsFile with the approved inputs" }
+if ($Action -eq 'verify' -and (!$RunDirectory -or !$ExpectedSha256)) { throw 'verify requires -RunDirectory and -ExpectedSha256' }
+if ($Action -eq 'plan' -and !$InspectionFile) { throw 'plan requires -InspectionFile' }
+$runPath = '-'
+if ($RunDirectory) { $runPath = FullPath $RunDirectory }
+elseif ($Action -in 'seal','check') { $runPath = Split-Path (Split-Path $inputPath) }
+$inspectionPath = '-'
+if ($InspectionFile) { $inspectionPath = FullPath $InspectionFile }
+elseif ($Action -eq 'seal') { $inspectionPath = Join-Path $runPath 'inspection/inspection.json' }
+$listPath = if ($InputsFile) { (Resolve-Path -LiteralPath $InputsFile).ProviderPath } else { '-' }
+if (!$ExpectedSha256) { $ExpectedSha256 = '-' }
+
+$native = Join-Path (Split-Path $PSScriptRoot) 'native'
+$compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+$buildParent = if ($online) { Split-Path $outputPath } else { [IO.Path]::GetTempPath() }
+$build = Join-Path $buildParent ('.sw-runtime-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $build -Force | Out-Null
+$exe = Join-Path $build 'sw-static.exe'
+$references = @('/reference:System.Web.Extensions.dll')
+$sources = @(Join-Path $native 'StudyData.cs')
+try {
+    if ($online) {
+        $clsid = (Get-ItemProperty 'Registry::HKEY_CLASSES_ROOT\SldWorks.Application\CLSID').'(default)'
+        $server = (Get-ItemProperty "Registry::HKEY_CLASSES_ROOT\CLSID\$clsid\LocalServer32").'(default)'
+        $match = [regex]::Match($server, '(?i)^\s*"?([^"]+?\.exe)')
+        if (!$match.Success) { throw 'Cannot locate the registered SOLIDWORKS executable.' }
+        $api = Join-Path (Split-Path $match.Groups[1].Value) 'api\redist'
+        foreach ($assembly in 'sldworks','cosworks') {
+            $name = "SolidWorks.Interop.$assembly.dll"
+            Copy-Item -LiteralPath (Join-Path $api $name) -Destination $build
+            $references += '/reference:' + (Join-Path $build $name)
+        }
+        $sources += Join-Path $native 'StaticRunner.cs'
+    } else {
+        foreach ($name in 'RunEvidence.cs','Plan.cs','OfflineRunner.cs') { $sources += Join-Path $native $name }
+    }
+    & $compiler /nologo /platform:x64 /target:exe @references "/out:$exe" @sources
+    if ($LASTEXITCODE -ne 0) { throw 'Native adapter compilation failed.' }
+    if ($online) { & $exe $Action $inputPath $outputPath }
+    else { & $exe $Action $inputPath $outputPath $runPath $inspectionPath $listPath $ExpectedSha256 }
+    $code = $LASTEXITCODE
+} finally {
+    if (!$online) {
+        [IO.File]::Delete($exe)
+        [IO.Directory]::Delete($build)
+    }
+}
+exit $code

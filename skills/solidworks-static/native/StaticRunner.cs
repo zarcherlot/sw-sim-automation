@@ -4,86 +4,17 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
-using System.Text;
 using System.Threading;
-using System.Web.Script.Serialization;
 using SolidWorks.Interop.sldworks;
 using SolidWorks.Interop.cosworks;
 
-public class FaceRule { public string axis, side; }
-public class MaterialInput { public string name; public double young_pa, poisson, density_kg_m3; }
-public class Request {
-    public string model, configuration, component, extreme;
-    public FaceRule fixed_face, response_face;
-    public MaterialInput material;
-    public double[] gravity_m_s2, mesh_mm;
-    public double mesh_rel_tol, balance_rel_tol;
-}
-public class Measurement {
-    public int node, face_nodes;
-    public double value_mm;
-    public double[] node_xyz_m, reaction_N;
-}
-public class Level {
-    public string study, model, cwr, cwr_sha256;
-    public double element_size_mm, volume_m3, force_residual_ratio;
-    public int nodes, elements, solver_code, mesh_quality;
-    public bool large_displacement, soft_spring, inertial_relief;
-    public double[] fixed_box_m, response_box_m, body_force_N, gravity_m_s2;
-    public double fixed_area_m2, response_area_m2;
-    public MaterialInput material_readback;
-    public Measurement live, reopened;
-}
-public class StaticRunner {
-    static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+public partial class StaticRunner {
     static ISldWorks sw;
     static ICosmosWorks sim;
-    static void Require(bool ok, string msg) { if (!ok) throw new InvalidOperationException(msg); }
     static void Check(int error, string stage) { Require(error == 0, stage + " returned " + error); }
-    static bool Finite(double x) { return !double.IsNaN(x) && !double.IsInfinity(x); }
-    static double Norm(double[] v) { return Math.Sqrt(v.Sum(x => x*x)); }
     static double[] Numbers(object a) {
         Require(a is Array, "Simulation returned no numerical array.");
         return ((Array)a).Cast<object>().Select(Convert.ToDouble).ToArray();
-    }
-    static string Hash(string path) {
-        using (var h = SHA256.Create())
-        using (var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-            return BitConverter.ToString(h.ComputeHash(f)).Replace("-", "").ToLowerInvariant();
-    }
-    static void Write(string path, object data) {
-        string stage = path + ".tmp";
-        File.WriteAllText(stage, Json.Serialize(data), new UTF8Encoding(false));
-        File.Move(stage, path);
-    }
-    static int Axis(string name) {
-        int i = Array.IndexOf(new[]{"X","Y","Z"}, name);
-        Require(i >= 0, "Axis must be X, Y or Z."); return i;
-    }
-    static void Validate(Request r) {
-        Require(r != null && r.material != null, "Missing material.");
-        Require(File.Exists(r.model) && string.Equals(Path.GetExtension(r.model), ".sldprt", StringComparison.OrdinalIgnoreCase), "Expected a part file.");
-        var m = r.material;
-        Require(!string.IsNullOrWhiteSpace(m.name) && Finite(m.young_pa) && m.young_pa > 0 && m.poisson > -1 && m.poisson < 0.5 && Finite(m.density_kg_m3) && m.density_kg_m3 > 0, "Invalid isotropic material.");
-        foreach (var rule in new[]{r.fixed_face,r.response_face}) {
-            Require(rule != null && (rule.side == "min" || rule.side == "max"), "Each face requires an axis and min/max side."); Axis(rule.axis);
-        }
-        Axis(r.component);
-        Require(r.extreme == "min" || r.extreme == "max", "Specify signed min/max.");
-        Require(r.gravity_m_s2 != null && r.gravity_m_s2.Length == 3 && r.gravity_m_s2.All(Finite) && Norm(r.gravity_m_s2) > 0, "Invalid acceleration.");
-        Require(r.mesh_mm != null && r.mesh_mm.Length >= 2 && r.mesh_mm.All(x => Finite(x) && x > 0), "At least two positive mesh sizes required.");
-        for (int i=1;i<r.mesh_mm.Length;i++) Require(r.mesh_mm[i]<r.mesh_mm[i-1], "Mesh sizes must strictly decrease.");
-        Require(Finite(r.mesh_rel_tol) && r.mesh_rel_tol>0 && Finite(r.balance_rel_tol) && r.balance_rel_tol>0, "Numerical tolerances required.");
-    }
-    static void Keys(object value,string allowed) {
-        var fields=value as Dictionary<string,object>;
-        Require(fields!=null,"Expected a JSON object.");
-        var names=allowed.Split(' ');
-        var unknown=fields.Keys.Except(names).ToArray();
-        Require(unknown.Length==0,"Unsupported field(s): "+string.Join(",",unknown));
-        var missing=names.Except(new[]{"configuration"}).Except(fields.Keys).ToArray();
-        Require(missing.Length==0,"Missing field(s): "+string.Join(",",missing));
     }
     static IModelDoc2 OpenPart(string path, bool readOnly, out bool owned) {
         path = Path.GetFullPath(path);
@@ -102,13 +33,16 @@ public class StaticRunner {
         return bodies==null ? new IBody2[0] : bodies.Cast<IBody2>().ToArray();
     }
     static IFace2[] Faces(IBody2 b) { return ((Array)b.GetFaces()).Cast<IFace2>().ToArray(); }
-    static IFace2 Resolve(IBody2 body, FaceRule rule) {
-        int a=Axis(rule.axis);
-        double sign=rule.side=="max" ? 1 : -1;
-        var dir=new double[3]; dir[a]=sign;
+    static double ExtremeCoordinate(IBody2 body,int axis,int sign) {
+        var dir=new double[3]; dir[axis]=sign;
         double x,y,z;
         Require(body.GetExtremePoint(dir[0],dir[1],dir[2],out x,out y,out z), "Body extent unavailable.");
-        double coordinate=new[]{x,y,z}[a];
+        return new[]{x,y,z}[axis];
+    }
+    static IFace2 Resolve(IBody2 body, FaceRule rule) {
+        int a=Axis(rule.axis);
+        int sign=rule.side=="max" ? 1 : -1;
+        double coordinate=ExtremeCoordinate(body,a,sign);
         var matches=Faces(body).Where(f=>{
             if (!f.IGetSurface().IsPlane()) return false;
             double[] n=Numbers(f.Normal), p=Numbers(f.IGetSurface().PlaneParams);
@@ -198,10 +132,12 @@ public class StaticRunner {
         Require(supports.Count==fixedIds.Count && value.reaction_N.All(Finite), "Incomplete reaction field.");
         return value;
     }
-    static Level SolveLevel(Request r,string directory,double size) {
+    static Level SolveLevel(Request r,string directory,double size,string inputHash,string requestHash) {
         Directory.CreateDirectory(directory);
         var row=new Level {element_size_mm=size,study="Static",model=Path.Combine(directory,"work_"+Guid.NewGuid().ToString("N").Substring(0,12)+".sldprt")};
         File.Copy(r.model,row.model);
+        row.input_sha256=Hash(row.model); row.request_sha256=requestHash;
+        Require(row.input_sha256==inputHash,"Input changed before this level.");
         File.SetAttributes(row.model,FileAttributes.Normal);
         bool owned;
         var doc=OpenPart(row.model,false,out owned);
@@ -228,7 +164,7 @@ public class StaticRunner {
             options.ResultFolder=directory;
             row.material_readback=Material(study,r.material);
             row.gravity_m_s2=Bind(study,doc,fixedFace,r.gravity_m_s2);
-            row.body_force_N=row.gravity_m_s2.Select(v=>v*row.volume_m3*row.material_readback.density_kg_m3).ToArray();
+            row.body_force_N=BodyForce(row);
             var mesh=study.Mesh; mesh.MesherType=0; mesh.Quality=1;
             Check(study.CreateMesh(0,size,size*0.05),"Mesh");
             row.mesh_quality=mesh.Quality; row.nodes=mesh.NodeCount; row.elements=mesh.ElementCount;
@@ -236,7 +172,7 @@ public class StaticRunner {
             Console.Error.WriteLine("Solving "+size+" mm, "+row.elements+" elements");
             row.solver_code=study.RunAnalysis(); Check(row.solver_code,"Native solver");
             row.live=Read(study,fixedFace,probe,r);
-            row.force_residual_ratio=Norm(row.live.reaction_N.Zip(row.body_force_N,(a,f)=>a+f).ToArray())/Norm(row.body_force_N);
+            row.force_residual_ratio=ForceRatio(row.live.reaction_N,row.body_force_N);
             e=0; Require(doc.Save3(1,ref e,ref w) && e==0,"Saving study failed "+e);
         } finally { if(owned) sw.CloseDoc(doc.GetTitle()); }
         var files=Directory.GetFiles(directory,"*.cwr",SearchOption.AllDirectories);
@@ -248,8 +184,9 @@ public class StaticRunner {
             var st=sm.GetStudy(0); Require(st.Name==row.study,"Saved study name mismatch.");
             var b=Bodies(doc).Single();
             row.reopened=Read(st,Resolve(b,r.fixed_face),Resolve(b,r.response_face),r);
-            Require(row.live.value_mm==row.reopened.value_mm && row.live.node==row.reopened.node && row.live.reaction_N.SequenceEqual(row.reopened.reaction_N),"Reopened result differs.");
+            CheckReopened(row,directory);
         } finally { if(owned) sw.CloseDoc(doc.GetTitle()); }
+        row.model_sha256=Hash(row.model);
         Write(Path.Combine(directory,"level.json"),row); return row;
     }
     static void Inspect(string file,string directory) {
@@ -260,7 +197,10 @@ public class StaticRunner {
                 configurations=((Array)doc.GetConfigurationNames()).Cast<string>().ToArray(),
                 studies=Enumerable.Range(0,sm.StudyCount).Select(i=>sm.GetStudy(i).Name).ToArray(),
                 bodies=bodies.Select(b=>new{volume_m3=Numbers(b.GetMassProperties(1))[3],box_m=Numbers(b.GetBodyBox()),
-                    faces=Faces(b).Select(f=>new{area_m2=f.GetArea(),box_m=Numbers(f.GetBox()),planar=f.IGetSurface().IsPlane(),normal=f.IGetSurface().IsPlane()?Numbers(f.Normal):null}).ToArray()}).ToArray()};
+                    extents_m=Enumerable.Range(0,6).Select(i=>ExtremeCoordinate(b,i%3,i<3?-1:1)).ToArray(),
+                    faces=Faces(b).Select(f=>new{area_m2=f.GetArea(),box_m=Numbers(f.GetBox()),planar=f.IGetSurface().IsPlane(),
+                        plane_point_m=f.IGetSurface().IsPlane()?Numbers(f.IGetSurface().PlaneParams).Skip(3).Take(3).ToArray():null,
+                        normal=f.IGetSurface().IsPlane()?Numbers(f.Normal):null}).ToArray()}).ToArray()};
             Write(Path.Combine(directory,"inspection.json"),result); Console.WriteLine(Json.Serialize(result));
         } finally { if(owned) sw.CloseDoc(doc.GetTitle()); }
     }
@@ -281,28 +221,21 @@ public class StaticRunner {
             if(args[0]=="inspect") {Inspect(path,dir);return 0;}
             Require(args[0]=="solve","Unknown operation.");
             string frozen=Path.Combine(dir,"request.json"); File.Copy(path,frozen);
-            string raw=File.ReadAllText(frozen); var fields=(Dictionary<string,object>)Json.DeserializeObject(raw);
-            Keys(fields,"model configuration material fixed_face response_face gravity_m_s2 component extreme mesh_mm mesh_rel_tol balance_rel_tol");
-            foreach(var key in new[]{"fixed_face","response_face"}) Keys(fields[key],"axis side");
-            Keys(fields["material"],"name young_pa poisson density_kg_m3");
-            var r=Json.Deserialize<Request>(raw); Validate(r); string modelHash=Hash(r.model);
-            var levels=new List<Level>(); double? change=null; bool ok=false;
+            var r=ReadRequest(ReadObject(frozen));
+            string modelHash=Hash(r.model), requestHash=Hash(frozen);
+            string provenanceHash=FreezeProvenance(path,dir,requestHash,r.model,modelHash);
+            var levels=new List<Level>();
+            GateResult gates=null;
             foreach(var size in r.mesh_mm) {
-                var row=SolveLevel(r,Path.Combine(dir,"level-"+(levels.Count+1)),size);
-                if(levels.Count>0) {
-                    var previous=levels.Last();
-                    if(row.nodes>previous.nodes && row.elements>previous.elements && row.live.value_mm!=0)
-                        change=Math.Abs(row.live.value_mm-previous.live.value_mm)/Math.Abs(row.live.value_mm);
-                    else change=null;
-                    ok=change.HasValue && change<=r.mesh_rel_tol && row.force_residual_ratio<=r.balance_rel_tol && previous.force_residual_ratio<=r.balance_rel_tol;
-                }
-                levels.Add(row); if(ok) break;
+                levels.Add(SolveLevel(r,Path.Combine(dir,"level-"+(levels.Count+1)),size,modelHash,requestHash));
+                gates=Replay(r,levels);
+                if(gates.valid) break;
             }
             Require(Hash(r.model)==modelHash,"Source model changed during run.");
-            var summary=new{input_sha256=modelHash,request_sha256=Hash(frozen),configuration=r.configuration ?? "sole configuration",component=r.component,extreme=r.extreme,unit="mm",
-                mesh_relative_change=change,mesh_relative_tolerance=r.mesh_rel_tol,balance_relative_tolerance=r.balance_rel_tol,valid=ok,
+            var summary=new{schema_version=2,provenance_sha256=provenanceHash,input_sha256=modelHash,request_sha256=requestHash,configuration=r.configuration ?? "sole configuration",component=r.component,extreme=r.extreme,unit="mm",
+                mesh_relative_change=gates.mesh_relative_change,mesh_relative_tolerance=r.mesh_rel_tol,balance_relative_tolerance=r.balance_rel_tol,valid=gates.valid,stop_reason=gates.stop_reason,
                 engineering_requirement="not_specified",levels=levels.ToArray()};
-            Write(Path.Combine(dir,"summary.json"),summary); Console.WriteLine(Json.Serialize(summary)); return ok?0:3;
+            Write(Path.Combine(dir,"summary.json"),summary); Console.WriteLine(Json.Serialize(summary)); return gates.valid?0:3;
         } catch(Exception e) {Console.Error.WriteLine(e.ToString());return 2;}
         finally { if(locked) mutex.ReleaseMutex(); if(mutex!=null) mutex.Dispose(); }
     }

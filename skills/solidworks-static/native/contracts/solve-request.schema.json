@@ -1,0 +1,128 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Native single-solid solve request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "model",
+    "material",
+    "fixed_face",
+    "response_face",
+    "gravity_m_s2",
+    "component",
+    "extreme",
+    "mesh_mm",
+    "mesh_rel_tol",
+    "balance_rel_tol"
+  ],
+  "properties": {
+    "model": {
+      "type": "string",
+      "minLength": 1
+    },
+    "configuration": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "material": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "young_pa",
+        "poisson",
+        "density_kg_m3"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "young_pa": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "poisson": {
+          "type": "number",
+          "exclusiveMinimum": -1,
+          "exclusiveMaximum": 0.5
+        },
+        "density_kg_m3": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      }
+    },
+    "fixed_face": {
+      "$ref": "#/$defs/face"
+    },
+    "response_face": {
+      "$ref": "#/$defs/face"
+    },
+    "gravity_m_s2": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": {
+        "type": "number"
+      }
+    },
+    "component": {
+      "enum": [
+        "X",
+        "Y",
+        "Z"
+      ]
+    },
+    "extreme": {
+      "enum": [
+        "min",
+        "max"
+      ]
+    },
+    "mesh_mm": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "number",
+        "exclusiveMinimum": 0
+      },
+      "description": "Strictly decreasing nominal element sizes, mm."
+    },
+    "mesh_rel_tol": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "balance_rel_tol": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    }
+  },
+  "$defs": {
+    "face": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "axis",
+        "side"
+      ],
+      "properties": {
+        "axis": {
+          "enum": [
+            "X",
+            "Y",
+            "Z"
+          ]
+        },
+        "side": {
+          "enum": [
+            "min",
+            "max"
+          ]
+        }
+      }
+    }
+  }
+}

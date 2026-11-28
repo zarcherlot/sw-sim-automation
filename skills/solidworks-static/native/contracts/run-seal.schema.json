@@ -1,0 +1,353 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Sealed single-solid static run",
+  "type": "object",
+  "required": [
+    "kind",
+    "schema_version",
+    "summary",
+    "inspection",
+    "provenance",
+    "inputs",
+    "files",
+    "levels",
+    "gates",
+    "final_result",
+    "engineering_requirement"
+  ],
+  "properties": {
+    "kind": {
+      "const": "static_run_seal"
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1
+    },
+    "inspection": {
+      "type": "string",
+      "minLength": 1
+    },
+    "provenance": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "inputs": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/fingerprint"
+      },
+      "minProperties": 1,
+      "required": [
+        "model"
+      ]
+    },
+    "files": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/fingerprint"
+      },
+      "minProperties": 1
+    },
+    "levels": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "$ref": "#/$defs/level"
+      }
+    },
+    "gates": {
+      "$ref": "#/$defs/gates"
+    },
+    "final_result": {
+      "$ref": "#/$defs/final"
+    },
+    "engineering_requirement": {
+      "const": "not_specified"
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "fingerprint": {
+      "type": "object",
+      "required": [
+        "bytes",
+        "sha256"
+      ],
+      "properties": {
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "level": {
+      "type": "object",
+      "required": [
+        "record",
+        "model",
+        "cwr",
+        "solver",
+        "input_sha256",
+        "request_sha256",
+        "model_sha256",
+        "cwr_sha256"
+      ],
+      "properties": {
+        "record": {
+          "type": "string",
+          "minLength": 1
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1
+        },
+        "cwr": {
+          "type": "string",
+          "minLength": 1
+        },
+        "solver": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "required": [
+                "path",
+                "actual",
+                "equations",
+                "linear_static_end"
+              ],
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "actual": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "equations": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "linear_static_end": {
+                  "type": "boolean"
+                }
+              }
+            }
+          ]
+        },
+        "input_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "request_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "model_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "cwr_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "gates": {
+      "type": "object",
+      "required": [
+        "valid",
+        "mesh_relative_change",
+        "stop_reason",
+        "compliance",
+        "checks"
+      ],
+      "properties": {
+        "valid": {
+          "type": "boolean"
+        },
+        "mesh_relative_change": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "stop_reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "compliance": {
+          "const": "not_requested"
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "status",
+              "observed",
+              "expected",
+              "tolerance_source",
+              "evidence_refs"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "status": {
+                "enum": [
+                  "pass",
+                  "fail",
+                  "unknown"
+                ]
+              },
+              "observed": {},
+              "expected": {},
+              "tolerance_source": {
+                "type": "string",
+                "minLength": 1
+              },
+              "evidence_refs": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "minItems": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    "final": {
+      "type": "object",
+      "required": [
+        "component",
+        "extreme",
+        "unit",
+        "value_mode",
+        "signed_value_mm",
+        "value_mm",
+        "control_node",
+        "face_nodes",
+        "node_xyz_m",
+        "node_xyz_mm",
+        "reaction_N",
+        "body_force_N",
+        "force_residual_ratio",
+        "force_residual_percent",
+        "mesh_relative_change",
+        "mesh_change_percent"
+      ],
+      "properties": {
+        "component": {
+          "enum": [
+            "X",
+            "Y",
+            "Z"
+          ]
+        },
+        "extreme": {
+          "enum": [
+            "min",
+            "max"
+          ]
+        },
+        "unit": {
+          "const": "mm"
+        },
+        "value_mode": {
+          "enum": [
+            "signed",
+            "negative_magnitude",
+            "positive_magnitude"
+          ]
+        },
+        "signed_value_mm": {
+          "type": "number"
+        },
+        "value_mm": {
+          "type": "number"
+        },
+        "control_node": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "face_nodes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "node_xyz_m": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "node_xyz_mm": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "reaction_N": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "body_force_N": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "force_residual_ratio": {
+          "type": "number"
+        },
+        "force_residual_percent": {
+          "type": "number"
+        },
+        "mesh_relative_change": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "mesh_change_percent": {
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      }
+    }
+  }
+}

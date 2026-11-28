@@ -1,0 +1,192 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Source case for offline planning",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "source_ref",
+    "material",
+    "fixed_face",
+    "response_face",
+    "gravity_m_s2",
+    "component",
+    "extreme",
+    "mesh_mm",
+    "mesh_rel_tol",
+    "balance_rel_tol",
+    "value_mode"
+  ],
+  "properties": {
+    "source_ref": {
+      "type": "string",
+      "minLength": 1
+    },
+    "documents": {
+      "type": "object",
+      "propertyNames": {
+        "not": {
+          "const": "model"
+        }
+      },
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "configuration": {
+      "type": "string"
+    },
+    "material": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "young_modulus",
+        "poisson",
+        "density"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "young_modulus": {
+          "type": "object",
+          "required": [
+            "value",
+            "unit"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "value": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "unit": {
+              "enum": [
+                "Pa",
+                "MPa",
+                "GPa"
+              ]
+            }
+          }
+        },
+        "poisson": {
+          "type": "number",
+          "exclusiveMinimum": -1,
+          "exclusiveMaximum": 0.5
+        },
+        "density": {
+          "type": "object",
+          "required": [
+            "value",
+            "unit"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "value": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "unit": {
+              "enum": [
+                "kg/m3",
+                "g/cm3"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "fixed_face": {
+      "$ref": "#/$defs/face"
+    },
+    "response_face": {
+      "$ref": "#/$defs/face"
+    },
+    "gravity_m_s2": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": {
+        "type": "number"
+      }
+    },
+    "component": {
+      "enum": [
+        "X",
+        "Y",
+        "Z"
+      ]
+    },
+    "extreme": {
+      "enum": [
+        "min",
+        "max"
+      ]
+    },
+    "mesh_mm": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "number",
+        "exclusiveMinimum": 0
+      },
+      "description": "Strictly decreasing nominal element sizes, mm."
+    },
+    "mesh_rel_tol": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "balance_rel_tol": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "value_mode": {
+      "enum": [
+        "signed",
+        "negative_magnitude",
+        "positive_magnitude"
+      ]
+    }
+  },
+  "$defs": {
+    "face": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "axis"
+      ],
+      "anyOf": [
+        {
+          "required": [
+            "side"
+          ]
+        },
+        {
+          "required": [
+            "at_mm"
+          ]
+        }
+      ],
+      "properties": {
+        "axis": {
+          "enum": [
+            "X",
+            "Y",
+            "Z"
+          ]
+        },
+        "side": {
+          "enum": [
+            "min",
+            "max"
+          ]
+        },
+        "at_mm": {
+          "type": "number"
+        }
+      }
+    }
+  }
+}

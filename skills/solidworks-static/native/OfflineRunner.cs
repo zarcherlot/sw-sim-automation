@@ -1,0 +1,47 @@
+using System;
+using System.Globalization;
+using System.IO;
+
+public partial class StaticRunner {
+    // The launcher resolves paths before invoking this COM-free executable.
+    public static int Main(string[] args) {
+        try {
+            CultureInfo.CurrentCulture=CultureInfo.InvariantCulture;
+            string action=args[0], input=args[1], output=args[2], run=args[3], inspection=args[4], inputList=args[5], expected=args[6];
+            if(action=="plan") {
+                CreatePlan(input,inspection,output);
+                return 0;
+            }
+            var bundle=new Bundle(run);
+            if(action=="check") {
+                var evidence=ReadRun(bundle,bundle.Relative(input),false);
+                Console.WriteLine(Json.Serialize(evidence.gates));
+                return evidence.gates.valid?0:3;
+            }
+            var source=ReadObject(inputList);
+            bool fromPlan=source.ContainsKey("kind") && object.Equals(source["kind"],"static_plan");
+            if(fromPlan) {
+                Keys(source,"kind schema_version source_ref spec_sha256 inspection_sha256 request_sha256 inputs value_mode original_spec matched_faces");
+                Require(Number(source["schema_version"],"schema_version")==1,"Unsupported plan provenance.");
+            } else {
+                Keys(source,"inputs value_mode");
+            }
+            foreach(var entry in ObjectAt(source["inputs"],"inputs"))
+                Keys(ObjectAt(entry.Value,entry.Key),"path sha256","bytes");
+            if(action=="verify") return Verify(input,expected,bundle,source)?0:2;
+            Require(action=="seal","Unknown offline action.");
+            string provenance=null;
+            if(fromPlan)
+                // A newly solved plan carries its own frozen copy even if the source plan is external.
+                provenance=File.Exists(Path.Combine(Path.GetDirectoryName(input),"provenance.json"))
+                    ? bundle.Relative(Path.Combine(Path.GetDirectoryName(input),"provenance.json")) : bundle.Relative(inputList);
+            var seal=BuildSeal(bundle,bundle.Relative(input),bundle.Relative(inspection),provenance,source,false);
+            Write(output,seal);
+            Console.WriteLine(Json.Serialize(new {path=output,sha256=Hash(output),files=bundle.files.Count+ObjectAt(source["inputs"],"inputs").Count}));
+            return 0;
+        } catch(Exception e) {
+            Console.Error.WriteLine(Json.Serialize(new {ok=false,error=e.Message}));
+            return 2;
+        }
+    }
+}
