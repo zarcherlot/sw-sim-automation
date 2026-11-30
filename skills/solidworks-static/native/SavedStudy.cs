@@ -176,10 +176,16 @@ public partial class StaticRunner {
         var u = results.GetMinMaxDisplacement((int)swsDisplacementComponent_e.swsDisplacementComponentURES, 1, null,
             (int)swsLinearUnit_e.swsLinearUnitMillimeters, out code);
         var displacement = Maximum(mesh, u, code);
-        var s = results.GetMinMaxStress((int)swsStressComponent_e.swsStressComponentVON, 0, 1, null,
-            (int)swsStrengthUnit_e.swsStrengthUnitNewtonPerSquareMillimeter, out code);
         return new SavedReading { nodes = mesh.NodeCount, elements = mesh.ElementCount,
-            ures_max_mm = displacement, von_nodal_max_MPa = Maximum(mesh, s, code), support_reactions = SavedSupportReactions(study) };
+            ures_max_mm = displacement, von_nodal_max_MPa = ReadSolidStress(study, swsStressComponent_e.swsStressComponentVON),
+            support_reactions = SavedSupportReactions(study) };
+    }
+
+    static SavedMaximum ReadSolidStress(ICWStudy study, swsStressComponent_e component) {
+        int code;
+        var values = study.Results.GetMinMaxStress((int)component, 0, 1, null,
+            (int)swsStrengthUnit_e.swsStrengthUnitNewtonPerSquareMillimeter, out code);
+        return Maximum(study.Mesh, values, code);
     }
 
     static void SelectEquationSolver(ICWStudy study,int? listingSolver) {

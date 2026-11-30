@@ -1,6 +1,6 @@
 # 本机原生执行器
 
-入口为技能目录下的 `scripts/sw-static.ps1`。Windows x64 上，`inspect`、`rerun`、`solve`、`shell-gravity`、`shell-bending` 和 `read-level` 连接已打开的 SOLIDWORKS 与已加载的 Simulation 插件，在输出目录旁用注册的官方 COM 程序集编译执行器。`plan / check / seal / verify` 用 .NET Framework 在临时目录编译离线执行器。检查、规划和每次求解各使用全新输出目录。通过独立 PowerShell 进程调用可以保留退出码。
+入口为技能目录下的 `scripts/sw-static.ps1`。Windows x64 上，`inspect`、`rerun`、`solve`、`prepare-face-force`、`read-solid-fields`、`shell-gravity`、`shell-bending` 和 `read-level` 连接已打开的 SOLIDWORKS 与已加载的 Simulation 插件，在输出目录旁用注册的官方 COM 程序集编译执行器。`plan / check / seal / verify` 用 .NET Framework 在临时目录编译离线执行器。检查、规划和每次求解各使用全新输出目录。通过独立 PowerShell 进程调用可以保留退出码。[实体平面总力和场值读回](face-force.md)
 
 ```powershell
 pwsh -NoProfile -File "<技能目录>/scripts/sw-static.ps1" -Action inspect -InputFile "<零件绝对路径>" -OutputDirectory "<运行根>/inspection"

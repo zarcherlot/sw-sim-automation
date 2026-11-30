@@ -11,6 +11,8 @@ using SolidWorks.Interop.cosworks;
 public partial class StaticRunner {
     static ISldWorks sw;
     static ICosmosWorks sim;
+    // The optional solid-face module is included by the installed launcher.
+    static partial void RunSolidFaceAction(string action, string path, string dir, ref bool handled);
     static void Check(int error, string stage) { Require(error == 0, stage + " returned " + error); }
     static double[] Numbers(object a) {
         Require(a is Array, "Simulation returned no numerical array.");
@@ -261,6 +263,9 @@ public partial class StaticRunner {
             if(args[0]=="shell-gravity") {ShellGravity(path,dir);return 0;}
             if(args[0]=="read-level") return ReadLevel(path,dir,checkListing);
             if(args[0]=="rerun") {RerunSavedStudy(path,dir);return 0;}
+            bool solidFaceAction=false;
+            RunSolidFaceAction(args[0],path,dir,ref solidFaceAction);
+            if(solidFaceAction) return 0;
             Require(args[0]=="solve","Unknown operation.");
             string frozen=Path.Combine(dir,"request.json"); File.Copy(path,frozen);
             var r=ReadRequest(ReadObject(frozen));
