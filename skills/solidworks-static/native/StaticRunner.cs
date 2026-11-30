@@ -225,6 +225,7 @@ public partial class StaticRunner {
     }
     [STAThread] public static int Main(string[] args) {
         Mutex mutex=null; bool locked=false;
+        string bendingDirectory=null, bendingStage=null;
         try {
             bool checkListing=args.Length==5 && args[0]=="read-level" && args[4]=="check-solver-listing";
             Require(args.Length==3 || args.Length==4 || checkListing,
@@ -239,6 +240,16 @@ public partial class StaticRunner {
             var path=Path.GetFullPath(args[1]); var dir=Path.GetFullPath(args[2]);
             Require(!Directory.Exists(dir) && !File.Exists(dir),"Output directory must be new.");
             Directory.CreateDirectory(dir);
+            ShellBendingRequest bending=null;
+            string bendingHash=null;
+            if(args[0]=="shell-bending") {
+                bendingDirectory=dir; bendingStage="request";
+                string copy=Path.Combine(dir,"request.json"); File.Copy(path,copy);
+                bendingHash=Hash(copy);
+                bending=ReadShellBendingRequest(ReadPinned(copy,bendingHash));
+                Require(SameDigest(Hash(bending.model),bending.model_sha256),"Approved shell model fingerprint differs.");
+                bendingStage="native_execution";
+            }
             sw=(ISldWorks)Marshal.GetActiveObject("SldWorks.Application");
             if(args[0]=="rebuild-prism") {RebuildPrism(path,dir);return 0;}
             if(args[0]=="shell-ends") {ShellEnds(path,dir);return 0;}
@@ -246,6 +257,7 @@ public partial class StaticRunner {
             var cb=(ICwAddincallback)sw.GetAddInObject("CosmosWorks.CosmosWorks");
             Require(cb!=null,"SOLIDWORKS Simulation add-in unavailable."); sim=cb.CosmosWorks;
             if(args[0]=="inspect") {Inspect(path,dir);return 0;}
+            if(bending!=null) return RunShellBending(bending,bendingHash,dir);
             if(args[0]=="shell-gravity") {ShellGravity(path,dir);return 0;}
             if(args[0]=="read-level") return ReadLevel(path,dir,checkListing);
             if(args[0]=="rerun") {RerunSavedStudy(path,dir);return 0;}
@@ -266,7 +278,11 @@ public partial class StaticRunner {
                 mesh_relative_change=gates.mesh_relative_change,mesh_relative_tolerance=r.mesh_rel_tol,balance_relative_tolerance=r.balance_rel_tol,valid=gates.valid,stop_reason=gates.stop_reason,
                 engineering_requirement="not_specified",levels=levels.ToArray()};
             Write(Path.Combine(dir,"summary.json"),summary); Console.WriteLine(Json.Serialize(summary)); return gates.valid?0:3;
-        } catch(Exception e) {Console.Error.WriteLine(e.ToString());return 2;}
+        } catch(Exception e) {
+            Console.Error.WriteLine(e.ToString());
+            if(bendingDirectory!=null) Write(Path.Combine(bendingDirectory,"failure.json"),new {stage=bendingStage,error=e.Message});
+            return 2;
+        }
         finally { if(locked) mutex.ReleaseMutex(); if(mutex!=null) mutex.Dispose(); }
     }
 }

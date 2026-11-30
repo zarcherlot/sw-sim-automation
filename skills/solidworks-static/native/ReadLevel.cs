@@ -8,6 +8,8 @@ public partial class StaticRunner {
     static int ReadLevel(string recordPath, string outputDirectory, bool checkListing) {
         string levelHash = Hash(recordPath);
         var fields = ReadObject(recordPath);
+        if (fields.ContainsKey("kind") && object.Equals(fields["kind"],ShellBendingLevelKind))
+            return ReadBendingArchive(recordPath, outputDirectory, fields, levelHash, checkListing);
         if (fields.ContainsKey("shell_definitions"))
             return ReadShellProfile(recordPath, outputDirectory, fields, levelHash, checkListing);
         var record = Json.ConvertToType<Level>(fields);
@@ -44,7 +46,8 @@ public partial class StaticRunner {
             Write(Path.Combine(outputDirectory, "fields.json"), result);
             Console.WriteLine(Json.Serialize(result));
             return checkListing ? WriteLevelListing(outputDirectory, cwr, levelHash, record.model_sha256,
-                record.cwr_sha256, study, reading.ures_max_mm, reading.von_nodal_max_MPa) : 0;
+                record.cwr_sha256, study.Name, study.ConfigurationName, reading.nodes, reading.elements,
+                reading.ures_max_mm, reading.von_nodal_max_MPa) : 0;
         } finally {
             if (owned) sw.CloseDoc(doc.GetTitle());
             if (previousTitle != null) {
@@ -85,7 +88,7 @@ public partial class StaticRunner {
     }
 
     static int WriteLevelListing(string output, string cwr, string recordHash, string modelHash, string cwrHash,
-                                 ICWStudy study, SavedMaximum displacement, SavedMaximum stress) {
+                                 string study, string configuration, int nodes, int elements, SavedMaximum displacement, SavedMaximum stress) {
         string relative=SolverListingPath(cwr);
         string path=Path.Combine(Path.GetDirectoryName(cwr),relative);
         SolverListing listing=null;
@@ -95,7 +98,7 @@ public partial class StaticRunner {
             listing=ReadSolverListing(path);
             status="unsupported_listing";
             if (listing.SingleStaticCase) {
-                if (listing.flags["NUMNP"]!=study.Mesh.NodeCount || listing.flags["NUME"]!=study.Mesh.ElementCount) {
+                if (listing.flags["NUMNP"]!=nodes || listing.flags["NUME"]!=elements) {
                     status="mesh_mismatch";
                 } else {
                     ures=CompareListingPeak(listing,"URES","m",displacement,0.001);
@@ -109,8 +112,8 @@ public partial class StaticRunner {
             }
         }
         var result=new {schema_version=1,kind="static_solver_listing_check",status,record_sha256=recordHash,
-            model_sha256=modelHash,cwr_sha256=cwrHash,study=study.Name,configuration=study.ConfigurationName,
-            static_step=1,region="whole model",nodes=study.Mesh.NodeCount,elements=study.Mesh.ElementCount,
+            model_sha256=modelHash,cwr_sha256=cwrHash,study=study,configuration=configuration,
+            static_step=1,region="whole model",nodes=nodes,elements=elements,
             file=relative,out_sha256=listing==null ? null : listing.sha256,flags=listing==null ? null : listing.flags,
             ures,von, von_scope=stress==null ? "OUT shell surface and averaging unspecified" : "solid nodal von Mises"};
         Write(Path.Combine(output,"solver-listing.json"),result);

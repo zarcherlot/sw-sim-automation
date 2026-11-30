@@ -1,4 +1,4 @@
-"""Verify a sealed single-solid static run and grade it against a frozen reference."""
+"""Verify sealed static runs and grade them against an independent point reference."""
 import argparse
 import hashlib
 import json
@@ -81,7 +81,7 @@ def verify_file(path, ref):
             f"{path}: missing file, byte count or digest mismatch")
 
 
-def index_seal(seal, root, approved):
+def index_seal(seal, root, approved, *, kind="static_run_seal"):
     """Normalize the original manual envelope and the versioned relative-path envelope."""
     legacy = "schema_version" not in seal
     if legacy:
@@ -98,12 +98,12 @@ def index_seal(seal, root, approved):
         summary = Path(seal["artifacts"]["native_summary"]["path"]).resolve()
         inspection = Path(seal["artifacts"]["inspection"]["path"]).resolve()
     else:
-        require(seal["kind"] == "static_run_seal" and seal["schema_version"] == 1, "Unsupported seal")
+        require(seal["kind"] == kind and seal["schema_version"] == 1, "Unsupported seal")
         inputs = seal["inputs"]
         files = {local(root, name): ref for name, ref in seal["files"].items()}
         require(len(files) == len(seal["files"]), "Duplicate artifact path")
         summary = local(root, seal["summary"])
-        inspection = local(root, seal["inspection"])
+        inspection = local(root, seal["inspection"]) if kind == "static_run_seal" else None
     require(set(inputs) == set(approved), "Declared and approved inputs differ")
     for role, expected in approved.items():
         ref = inputs[role]
@@ -114,7 +114,7 @@ def index_seal(seal, root, approved):
         verify_file(path, ref)
     for path, ref in files.items():
         verify_file(path, ref)
-    require(summary in files and inspection in files, "Missing sealed summary or inspection")
+    require(summary in files and (inspection is None or inspection in files), "Missing sealed summary or inspection")
     return legacy, files, summary, inspection
 
 
@@ -344,6 +344,178 @@ def verified_observation(case, verified):
     )
 
 
+def shell_region(actual, rule, *, straight=False):
+    for key in ("kind", "axis", "coordinate_mm", "band_mm"):
+        require(actual[key] == rule[key], f"Shell region {key} disagrees with approved rule")
+    edges = actual["edges"]
+    require(len(edges) == actual["edge_count"] == rule["expected_edge_count"], "Shell region edge count differs")
+    length = sum(number(edge["length_mm"], "edge length") for edge in edges)
+    close(actual["length_mm"], length, "shell region length")
+    require(abs(length - rule["expected_length_mm"]) <= rule["length_tol_mm"], "Shell region length exceeds its tolerance")
+    if straight:
+        require(len(edges) == 1 and edges[0]["straight"] is True, "Load requires one verified straight free edge")
+    return {key: actual[key] for key in ("kind", "axis", "coordinate_mm", "edge_count", "length_mm")}
+
+
+def shell_scope(model_hash, request, definition):
+    for key in ("configuration", "analysis_type", "load_step", "result_step", "midsurface_source",
+                "thickness_mm", "thickness_source", "material", "connections", "metric"):
+        require(definition[key] == request[key], f"Native shell definition differs in {key}")
+    require(definition["study"] == "StaticShellBending" and definition["native_analysis_type"] == 0
+            and definition["formulation"] == "thin" and definition["offset"] == "middle"
+            and definition["shell_definitions"] > 0 and definition["surface_area_m2"] > 0
+            and all(definition[key] is False for key in ("large_displacement", "soft_spring", "inertial_relief")),
+            "Native shell analysis options or formulation differ")
+    require(request["analysis_type"] == "linear_static" and request["load_step"] == request["result_step"] == 1
+            and request["connections"] == [], "Unsupported shell analysis step or connection")
+    restraints = []
+    require(len(definition["restraints"]) == len(request["restraints"]) > 0, "Native shell restraint count differs")
+    translations, rotations = ["UX", "UY", "UZ"], ["RX", "RY", "RZ"]
+    for actual, rule in zip(definition["restraints"], request["restraints"]):
+        kind = actual["kind"]
+        require(kind == rule["kind"] and kind in {"fixed", "immovable"} and actual["frame"] == "model_global",
+                "Native shell restraint type or frame differs")
+        fixed = kind == "fixed"
+        require(actual["native_type"] == (0 if fixed else 1) and
+                actual["constrained_dofs"] == (translations + rotations if fixed else translations) and
+                actual["free_dofs"] == ([] if fixed else rotations), "Native shell support degrees of freedom differ")
+        restraints.append({key: actual[key] for key in ("kind", "frame", "constrained_dofs", "free_dofs")}
+                          | {"region": shell_region(actual["region"], rule["region"])})
+    load = definition["load"]
+    require(load["kind"] == "edge_total_force" and load["native_type"] == 0
+            and load["distribution"] == "uniform" and load["frame"] == "model_global" and load["reference_plane"],
+            "Native shell load definition differs")
+    force_scope = {key: load[key] for key in ("kind", "frame", "distribution", "force_N")}
+    require(all(value == request["load"][key] for key, value in force_scope.items()), "Native shell force differs")
+    force_scope["region"] = shell_region(load["region"], request["load"]["region"], straight=True)
+    metric = dict(definition["metric"])
+    require(metric["quantity"] == "displacement" and metric["aggregation"] in {"min", "max"}
+            and metric["frame"] == "model_global" and metric["sampling"] == "nodal" and metric["surface"] == "midsurface"
+            and metric["value_mode"] == "signed" and metric["unit"] == "mm", "Unsupported shell metric")
+    metric["region"] = shell_region(definition["probe_region"], metric["region"])
+    return dict(
+        model=dict(sha256=model_hash, representation="thin_shell", **{key: definition[key] for key in
+                   ("configuration", "offset", "midsurface_source", "thickness_mm", "thickness_source")}),
+        load_case=dict(analysis_type="linear_static", load_step=1, result_step=1, connections=[], restraints=restraints,
+                       loads=[force_scope], material={key: definition["material"][key] for key in
+                              ("young_pa", "poisson", "density_kg_m3")}),
+        metric=metric,
+    )
+
+
+def verify_shell_submission(args, seal, case):
+    """Replay the mesh and force gates from the sealed native records without COM."""
+    kind = "static_shell_bending_seal"
+    require(case["kind"] == "shell_bending" and case["schema_version"] == 1, "Unsupported shell grading case")
+    root = args.run_dir.resolve()
+    inputs = case["inputs"]
+    legacy, files, summary_path, _ = index_seal(seal, root, inputs, kind=kind)
+    require(not legacy, "Shell bending requires a versioned seal")
+
+    def record(path):
+        require(path in files, f"Missing sealed evidence: {path}")
+        return read_json(path, files[path]["sha256"])
+
+    summary = record(summary_path)
+    request_path = summary_path.parent / "request.json"
+    request = record(request_path)
+    model_hash = inputs["model"]["sha256"].lower()
+    request_hash = files[request_path]["sha256"].lower()
+    require(summary["kind"] == request["kind"] == "shell_bending" and
+            summary["schema_version"] == request["schema_version"] == 1 and
+            summary["input_sha256"] == request["model_sha256"].lower() == model_hash and
+            summary["request_sha256"] == inputs["request"]["sha256"].lower() == request_hash,
+            "Shell run differs from its approved model or request")
+    mesh_sizes = request["mesh_mm"]
+    require(2 <= len(seal["levels"]) == summary["level_count"] <= len(mesh_sizes)
+            and all(a > b > 0 for a, b in zip(mesh_sizes, mesh_sizes[1:])), "Invalid shell mesh ladder")
+    expected = case["expected"]
+    for key in ("mesh_rel_tol", "balance_rel_tol"):
+        require(0 < number(request[key], key) <= number(expected[key], key) < 1, f"Shell gate {key} is too loose")
+
+    rows, original_roots = [], set()
+    passed, change, definition, stop = False, None, None, None
+    for i, declared in enumerate(seal["levels"], 1):
+        require(not passed, "Unexpected shell level after the first passing pair")
+        folder = summary_path.parent / f"level-{i}"
+        path = folder / "level.json"
+        require(local(root, declared["record"]) == path, "Shell level points outside its folder")
+        row = record(path)
+        require(row["kind"] == "shell_bending_level" and row["solver_code"] == 0 and row["mesh_quality"] == 1
+                and row["request_sha256"] == request_hash and row["input_sha256"] == model_hash
+                and type(row["nodes"]) is type(row["elements"]) is int and row["nodes"] > 0 and row["elements"] > 0,
+                "Invalid shell mesh or solve")
+        close(row["element_size_mm"], mesh_sizes[i-1], "shell mesh size")
+        for key, extension in (("model", ".sldprt"), ("cwr", ".cwr")):
+            original = Path(row[key])
+            file = local(root, declared[key])
+            require(original.is_absolute() and file == folder / original.name and file.suffix.lower() == extension
+                    and original.parent.name == folder.name and file in files and files[file]["bytes"] > 0
+                    and files[file]["sha256"] == row[key + "_sha256"], f"Shell {key} fingerprint or location differs")
+            original_roots.add(original.parent.parent)
+        require(len(original_roots) == 1, "Mixed shell run roots")
+        definition_path = folder / "definition.json"
+        require(local(root, declared["definition"]) == definition_path, "Shell definition is outside its level")
+        current = record(definition_path)
+        require(files[definition_path]["sha256"] == row["definition_sha256"], "Shell definition fingerprint differs")
+        if definition is None:
+            definition = current
+        require(definition == current, "Shell physical definition changed between mesh levels")
+        mesh = record(folder / "mesh.json")
+        require(all(mesh[key] == row[key] for key in ("nodes", "elements", "mesh_quality", "element_size_mm"))
+                and mesh["mesh_only_cwr_sha256"] != row["cwr_sha256"], "Shell mesh record or final CWR differs")
+        live, readback = row["live"], row["reopened"]
+        require(record(folder / "live.json") == live and all(live[key] == readback[key] for key in
+                ("node", "region_nodes", "support_nodes", "node_method")), "Live and reopened shell regions differ")
+        require(all(type(readback[key]) is int and readback[key] > 0 for key in ("node", "region_nodes", "support_nodes")),
+                "Invalid shell control node or region counts")
+        for key in ("xyz_m", "u_mm", "reaction_N", "reaction_moment_about_origin_Nm"):
+            require(len(readback[key]) == 3, f"Shell field {key} must define three components")
+            vector(live[key], readback[key], "shell live/reopen " + key)
+        signed = number(readback["value_mm"], "shell signed component")
+        close(live["value_mm"], signed, "shell live/reopen displacement")
+        metric = request["metric"]
+        close(signed, readback["u_mm"]["XYZ".index(metric["component"])], "shell signed component")
+        region = metric["region"]
+        axis = "XYZ".index(region["axis"])
+        require(abs(1000*readback["xyz_m"][axis] - region["coordinate_mm"]) <= region["band_mm"]+1e-5,
+                "Shell control node is outside the approved region")
+        vmax = number(readback["global_ures_mm"]["value"], "shell global URES")
+        support_motion = number(readback["max_support_translation_mm"], "shell support translation")
+        close(live["max_support_translation_mm"], support_motion, "shell live/reopen support translation")
+        require(0 <= support_motion <= 1e-7 + 1e-6*vmax, "Shell support translation is nonzero")
+        force = request["load"]["force_N"]
+        vector(row["applied_force_N"], force, "applied shell force")
+        denominator = math.hypot(*force)
+        require(denominator > 0, "Applied shell force is zero")
+        residual = math.hypot(*(a+b for a, b in zip(readback["reaction_N"], force))) / denominator
+        close(row["force_residual_ratio"], residual, "shell force residual")
+        if rows:
+            previous = rows[-1]
+            if row["nodes"] > previous["nodes"] and row["elements"] > previous["elements"]:
+                old_value = previous["signed_value_mm"]
+                change = abs(signed-old_value)/abs(signed) if signed else (0 if not old_value else None)
+                passed = (change is not None and change <= request["mesh_rel_tol"]
+                          and max(residual, previous["force_residual_ratio"]) <= request["balance_rel_tol"])
+                stop = "mesh_and_balance_passed" if passed else "mesh_or_balance_tolerance_exceeded"
+            else:
+                change, stop = None, "mesh_counts_did_not_refine"
+        rows.append(dict(level=i, nodes=row["nodes"], elements=row["elements"], element_size_mm=mesh_sizes[i-1],
+                         control_node=readback["node"], xyz_m=readback["xyz_m"], region_nodes=readback["region_nodes"],
+                         support_nodes=readback["support_nodes"], signed_value_mm=signed, reaction_N=readback["reaction_N"],
+                         reaction_moment_about_origin_Nm=readback["reaction_moment_about_origin_Nm"],
+                         force_residual_ratio=residual, cwr=declared["cwr"], cwr_sha256=row["cwr_sha256"]))
+    for gates in (seal["gates"], summary["gates"]):
+        require(gates["valid"] is passed and gates["stop_reason"] == stop, "Independent shell gates disagree")
+        check_change(gates["mesh_relative_change"], change, "shell adjacent mesh change")
+    require(passed or len(rows) == len(mesh_sizes), "Incomplete shell mesh sequence")
+    observation = dict(shell_scope(model_hash, request, definition), numerically_valid=passed, value=signed)
+    result = dict(ok=True, numerically_valid=passed, rows=rows, signed_value_mm=signed, value_mm=signed,
+                  mesh_change_ratio=change, engineering_requirement="not_specified",
+                  seal_sha256=args.seal_sha256.lower(), case_sha256=args.case_sha256.lower())
+    return result, observation
+
+
 def grade(args):
     reference = getattr(args, "reference", None)
     if reference:
@@ -356,13 +528,20 @@ def grade(args):
         require(case.get("criterion") is None, "Use a physical case without a criterion with --reference")
         require(all(reference != Path(ref["path"]).resolve() for ref in case["inputs"].values()),
                 "The independent reference cannot be an approved solve input")
-    out = verify_submission(args, case)
+    if case.get("kind") == "shell_bending":
+        require(reference, "Shell bending grading requires an independent --reference")
+        seal = read_json(args.seal, args.seal_sha256)
+        out, observation = verify_shell_submission(args, seal, case)
+    else:
+        out = verify_submission(args, case)
+        if reference:
+            observation = verified_observation(case, out)
     if reference:
         frozen = read_json(reference, args.reference_sha256)
         require(type(frozen["schema_version"]) is int and frozen["schema_version"] == 1,
                 "Unsupported independent reference version")
         return dict(out, evidence_verified=True, reference_sha256=args.reference_sha256.lower(),
-                    **point_comparison(verified_observation(case, out), frozen))
+                    **point_comparison(observation, frozen))
 
     require(out["numerically_valid"], "Independent numerical gates did not pass")
     exp, inputs = case["expected"], case["inputs"]

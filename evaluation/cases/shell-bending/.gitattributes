@@ -1,0 +1,2 @@
+# Preserve the approved STEP bytes across checkouts.
+rectangular-midsurface.step -text whitespace=-blank-at-eol

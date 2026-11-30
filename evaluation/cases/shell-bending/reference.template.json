@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "model": {
+    "sha256": "<model_sha256 from import.json>",
+    "configuration": "<sole configuration from inspection.json>",
+    "representation": "thin_shell",
+    "offset": "middle",
+    "midsurface_source": "RECT-240x40-R1 STEP flat midsurface",
+    "thickness_mm": 4,
+    "thickness_source": "RECT-240x40-R1 nominal 4 mm plate"
+  },
+  "load_case": {
+    "analysis_type": "linear_static",
+    "load_step": 1,
+    "result_step": 1,
+    "material": {"young_pa": 210000000000, "poisson": 0, "density_kg_m3": 7850},
+    "restraints": [{
+      "kind": "fixed", "frame": "model_global",
+      "constrained_dofs": ["UX", "UY", "UZ", "RX", "RY", "RZ"], "free_dofs": [],
+      "region": {"kind": "free_edge_band", "axis": "X", "coordinate_mm": 0, "edge_count": 1, "length_mm": 40}
+    }],
+    "loads": [{
+      "kind": "edge_total_force", "frame": "model_global", "distribution": "uniform", "force_N": [0, 0, -8],
+      "region": {"kind": "free_edge_band", "axis": "X", "coordinate_mm": 240, "edge_count": 1, "length_mm": 40}
+    }],
+    "connections": []
+  },
+  "metric": {
+    "quantity": "displacement", "component": "Z", "aggregation": "min", "value_mode": "signed",
+    "sampling": "nodal", "frame": "model_global", "surface": "midsurface", "unit": "mm",
+    "region": {"kind": "free_edge_band", "axis": "X", "coordinate_mm": 240, "edge_count": 1, "length_mm": 40}
+  },
+  "value": -0.8228571428571428,
+  "source": "Kirchhoff–Love cylindrical bending with Poisson ratio zero. For x-only deflection, the side edges have zero normal moment and effective transverse shear. Signed tip displacement is Fz L^3/(3 E I), with I=b t^3/12, L=240 mm, b=40 mm, t=4 mm, E=210 GPa and Fz=-8 N.",
+  "tolerance": {
+    "unit": "mm", "absolute": 0.001, "relative": 0.01,
+    "source": "Plate verification tolerance frozen before solving. The 1% relative tolerance covers the thin-plate idealization and discretization."
+  }
+}

@@ -55,7 +55,7 @@ public partial class StaticRunner {
         return result.ToArray();
     }
 
-    static int ConfigureShells(ICWStudy study, IFace2[] faces, ShellRequest r) {
+    static int ConfigureShells(ICWStudy study, IFace2[] faces, double thicknessMm, MaterialInput input) {
         var manager = study.ShellManager;
         if (manager.ShellCount==0) Check(manager.CreateShell(faces.Cast<object>().ToArray()),"Define shell faces");
         int count=manager.ShellCount;
@@ -65,29 +65,29 @@ public partial class StaticRunner {
             var shell=manager.GetShellAt(i,out error); Check(error,"Get shell");
             shell.ShellBeginEdit();
             shell.ShellUnit=(int)swsLinearUnit_e.swsLinearUnitMillimeters;
-            shell.ShellThickness=r.thickness_mm;
+            shell.ShellThickness=thicknessMm;
             shell.Formulation=(int)swsShellFormulation_e.swsShellFormulationThin;
             shell.ShellOffsetOption=(int)swsShellOffsetOption_e.swsShellOffsetOption_Middle;
             Check(shell.ShellEndEdit(),"Set shell thickness and offset");
             var material=shell.GetDefaultMaterial();
-            material.MaterialUnits=0; material.ModelType=0; material.MaterialName=r.material.name;
-            material.SetPropertyByName2("EX",r.material.young_pa,false);
-            material.SetPropertyByName2("NUXY",r.material.poisson,false);
-            material.SetPropertyByName2("DENS",r.material.density_kg_m3,false);
+            material.MaterialUnits=0; material.ModelType=0; material.MaterialName=input.name;
+            material.SetPropertyByName2("EX",input.young_pa,false);
+            material.SetPropertyByName2("NUXY",input.poisson,false);
+            material.SetPropertyByName2("DENS",input.density_kg_m3,false);
             Check(shell.SetShellMaterial(material),"Set shell material");
-            CheckShellDefinition(shell,r);
+            CheckShellDefinition(shell,thicknessMm,input);
         }
         return count;
     }
 
-    static void CheckShellDefinition(ICWShell shell, ShellRequest r) {
-        Require(shell.ShellUnit==0 && Close(shell.ShellThickness,r.thickness_mm) && shell.ShellOffsetOption==0
+    static void CheckShellDefinition(ICWShell shell, double thicknessMm, MaterialInput input) {
+        Require(shell.ShellUnit==0 && Close(shell.ShellThickness,thicknessMm) && shell.ShellOffsetOption==0
                 && shell.Formulation==0,"Shell thickness, formulation or offset differs.");
         var material=shell.GetShellMaterial();
         bool curve;
-        Require(material.ModelType==0 && Close(material.GetPropertyByName2(0,"EX",out curve),r.material.young_pa)
-                && Close(material.GetPropertyByName2(0,"DENS",out curve),r.material.density_kg_m3)
-                && Close(material.GetPropertyByName2(0,"NUXY",out curve),r.material.poisson),"Shell material readback differs.");
+        Require(material.ModelType==0 && Close(material.GetPropertyByName2(0,"EX",out curve),input.young_pa)
+                && Close(material.GetPropertyByName2(0,"DENS",out curve),input.density_kg_m3)
+                && Close(material.GetPropertyByName2(0,"NUXY",out curve),input.poisson),"Shell material readback differs.");
     }
 
     static void ShellBoundary(ICWStudy study,IModelDoc2 doc,IEdge[] clamp,double[] acc) {
@@ -268,7 +268,7 @@ public partial class StaticRunner {
             Require(!opt.LargeDisplacement2 && !opt.UseInertialRelief2 && !opt.UseSoftSpring2,"Shell static options differ.");
             Require(string.Equals(Path.GetFullPath(opt.ResultFolder).TrimEnd('\\'),directory.TrimEnd('\\'),
                     StringComparison.OrdinalIgnoreCase),"Shell result folder differs.");
-            shellCount=ConfigureShells(study,faces,r);
+            shellCount=ConfigureShells(study,faces,r.thickness_mm,r.material);
             ShellBoundary(study,doc,clamp,r.gravity_m_s2);
             meshType=study.MeshType;
             Require(meshType==(int)swsMeshType_e.swsMeshTypeSurfaces || meshType==(int)swsMeshType_e.swsMeshTypeMidSurface
@@ -296,7 +296,7 @@ public partial class StaticRunner {
             for(int i=0;i<shellCount;i++){
                 int error;
                 var shell=manager.GetShellAt(i,out error); Check(error,"Reopen shell");
-                CheckShellDefinition(shell,r);
+                CheckShellDefinition(shell,r.thickness_mm,r.material);
             }
             reopened=ReadShell(study,OneSheet(doc),r);
         } finally {if(owned)sw.CloseDoc(doc.GetTitle());}

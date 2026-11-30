@@ -123,7 +123,7 @@ public partial class StaticRunner {
             Write(Path.Combine(output, "profile.json"), summary);
             Console.WriteLine("Reopened " + key.nodes + " shell nodes; wrote " + rows.Count + " free-end vectors.");
             return checkListing ? WriteLevelListing(output, cwr, recordHash, key.model_sha256, key.cwr_sha256,
-                study, globalPeak, null) : 0;
+                study.Name, study.ConfigurationName, key.nodes, key.elements, globalPeak, null) : 0;
         } finally {
             if (owned) sw.CloseDoc(doc.GetTitle());
             if (previousTitle != null) {

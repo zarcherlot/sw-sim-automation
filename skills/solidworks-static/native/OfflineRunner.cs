@@ -13,13 +13,21 @@ public partial class StaticRunner {
                 return 0;
             }
             var bundle=new Bundle(run);
+            var record=action=="verify" ? ReadPinned(input,expected) : ReadObject(input);
+            object kind;
+            record.TryGetValue("kind",out kind);
             if(action=="check") {
+                if(object.Equals(kind,ShellBendingKind)) {
+                    var gates=ReadBendingRun(bundle,bundle.Relative(input),false).gates;
+                    Console.WriteLine(Json.Serialize(gates));
+                    return gates.valid?0:3;
+                }
                 var evidence=ReadRun(bundle,bundle.Relative(input),false);
                 Console.WriteLine(Json.Serialize(evidence.gates));
                 return evidence.gates.valid?0:3;
             }
             var source=ReadObject(inputList);
-            var pinned=action=="verify" ? ReadPinned(input,expected) : null;
+            var pinned=action=="verify" ? record : null;
             if(pinned!=null && pinned.ContainsKey("schema") && object.Equals(pinned["schema"],"saved-static-study/1")) {
                 VerifySavedManifest(pinned,bundle,inputList,source);
                 return 0;
@@ -33,6 +41,12 @@ public partial class StaticRunner {
             }
             foreach(var entry in ObjectAt(source["inputs"],"inputs"))
                 Keys(ObjectAt(entry.Value,entry.Key),"path sha256","bytes");
+            if(action=="verify" && object.Equals(kind,ShellBendingSealKind)) {
+                var rebuilt=BuildBendingSeal(bundle,TextField(pinned,"summary"),source,true);
+                Require(SameJson(pinned,Json.DeserializeObject(Json.Serialize(rebuilt))),"Shell seal does not match the rebuilt evidence.");
+                Console.WriteLine(Json.Serialize(new {ok=true,files=bundle.files.Count,kind=ShellBendingSealKind}));
+                return 0;
+            }
             if(action=="verify") return Verify(pinned,bundle,source)?0:2;
             Require(action=="seal","Unknown offline action.");
             string provenance=null;
@@ -40,7 +54,9 @@ public partial class StaticRunner {
                 // A newly solved plan carries its own frozen copy even if the source plan is external.
                 provenance=File.Exists(Path.Combine(Path.GetDirectoryName(input),"provenance.json"))
                     ? bundle.Relative(Path.Combine(Path.GetDirectoryName(input),"provenance.json")) : bundle.Relative(inputList);
-            var seal=BuildSeal(bundle,bundle.Relative(input),bundle.Relative(inspection),provenance,source,false);
+            var seal=object.Equals(kind,ShellBendingKind)
+                ? BuildBendingSeal(bundle,bundle.Relative(input),source,false)
+                : BuildSeal(bundle,bundle.Relative(input),bundle.Relative(inspection),provenance,source,false);
             Write(output,seal);
             Console.WriteLine(Json.Serialize(new {path=output,sha256=Hash(output),files=bundle.files.Count+ObjectAt(source["inputs"],"inputs").Count}));
             return 0;

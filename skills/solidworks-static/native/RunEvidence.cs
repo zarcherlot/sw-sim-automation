@@ -182,15 +182,7 @@ public partial class StaticRunner {
             (mode=="positive_magnitude" && extreme=="max"),"value_mode is incompatible with extreme.");
         return mode;
     }
-    static object BuildSeal(Bundle bundle,string summaryFile,string inspectionFile,string provenanceFile,
-                            Dictionary<string,object> source,bool relocated) {
-        var data=ReadRun(bundle,summaryFile,relocated);
-        var r=data.request;
-        if(data.provenanceHash!=null) provenanceFile=summaryFile.Substring(0,summaryFile.LastIndexOf('/')+1)+"provenance.json";
-        var inspection=bundle.ReadRecord(inspectionFile);
-        Require(SamePath(TextField(inspection,"model"),r.model) && SameDigest(TextField(inspection,"sha256"),data.modelHash),
-            inspectionFile+": inspected model differs from solve.");
-        var inputRefs=ObjectAt(Field(source,"inputs"),"inputs");
+    static SortedDictionary<string,Fingerprint> ApprovedFingerprints(Dictionary<string,object> inputRefs) {
         var inputs=new SortedDictionary<string,Fingerprint>(StringComparer.Ordinal);
         foreach(var entry in inputRefs) {
             var input=ObjectAt(entry.Value,entry.Key);
@@ -200,6 +192,18 @@ public partial class StaticRunner {
             Require(SameDigest(TextField(input,"sha256"),digest),entry.Key+": frozen input changed: "+path);
             inputs.Add(entry.Key,new Fingerprint {bytes=new FileInfo(path).Length,sha256=digest});
         }
+        return inputs;
+    }
+    static object BuildSeal(Bundle bundle,string summaryFile,string inspectionFile,string provenanceFile,
+                            Dictionary<string,object> source,bool relocated) {
+        var data=ReadRun(bundle,summaryFile,relocated);
+        var r=data.request;
+        if(data.provenanceHash!=null) provenanceFile=summaryFile.Substring(0,summaryFile.LastIndexOf('/')+1)+"provenance.json";
+        var inspection=bundle.ReadRecord(inspectionFile);
+        Require(SamePath(TextField(inspection,"model"),r.model) && SameDigest(TextField(inspection,"sha256"),data.modelHash),
+            inspectionFile+": inspected model differs from solve.");
+        var inputRefs=ObjectAt(Field(source,"inputs"),"inputs");
+        var inputs=ApprovedFingerprints(inputRefs);
         Require(inputs.ContainsKey("model") && SameDigest(inputs["model"].sha256,data.modelHash),"model: input hash differs from summary.");
         var allowedModel=ObjectAt(inputRefs["model"],"inputs.model");
         Require(relocated || SamePath(TextField(allowedModel,"path"),r.model),"model: request outside allowed inputs.");

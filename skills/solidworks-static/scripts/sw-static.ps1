@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('inspect','solve','rerun','import-step','read-level','shell-gravity','shell-ends','rebuild-prism','plan','check','seal','verify')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('inspect','solve','rerun','import-step','read-level','shell-gravity','shell-bending','shell-ends','rebuild-prism','plan','check','seal','verify')][string]$Action,
     [Parameter(Mandatory)][string]$InputFile,
     [string]$OutputDirectory,
     [string]$OutputFile,
@@ -18,7 +18,7 @@ function FullPath([string]$PathValue) {
 }
 $inputPath = (Resolve-Path -LiteralPath $InputFile).ProviderPath
 $outputPath = '-'
-if ($Action -in 'inspect','solve','rerun','import-step','read-level','shell-gravity','shell-ends','rebuild-prism','plan') {
+if ($Action -in 'inspect','solve','rerun','import-step','read-level','shell-gravity','shell-bending','shell-ends','rebuild-prism','plan') {
     if (!$OutputDirectory) { throw "$Action requires -OutputDirectory" }
     $outputPath = FullPath $OutputDirectory
 } elseif ($Action -eq 'seal') {
@@ -26,7 +26,7 @@ if ($Action -in 'inspect','solve','rerun','import-step','read-level','shell-grav
     $outputPath = FullPath $OutputFile
 }
 if ($outputPath -ne '-' -and (Test-Path -LiteralPath $outputPath)) { throw "Choose a new output path: $outputPath" }
-$online = $Action -in 'inspect','solve','rerun','import-step','read-level','shell-gravity','shell-ends','rebuild-prism'
+$online = $Action -in 'inspect','solve','rerun','import-step','read-level','shell-gravity','shell-bending','shell-ends','rebuild-prism'
 if ($Action -in 'verify','seal' -and !$InputsFile) { throw "$Action requires -InputsFile with the approved inputs" }
 if ($Action -eq 'verify' -and (!$RunDirectory -or !$ExpectedSha256)) { throw 'verify requires -RunDirectory and -ExpectedSha256' }
 if ($Action -eq 'plan' -and !$InspectionFile) { throw 'plan requires -InspectionFile' }
@@ -46,7 +46,7 @@ $build = Join-Path $buildParent ('.sw-runtime-' + [guid]::NewGuid().ToString('N'
 New-Item -ItemType Directory -Path $build -Force | Out-Null
 $exe = Join-Path $build 'sw-static.exe'
 $references = @('/reference:System.Web.Extensions.dll')
-$sources = @(Join-Path $native 'StudyData.cs')
+$sources = @((Join-Path $native 'StudyData.cs'),(Join-Path $native 'ShellBendingData.cs'))
 try {
     if ($online) {
         $clsid = (Get-ItemProperty 'Registry::HKEY_CLASSES_ROOT\SldWorks.Application\CLSID').'(default)'
@@ -65,11 +65,12 @@ try {
         $sources += Join-Path $native 'ReadLevel.cs'
         $sources += Join-Path $native 'SavedListing.cs'
         $sources += Join-Path $native 'ShellGravity.cs'
+        $sources += Join-Path $native 'ShellBending.cs'
         $sources += Join-Path $native 'ShellProfile.cs'
         $sources += Join-Path $native 'ShellEnds.cs'
         $sources += Join-Path $native 'PrismSheet.cs'
     } else {
-        foreach ($name in 'RunEvidence.cs','SavedListing.cs','Plan.cs','OfflineRunner.cs') { $sources += Join-Path $native $name }
+        foreach ($name in 'RunEvidence.cs','ShellBendingEvidence.cs','SavedListing.cs','Plan.cs','OfflineRunner.cs') { $sources += Join-Path $native $name }
     }
     & $compiler /nologo /platform:x64 /target:exe @references "/out:$exe" @sources
     if ($LASTEXITCODE -ne 0) { throw 'Native adapter compilation failed.' }

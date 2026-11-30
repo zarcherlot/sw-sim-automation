@@ -118,12 +118,6 @@ public partial class StaticRunner {
             contact_sets = study.ContactManager.ContactSetCount, component_contacts = study.ContactManager.ContactComponentCount };
     }
 
-    sealed class SavedMaximum {
-        public int node;
-        public double value;
-        public double[] xyz_m;
-    }
-
     sealed class SavedReading {
         public int nodes, elements;
         public SavedMaximum ures_max_mm, von_nodal_max_MPa;
@@ -186,10 +180,6 @@ public partial class StaticRunner {
             (int)swsStrengthUnit_e.swsStrengthUnitNewtonPerSquareMillimeter, out code);
         return new SavedReading { nodes = mesh.NodeCount, elements = mesh.ElementCount,
             ures_max_mm = displacement, von_nodal_max_MPa = Maximum(mesh, s, code), support_reactions = SavedSupportReactions(study) };
-    }
-
-    static bool SameMaximum(SavedMaximum a, SavedMaximum b) {
-        return a.node == b.node && Close(a.value, b.value) && a.xyz_m.Zip(b.xyz_m, Close).All(equal => equal);
     }
 
     static void SelectEquationSolver(ICWStudy study,int? listingSolver) {

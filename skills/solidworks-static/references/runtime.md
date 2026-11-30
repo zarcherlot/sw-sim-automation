@@ -1,6 +1,6 @@
 # 本机原生执行器
 
-入口为技能目录下的 `scripts/sw-static.ps1`。Windows x64 上，`inspect`、`rerun` 和 `solve` 连接已打开的 SOLIDWORKS 与已加载的 Simulation 插件，在输出目录旁用注册的官方 COM 程序集编译执行器。`plan / check / seal / verify` 用 .NET Framework 在临时目录编译离线执行器。检查、规划和每次求解各使用全新输出目录。通过独立 PowerShell 进程调用可以保留退出码。
+入口为技能目录下的 `scripts/sw-static.ps1`。Windows x64 上，`inspect`、`rerun`、`solve`、`shell-gravity`、`shell-bending` 和 `read-level` 连接已打开的 SOLIDWORKS 与已加载的 Simulation 插件，在输出目录旁用注册的官方 COM 程序集编译执行器。`plan / check / seal / verify` 用 .NET Framework 在临时目录编译离线执行器。检查、规划和每次求解各使用全新输出目录。通过独立 PowerShell 进程调用可以保留退出码。
 
 ```powershell
 pwsh -NoProfile -File "<技能目录>/scripts/sw-static.ps1" -Action inspect -InputFile "<零件绝对路径>" -OutputDirectory "<运行根>/inspection"
@@ -60,6 +60,10 @@ pwsh -File $tool -Action verify -InputFile "$newRun/rerun-manifest.json" -RunDir
 新建研究的执行范围为单实体、小位移、各向同性线弹性、一个固定平面和均匀重力。先从文档判断输入是否落在此范围。每档在独立零件副本上建研究，检查材料、选择、坐标系和加速度，生成二阶实体网格，运行原生求解器。端面网格节点与全场位移按当档节点号连接，反力从固定面节点求和，体重按 CAD 体积、实测材料密度和加速度计算。保存模型、CWR 并重开重读。取值位置是全局坐标 m。
 
 `summary.json` 记录输入哈希、逐档证据、门槛、收敛差和有效性。两档的平衡以及相邻网格位移差均达标时停止。细网格位移为零时，相对收敛无法裁决，需另有明确的绝对误差约定。退出码 0 表示完成，3 表示已计算但数值门禁仍缺证据，2 表示输入或原生执行失败。若达不到门槛，解释观察到的原因，在预算内以新的输出目录细化网格或修正绑定。可疑方向、量级、约束或剩余工况仍要根据物理与用户目标检查。独立参考值仅由评测方在封存输出后比较。
+
+## 从单一中面建立壳研究
+
+端边拓扑与原 STEP 核对后，等厚单中面的横向自重固定端用 `shell-gravity`。指定边支承与单条直自由边均布总力可用 `shell-bending`，该请求给出模型指纹、中面、厚度、支承类型、受力及测区，使用第 1 静力步。支持 `read-level` 重开两种壳档位。边总力系列的 `check / seal / verify` 使用其自身的版本 1 封存记录，并要求批准模型和冻结请求。[薄壁 STEP 流程](thin-wall-step.md) · [壳自重](shell-gravity.md) · [壳边总力](shell-bending.md)
 
 ## 从工况到封存
 

@@ -1,0 +1,36 @@
+{
+  "kind": "shell_bending",
+  "schema_version": 1,
+  "model": "<absolute path from import.json>",
+  "model_sha256": "<model_sha256 from import.json>",
+  "configuration": "<sole configuration from inspection.json>",
+  "analysis_type": "linear_static",
+  "midsurface_source": "RECT-240x40-R1 STEP flat midsurface",
+  "thickness_source": "RECT-240x40-R1 nominal 4 mm plate",
+  "thickness_mm": 4,
+  "material": {"name": "Benchmark isotropic elastic material", "young_pa": 210000000000, "poisson": 0, "density_kg_m3": 7850},
+  "connections": [],
+  "load_step": 1,
+  "result_step": 1,
+  "restraints": [
+    {
+      "kind": "fixed",
+      "region": {"kind": "free_edge_band", "axis": "X", "coordinate_mm": 0, "band_mm": 0.001,
+                 "expected_edge_count": 1, "expected_length_mm": 40, "length_tol_mm": 0.001}
+    }
+  ],
+  "load": {
+    "kind": "edge_total_force", "frame": "model_global", "distribution": "uniform", "force_N": [0, 0, -8],
+    "region": {"kind": "free_edge_band", "axis": "X", "coordinate_mm": 240, "band_mm": 0.001,
+               "expected_edge_count": 1, "expected_length_mm": 40, "length_tol_mm": 0.001}
+  },
+  "metric": {
+    "quantity": "displacement", "component": "Z", "aggregation": "min", "value_mode": "signed",
+    "sampling": "nodal", "frame": "model_global", "surface": "midsurface", "unit": "mm",
+    "region": {"kind": "free_edge_band", "axis": "X", "coordinate_mm": 240, "band_mm": 0.001,
+               "expected_edge_count": 1, "expected_length_mm": 40, "length_tol_mm": 0.001}
+  },
+  "mesh_mm": [12, 6, 3, 1.5],
+  "mesh_rel_tol": 0.003,
+  "balance_rel_tol": 0.005
+}

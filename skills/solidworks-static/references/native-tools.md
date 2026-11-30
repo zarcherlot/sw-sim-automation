@@ -2,7 +2,7 @@
 
 ## 运行边界
 
-`sw-static.exe` 设计为 Windows x64 本地进程，使用与本机 SOLIDWORKS 配套的 C# Interop、STA 线程及官方 COM 接口。模型提交结构化请求。适配器按文档、配置、研究和进程身份定位目标，调用原生 Simulation 建模器和求解器。门禁计算是工具包中可脱离 CAD 重放的纯计算模块。下文描述完整架构。当前 `inspect`、`rerun` 和 `solve` 执行 CAD 原生步骤，`plan`、`check`、`seal`、`verify` 可离线运行。调用方式和实际覆盖范围见[原生运行手册](runtime.md)。
+`sw-static.exe` 设计为 Windows x64 本地进程，使用与本机 SOLIDWORKS 配套的 C# Interop、STA 线程及官方 COM 接口。模型提交结构化请求。适配器按文档、配置、研究和进程身份定位目标，调用原生 Simulation 建模器和求解器。门禁计算是工具包中可脱离 CAD 重放的纯计算模块。下文描述完整架构。现有的实体与壳原生适配器由 `sw-static.ps1 -Action` 调用，`plan`、`check`、`seal`、`verify` 可离线运行。[调用方式和实际覆盖范围](runtime.md)
 
 | 命令 | 主要输入 | 输出与副作用 |
 | --- | --- | --- |

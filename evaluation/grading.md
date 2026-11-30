@@ -1,6 +1,6 @@
 # 独立评分
 
-`grade.py` 使用 Python 3.11+ 标准库，支持首轮手工封存件及原生 `static_run_seal` 版本 1。评分方在求解前冻结物理用例和参考资料的字节摘要，收到独立交付的封存 SHA-256 后评分。盲算环境只安装技能子目录。评分资料由评测方保管。
+`grade.py` 使用 Python 3.11+ 标准库，支持首轮手工封存件、原生 `static_run_seal` 版本 1 和薄壳边力 `static_shell_bending_seal` 版本 1。评分方在求解前冻结物理用例和参考资料的字节摘要，收到独立交付的封存 SHA-256 后评分。盲算环境只安装技能子目录。评分资料由评测方保管。
 
 ## 验封后配对独立参考
 
@@ -34,7 +34,13 @@ python -B evaluation/grade.py --case $physicalCase --case-sha256 $caseHash --sea
 }
 ```
 
-双侧偏差上限取 `max(绝对容差, 相对容差 × |参考值|)`，等号达标。位移支持 m、mm 与 in 换算。容差的绝对值使用参考单位，相对值用分率。证据齐全时记录偏差、允许偏差和裕量，输出 `met`（达标，退出 0）或 `unmet`（超差，退出 3）。工况缺项、字段不匹配、缺少明确的容差和数值证据不足均输出 `indeterminate`（不可判定，退出 4），列出缺项与冲突，`comparison` 为空。封存、摘要或文件读取错误返回 2。`--reference` 适配已经封存的单实体固定面、均匀重力的位移测量。
+双侧偏差上限取 `max(绝对容差, 相对容差 × |参考值|)`，等号达标。位移支持 m、mm 与 in 换算。容差的绝对值使用参考单位，相对值用分率。证据齐全时记录偏差、允许偏差和裕量，输出 `met`（达标，退出 0）或 `unmet`（超差，退出 3）。工况缺项、字段不匹配、缺少明确的容差和数值证据不足均输出 `indeterminate`（不可判定，退出 4），列出缺项与冲突，`comparison` 为空。封存、摘要或文件读取错误返回 2。
+
+### 薄壳边总力
+
+用例增加 `kind: "shell_bending"`，`inputs` 包含批准的 `model`、字节完全相同的 `request`，以及已纳入封存的其他依据。`expected` 冻结用例允许的 `mesh_rel_tol` 和 `balance_rel_tol`。工具核验每档的模型与 CWR、原生定义及重开读数，独立复算网格与反力门槛。分量、符号、测区、壳中面及步号使用验封后核实的定义。
+
+独立参考沿用 `model`、`load_case`、`metric`、`value`、`source` 和 `tolerance`。薄壳增加中面、统一厚度和来源，支承匹配实际自由度，载荷匹配带符号全局分量、分布和边选区。边区域的站位、边数及总弧长需逐项可配对。当前可评分的量是同工况单个带符号的中面节点位移分量。[薄壳参考模板](cases/shell-bending/reference.template.json) · [封存和评分复现脚本](cases/shell-bending/replay.ps1) · [壳原生手册](../skills/solidworks-static/references/shell-bending.md)
 
 ## 既有调用
 

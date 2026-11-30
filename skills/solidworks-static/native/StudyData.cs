@@ -53,6 +53,16 @@ public partial class StaticRunner {
     static bool Close(double a, double b) {
         return Finite(a) && Finite(b) && Math.Abs(a-b) <= 1e-12 + 1e-9*Math.Max(Math.Abs(a),Math.Abs(b));
     }
+    public sealed class SavedMaximum {
+        public int node;
+        public double value;
+        public double[] xyz_m;
+    }
+    static bool SameMaximum(SavedMaximum a, SavedMaximum b) {
+        return a!=null && b!=null && a.node==b.node && Close(a.value,b.value) &&
+            a.xyz_m!=null && b.xyz_m!=null && a.xyz_m.Length==3 && b.xyz_m.Length==3
+            && a.xyz_m.Zip(b.xyz_m,Close).All(equal=>equal);
+    }
     sealed class SupportReaction {
         public string name, detail;
         public double[] force_N;
@@ -225,10 +235,10 @@ public partial class StaticRunner {
     static double[] BodyForce(Level row) {
         return row.gravity_m_s2.Select(g=>g*row.volume_m3*row.material_readback.density_kg_m3).ToArray();
     }
-    static double ForceRatio(double[] reaction, double[] weight) {
-        double scale=Norm(weight);
-        Require(Finite(scale) && scale > 0, "Invalid body force scale.");
-        return Norm(reaction.Zip(weight,(r,w)=>r+w).ToArray())/scale;
+    static double ForceRatio(double[] reaction, double[] appliedForce) {
+        double scale=Norm(appliedForce);
+        Require(Finite(scale) && scale > 0, "Invalid applied force scale.");
+        return Norm(reaction.Zip(appliedForce,(r,f)=>r+f).ToArray())/scale;
     }
     static double LevelBalance(Request r, Level row, string source) {
         CheckReopened(row,source);
