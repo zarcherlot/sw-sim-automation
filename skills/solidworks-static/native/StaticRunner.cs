@@ -84,6 +84,11 @@ public partial class StaticRunner {
         var item=(ICWLoadsAndRestraints)fixture;
         var bound=(IFace2)item.GetEntityAt(0,out selection);
         Require(fixture.RestraintType==0 && item.EntityCount==1 && sw.IsSame(face,bound)==1, "Fixture readback differs.");
+        return SetUniformGravity(study,doc,acc);
+    }
+    static double[] SetUniformGravity(ICWStudy study,IModelDoc2 doc,double[] acc) {
+        var lm=study.LoadsAndRestraintsManager;
+        int e,selection;
         var basis=GlobalXY(doc);
         var gravity=lm.AddGravity(basis,out e); Check(e,"Add gravity");
         gravity.GravityBeginEdit(); gravity.Unit=0;
@@ -132,6 +137,15 @@ public partial class StaticRunner {
         Require(supports.Count==fixedIds.Count && value.reaction_N.All(Finite), "Incomplete reaction field.");
         return value;
     }
+    static void ArchiveSolverLogs(string directory) {
+        var logs=Directory.CreateDirectory(Path.Combine(directory,"solver-logs"));
+        foreach (var file in Directory.EnumerateFiles(directory)) {
+            var ext=Path.GetExtension(file).ToUpperInvariant();
+            if (ext==".OUT" || ext==".LOG" || ext==".GSZ")
+                File.Copy(file,Path.Combine(logs.FullName,Path.GetFileName(file)));
+        }
+    }
+
     static Level SolveLevel(Request r,string directory,double size,string inputHash,string requestHash) {
         Directory.CreateDirectory(directory);
         var row=new Level {element_size_mm=size,study="Static",model=Path.Combine(directory,"work_"+Guid.NewGuid().ToString("N").Substring(0,12)+".sldprt")};
@@ -171,6 +185,7 @@ public partial class StaticRunner {
             Require(row.nodes>0 && row.elements>0 && row.mesh_quality==1 && !mesh.IsMeshFailed2,"Mesh invalid.");
             Console.Error.WriteLine("Solving "+size+" mm, "+row.elements+" elements");
             row.solver_code=study.RunAnalysis(); Check(row.solver_code,"Native solver");
+            ArchiveSolverLogs(directory);
             row.live=Read(study,fixedFace,probe,r);
             row.force_residual_ratio=ForceRatio(row.live.reaction_N,row.body_force_N);
             e=0; Require(doc.Save3(1,ref e,ref w) && e==0,"Saving study failed "+e);
@@ -196,6 +211,10 @@ public partial class StaticRunner {
             var result=new {model=Path.GetFullPath(file),sha256=Hash(file),configuration=doc.ConfigurationManager.ActiveConfiguration.Name,
                 configurations=((Array)doc.GetConfigurationNames()).Cast<string>().ToArray(),
                 studies=Enumerable.Range(0,sm.StudyCount).Select(i=>sm.GetStudy(i).Name).ToArray(),
+                study_inventory=Enumerable.Range(0,sm.StudyCount).Select(i=>{
+                    var s=sm.GetStudy(i);
+                    return new {index=i,name=s.Name,configuration=s.ConfigurationName,analysis_type=s.AnalysisType,mesh_type=s.MeshType};
+                }).ToArray(),
                 bodies=bodies.Select(b=>new{volume_m3=Numbers(b.GetMassProperties(1))[3],box_m=Numbers(b.GetBodyBox()),
                     extents_m=Enumerable.Range(0,6).Select(i=>ExtremeCoordinate(b,i%3,i<3?-1:1)).ToArray(),
                     faces=Faces(b).Select(f=>new{area_m2=f.GetArea(),box_m=Numbers(f.GetBox()),planar=f.IGetSurface().IsPlane(),
@@ -207,18 +226,29 @@ public partial class StaticRunner {
     [STAThread] public static int Main(string[] args) {
         Mutex mutex=null; bool locked=false;
         try {
+            bool checkListing=args.Length==5 && args[0]=="read-level" && args[4]=="check-solver-listing";
+            Require(args.Length==3 || args.Length==4 || checkListing,
+                    "Expected operation, input file, fresh output directory and optional wait seconds.");
+            int waitSeconds=0;
+            Require(args.Length==3 || (int.TryParse(args[3],out waitSeconds) && waitSeconds>=0 && waitSeconds<=2147483),
+                    "Native wait seconds must fit the Windows wait interval.");
             mutex=new Mutex(false,@"Local\SwStaticNativeAdapter");
-            try { locked=mutex.WaitOne(0); } catch(AbandonedMutexException) { locked=true; }
+            try { locked=mutex.WaitOne(TimeSpan.FromSeconds(waitSeconds)); } catch(AbandonedMutexException) { locked=true; }
             Require(locked,"Another native adapter is using this SOLIDWORKS session. Retry once it finishes.");
             CultureInfo.CurrentCulture=CultureInfo.InvariantCulture;
-            Require(args.Length==3,"Expected inspect|solve, input file, fresh output directory.");
             var path=Path.GetFullPath(args[1]); var dir=Path.GetFullPath(args[2]);
             Require(!Directory.Exists(dir) && !File.Exists(dir),"Output directory must be new.");
             Directory.CreateDirectory(dir);
             sw=(ISldWorks)Marshal.GetActiveObject("SldWorks.Application");
+            if(args[0]=="rebuild-prism") {RebuildPrism(path,dir);return 0;}
+            if(args[0]=="shell-ends") {ShellEnds(path,dir);return 0;}
+            if(args[0]=="import-step") {ImportStep(path,dir);return 0;}
             var cb=(ICwAddincallback)sw.GetAddInObject("CosmosWorks.CosmosWorks");
             Require(cb!=null,"SOLIDWORKS Simulation add-in unavailable."); sim=cb.CosmosWorks;
             if(args[0]=="inspect") {Inspect(path,dir);return 0;}
+            if(args[0]=="shell-gravity") {ShellGravity(path,dir);return 0;}
+            if(args[0]=="read-level") return ReadLevel(path,dir,checkListing);
+            if(args[0]=="rerun") {RerunSavedStudy(path,dir);return 0;}
             Require(args[0]=="solve","Unknown operation.");
             string frozen=Path.Combine(dir,"request.json"); File.Copy(path,frozen);
             var r=ReadRequest(ReadObject(frozen));

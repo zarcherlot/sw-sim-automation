@@ -1,6 +1,44 @@
 # 独立评分
 
-`grade.py` 使用 Python 3.11+ 标准库，读两种输入封存格式，即首轮手工封存件、原生 `static_run_seal` 版本 1。评分方在求解前冻结用例及其字节摘要。用例包含外部输入的路径及指纹、工况期望和回归判据。收到独立交付的封存 SHA-256 后再评分。安装技能子目录即可执行盲测，评分资料保存在本目录。
+`grade.py` 使用 Python 3.11+ 标准库，支持首轮手工封存件及原生 `static_run_seal` 版本 1。评分方在求解前冻结物理用例和参考资料的字节摘要，收到独立交付的封存 SHA-256 后评分。盲算环境只安装技能子目录。评分资料由评测方保管。
+
+## 验封后配对独立参考
+
+用例沿用下面的 `schema_version: 1`、`inputs` 和 `expected`。其中 `criterion` 可省略或置空。独立参考保存在运行目录之外，记录完整口径和容差。`grade.py` 先验封并独立重放数值门禁，从经核对的请求、模型、档位和工况生成观察值，再读取和校验 `--reference` 的摘要。
+
+```powershell
+python -B evaluation/grade.py --case $physicalCase --case-sha256 $caseHash --seal $seal --seal-sha256 $submittedHash --run-dir $run --reference $reference --reference-sha256 $referenceHash --output $newComparison
+```
+
+下例延用 `Static_24` 悬臂自重工况。`model.sha256` 填与参考条件绑定的批准输入 CAD 版本。测量是自由端面全局 Y 向节点最小值的向下幅值。载荷、端面和密度的字段名标明 SI 单位，读数示例采用发布值的英寸单位。[官方算例](https://help.solidworks.com/2026/english/simtutorialonline/Deflection_of_a_Cantilever_Under_Gravity.htm)
+
+```json
+{
+  "schema_version": 1,
+  "model": {"sha256":"<批准 CAD 文件的 SHA-256>", "configuration":"默认", "representation":"solid"},
+  "load_case": {
+    "analysis_type":"linear_static", "result_step":1,
+    "material":{"young_pa":206842718795,"poisson":0.28,"density_kg_m3":7700.54818},
+    "restraints":[{"kind":"fixed_face","axis":"Z","side":"max","coordinate_m":0}],
+    "loads":[{"kind":"gravity","frame":"model_global","vector_m_s2":[0,-9.81,0]}],
+    "connections":[]
+  },
+  "metric": {
+    "quantity":"displacement", "component":"Y", "aggregation":"min", "value_mode":"negative_magnitude",
+    "sampling":"nodal", "frame":"model_global", "surface":"not_applicable", "unit":"in",
+    "region":{"kind":"planar_face","axis":"Z","side":"min","coordinate_m":-0.508}
+  },
+  "value":0.0022223,
+  "source":"SOLIDWORKS Verification Static_24",
+  "tolerance":{"unit":"in","absolute":0.00000003937007874,"relative":0.005,"source":"评测方冻结的 Static_24 回归容差"}
+}
+```
+
+双侧偏差上限取 `max(绝对容差, 相对容差 × |参考值|)`，等号达标。位移支持 m、mm 与 in 换算。容差的绝对值使用参考单位，相对值用分率。证据齐全时记录偏差、允许偏差和裕量，输出 `met`（达标，退出 0）或 `unmet`（超差，退出 3）。工况缺项、字段不匹配、缺少明确的容差和数值证据不足均输出 `indeterminate`（不可判定，退出 4），列出缺项与冲突，`comparison` 为空。封存、摘要或文件读取错误返回 2。`--reference` 适配已经封存的单实体固定面、均匀重力的位移测量。
+
+## 既有调用
+
+旧用例可以继续提供 `criterion`，也可以单独使用 `--criterion` 与配对的摘要。保存的调用、返回码及无目标时的 `not_requested` 照常适用。
 
 ```powershell
 python evaluation/grade.py --case $frozenCase --case-sha256 $recordedCaseHash --seal $seal --seal-sha256 $submittedHash --run-dir $run --output $newComparison

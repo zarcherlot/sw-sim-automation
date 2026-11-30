@@ -1,21 +1,24 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('inspect','solve','plan','check','seal','verify')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('inspect','solve','rerun','import-step','read-level','shell-gravity','shell-ends','rebuild-prism','plan','check','seal','verify')][string]$Action,
     [Parameter(Mandatory)][string]$InputFile,
     [string]$OutputDirectory,
     [string]$OutputFile,
     [string]$RunDirectory,
     [string]$InspectionFile,
     [string]$InputsFile,
-    [string]$ExpectedSha256
+    [string]$ExpectedSha256,
+    [ValidateRange(0,2147483)][int]$NativeWaitSeconds = 0,
+    [switch]$CheckSolverListing
 )
 $ErrorActionPreference = 'Stop'
+if ($CheckSolverListing -and $Action -ne 'read-level') { throw '-CheckSolverListing requires read-level' }
 function FullPath([string]$PathValue) {
     $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PathValue)
 }
 $inputPath = (Resolve-Path -LiteralPath $InputFile).ProviderPath
 $outputPath = '-'
-if ($Action -in 'inspect','solve','plan') {
+if ($Action -in 'inspect','solve','rerun','import-step','read-level','shell-gravity','shell-ends','rebuild-prism','plan') {
     if (!$OutputDirectory) { throw "$Action requires -OutputDirectory" }
     $outputPath = FullPath $OutputDirectory
 } elseif ($Action -eq 'seal') {
@@ -23,7 +26,7 @@ if ($Action -in 'inspect','solve','plan') {
     $outputPath = FullPath $OutputFile
 }
 if ($outputPath -ne '-' -and (Test-Path -LiteralPath $outputPath)) { throw "Choose a new output path: $outputPath" }
-$online = $Action -in 'inspect','solve'
+$online = $Action -in 'inspect','solve','rerun','import-step','read-level','shell-gravity','shell-ends','rebuild-prism'
 if ($Action -in 'verify','seal' -and !$InputsFile) { throw "$Action requires -InputsFile with the approved inputs" }
 if ($Action -eq 'verify' -and (!$RunDirectory -or !$ExpectedSha256)) { throw 'verify requires -RunDirectory and -ExpectedSha256' }
 if ($Action -eq 'plan' -and !$InspectionFile) { throw 'plan requires -InspectionFile' }
@@ -57,13 +60,24 @@ try {
             $references += '/reference:' + (Join-Path $build $name)
         }
         $sources += Join-Path $native 'StaticRunner.cs'
+        $sources += Join-Path $native 'SavedStudy.cs'
+        $sources += Join-Path $native 'StepImport.cs'
+        $sources += Join-Path $native 'ReadLevel.cs'
+        $sources += Join-Path $native 'SavedListing.cs'
+        $sources += Join-Path $native 'ShellGravity.cs'
+        $sources += Join-Path $native 'ShellProfile.cs'
+        $sources += Join-Path $native 'ShellEnds.cs'
+        $sources += Join-Path $native 'PrismSheet.cs'
     } else {
-        foreach ($name in 'RunEvidence.cs','Plan.cs','OfflineRunner.cs') { $sources += Join-Path $native $name }
+        foreach ($name in 'RunEvidence.cs','SavedListing.cs','Plan.cs','OfflineRunner.cs') { $sources += Join-Path $native $name }
     }
     & $compiler /nologo /platform:x64 /target:exe @references "/out:$exe" @sources
     if ($LASTEXITCODE -ne 0) { throw 'Native adapter compilation failed.' }
-    if ($online) { & $exe $Action $inputPath $outputPath }
-    else { & $exe $Action $inputPath $outputPath $runPath $inspectionPath $listPath $ExpectedSha256 }
+    if ($online) {
+        $nativeArgs = @($Action, $inputPath, $outputPath, $NativeWaitSeconds)
+        if ($CheckSolverListing) { $nativeArgs += 'check-solver-listing' }
+        & $exe @nativeArgs
+    } else { & $exe $Action $inputPath $outputPath $runPath $inspectionPath $listPath $ExpectedSha256 }
     $code = $LASTEXITCODE
 } finally {
     if (!$online) {

@@ -53,6 +53,27 @@ public partial class StaticRunner {
     static bool Close(double a, double b) {
         return Finite(a) && Finite(b) && Math.Abs(a-b) <= 1e-12 + 1e-9*Math.Max(Math.Abs(a),Math.Abs(b));
     }
+    sealed class SupportReaction {
+        public string name, detail;
+        public double[] force_N;
+    }
+
+    static bool? SameSupportForces(SupportReaction[] live, SupportReaction[] reopened) {
+        if (live.Length == 0 || live.Any(r => r.force_N == null) || reopened.Any(r => r.force_N == null))
+            return null;
+        return live.Length == reopened.Length && live.Zip(reopened, (a, b) =>
+            a.name == b.name && a.force_N.Length == 3 && b.force_N.Length == 3 &&
+            a.force_N.Zip(b.force_N, Close).All(equal => equal)).All(equal => equal);
+    }
+
+    static int? RequestedListingSolver(Dictionary<string,object> request) {
+        if (!request.ContainsKey("equation_solver")) return null;
+        switch (TextField(request,"equation_solver")) {
+            case "ffeplus": return 2;
+            case "intel_direct_sparse": return 5;
+            default: throw new InvalidDataException("Unsupported equation_solver. Use ffeplus or intel_direct_sparse.");
+        }
+    }
     static string Hash(string path) {
         using (var h = SHA256.Create())
         using (var f = new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite))

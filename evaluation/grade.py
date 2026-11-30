@@ -1,4 +1,4 @@
-"""Independently grade a sealed single-solid static run against a frozen case."""
+"""Verify a sealed single-solid static run and grade it against a frozen reference."""
 import argparse
 import hashlib
 import json
@@ -7,6 +7,11 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+
+if __package__:
+    from .reference_comparison import point_comparison
+else:
+    from reference_comparison import point_comparison
 
 
 class EvidenceError(ValueError):
@@ -27,7 +32,13 @@ def read_json(path, expected=None):
     raw = path.read_bytes()
     if expected is not None:
         require(hashlib.sha256(raw).hexdigest() == expected.lower(), f"{path}: SHA-256 mismatch")
-    return json.loads(raw.decode("utf-8-sig"))
+
+    def json_float(token):
+        value = float(token)
+        require(math.isfinite(value), f"{path}: JSON number outside the finite range")
+        return value
+
+    return json.loads(raw.decode("utf-8-sig"), parse_float=json_float, parse_constant=json_float)
 
 
 def number(value, field):
@@ -42,6 +53,13 @@ def close(actual, expected, field, *, absolute=1e-12, relative=1e-9):
 
 def exact(actual, expected, field):
     require(number(actual, field) == expected, f"{field}: submitted value differs from the native measurement")
+
+
+def check_change(actual, change, field, scale=1):
+    if change is None:
+        require(actual is None, f"{field}: mesh change is undefined")
+    else:
+        close(actual, scale * change, field)
 
 
 def vector(actual, expected, field):
@@ -204,7 +222,7 @@ def measure(row, record, exp, volume_m3, mesh_size):
                 reaction_N=live["reaction_N"], body_force_N=weight, force_residual_ratio=residual)
 
 
-def check_submission(seal, legacy, exp, last, change):
+def check_submission(seal, legacy, exp, last, change, passed):
     signed = last["signed_value_mm"]
     residual = last["force_residual_ratio"]
     final = seal["final_result"]
@@ -220,9 +238,9 @@ def check_submission(seal, legacy, exp, last, change):
         vector(final["self_weight_xyz_N"], last["body_force_N"], "sealed body force")
         balance_pct, change_pct = final["force_balance_residual_percent"], final["adjacent_mesh_change_percent"]
     else:
-        require(seal["gates"]["valid"] is True and seal["engineering_requirement"] == "not_specified",
+        require(seal["gates"]["valid"] is passed and seal["engineering_requirement"] == "not_specified",
                 "Sealed numerical or engineering status disagrees")
-        close(seal["gates"]["mesh_relative_change"], change, "sealed gate change")
+        check_change(seal["gates"]["mesh_relative_change"], change, "sealed gate change")
         for key in ("unit", "component", "extreme", "value_mode"):
             require(final[key] == exp[key], f"Sealed {key} mismatch")
         exact(final["signed_value_mm"], signed, "sealed signed displacement")
@@ -233,16 +251,15 @@ def check_submission(seal, legacy, exp, last, change):
         vector(final["body_force_N"], last["body_force_N"], "sealed body force")
         require(final["face_nodes"] == last["face_nodes"], "Sealed face node count")
         close(final["force_residual_ratio"], residual, "sealed force ratio")
-        close(final["mesh_relative_change"], change, "sealed mesh ratio")
+        check_change(final["mesh_relative_change"], change, "sealed mesh ratio")
         balance_pct, change_pct = final["force_residual_percent"], final["mesh_change_percent"]
     require(final["control_node"] == last["control_node"], "Sealed control node")
     close(balance_pct, 100*residual, "sealed force percentage")
-    close(change_pct, 100*change, "sealed mesh percentage")
+    check_change(change_pct, change, "sealed mesh percentage", scale=100)
     return value
 
 
-def grade(args):
-    case = read_json(args.case, args.case_sha256)
+def verify_submission(args, case):
     seal = read_json(args.seal, args.seal_sha256)
     require(case["schema_version"] == 1, "Unsupported grading case")
     exp = case["expected"]
@@ -297,9 +314,59 @@ def grade(args):
             passed = (change is not None and change <= request["mesh_rel_tol"] and
                       max(residual, prev["force_residual_ratio"]) <= request["balance_rel_tol"])
         rows.append(measured)
-    require(passed and summary["valid"] is True, "Independent numerical gates did not pass")
-    close(summary["mesh_relative_change"], change, "adjacent mesh change")
-    value = check_submission(seal, legacy, exp, rows[-1], change)
+    require(summary["valid"] is passed, "Independent numerical gates disagree with the summary")
+    require(passed or len(rows) == len(mesh_sizes), "Incomplete solve with unpassed numerical gates")
+    check_change(summary["mesh_relative_change"], change, "adjacent mesh change")
+    value = check_submission(seal, legacy, exp, rows[-1], change, passed)
+    return dict(ok=True, numerically_valid=passed, rows=rows, signed_value_mm=signed, value_mm=value,
+                mesh_change_ratio=change, engineering_requirement="not_specified",
+                seal_sha256=args.seal_sha256.lower(), case_sha256=args.case_sha256.lower())
+
+
+def verified_observation(case, verified):
+    """Describe the metric and conditions bound by the single-solid verifier."""
+    exp = case["expected"]
+
+    def face(key, kind):
+        return dict(kind=kind, **{field: exp[key][field] for field in ("axis", "side", "coordinate_m")})
+
+    return dict(
+        model=dict(sha256=case["inputs"]["model"]["sha256"].lower(), configuration=exp["configuration"],
+                   representation="solid"),
+        load_case=dict(analysis_type="linear_static", result_step=1, material=exp["material"],
+                       restraints=[face("fixed_face", "fixed_face")],
+                       loads=[dict(kind="gravity", frame="model_global", vector_m_s2=exp["gravity_m_s2"])],
+                       connections=[]),
+        metric=dict(quantity="displacement", component=exp["component"], aggregation=exp["extreme"],
+                    sampling="nodal", frame="model_global", region=face("response_face", "planar_face"),
+                    surface="not_applicable", value_mode=exp["value_mode"], unit=exp["unit"]),
+        numerically_valid=verified["numerically_valid"], value=verified["value_mm"],
+    )
+
+
+def grade(args):
+    reference = getattr(args, "reference", None)
+    if reference:
+        reference = reference.resolve()
+        require(reference not in {args.case.resolve(), args.seal.resolve()} and
+                not reference.is_relative_to(args.run_dir.resolve()),
+                "Place the independent reference outside the sealed run and use a separate physical case file")
+    case = read_json(args.case, args.case_sha256)
+    if reference:
+        require(case.get("criterion") is None, "Use a physical case without a criterion with --reference")
+        require(all(reference != Path(ref["path"]).resolve() for ref in case["inputs"].values()),
+                "The independent reference cannot be an approved solve input")
+    out = verify_submission(args, case)
+    if reference:
+        frozen = read_json(reference, args.reference_sha256)
+        require(type(frozen["schema_version"]) is int and frozen["schema_version"] == 1,
+                "Unsupported independent reference version")
+        return dict(out, evidence_verified=True, reference_sha256=args.reference_sha256.lower(),
+                    **point_comparison(verified_observation(case, out), frozen))
+
+    require(out["numerically_valid"], "Independent numerical gates did not pass")
+    exp, inputs = case["expected"], case["inputs"]
+    value = out["value_mm"]
     if args.criterion:
         frozen = read_json(args.criterion, args.criterion_sha256)
         if frozen.get("kind") == "criterion":
@@ -327,9 +394,7 @@ def grade(args):
                 require(frozen[key].lower() == inputs[role]["sha256"].lower(), "Separate criterion has different inputs")
     else:
         criterion = case["criterion"]
-    out = dict(ok=True, numerically_valid=True, within_reference=None, compliance="not_requested", rows=rows,
-               signed_value_mm=signed, value_mm=value, mesh_change_ratio=change, engineering_requirement="not_specified",
-               seal_sha256=args.seal_sha256.lower(), case_sha256=args.case_sha256.lower(), source=case["source"])
+    out.update(within_reference=None, compliance="not_requested", source=case["source"])
     if args.criterion:
         out["criterion_sha256"] = args.criterion_sha256.lower()
     if criterion is not None:
@@ -355,14 +420,22 @@ def main():
         parser.add_argument("--"+key, required=True)
     parser.add_argument("--criterion", type=Path, help="Additional independently frozen criterion file")
     parser.add_argument("--criterion-sha256")
+    parser.add_argument("--reference", type=Path, help="Independent point reference, read after verification")
+    parser.add_argument("--reference-sha256")
     args = parser.parse_args()
     if bool(args.criterion) != bool(args.criterion_sha256):
         parser.error("supply both --criterion and --criterion-sha256")
+    if bool(args.reference) != bool(args.reference_sha256):
+        parser.error("supply both --reference and --reference-sha256")
+    if args.reference and args.criterion:
+        parser.error("choose --reference or --criterion")
     try:
         out = grade(args)
-        code = 3 if out["within_reference"] is False else 0
+        code = {"unmet": 3, "indeterminate": 4}.get(out["compliance"], 0)
     except (ValueError, KeyError, TypeError, OSError, IndexError, AttributeError, OverflowError) as exc:
         out = dict(ok=False, within_reference=None, error=str(exc))
+        if args.reference:
+            out["compliance"] = "indeterminate"
         code = 2
     tmp = None
     try:

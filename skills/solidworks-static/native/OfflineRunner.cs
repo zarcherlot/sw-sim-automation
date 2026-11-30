@@ -19,6 +19,11 @@ public partial class StaticRunner {
                 return evidence.gates.valid?0:3;
             }
             var source=ReadObject(inputList);
+            var pinned=action=="verify" ? ReadPinned(input,expected) : null;
+            if(pinned!=null && pinned.ContainsKey("schema") && object.Equals(pinned["schema"],"saved-static-study/1")) {
+                VerifySavedManifest(pinned,bundle,inputList,source);
+                return 0;
+            }
             bool fromPlan=source.ContainsKey("kind") && object.Equals(source["kind"],"static_plan");
             if(fromPlan) {
                 Keys(source,"kind schema_version source_ref spec_sha256 inspection_sha256 request_sha256 inputs value_mode original_spec matched_faces");
@@ -28,7 +33,7 @@ public partial class StaticRunner {
             }
             foreach(var entry in ObjectAt(source["inputs"],"inputs"))
                 Keys(ObjectAt(entry.Value,entry.Key),"path sha256","bytes");
-            if(action=="verify") return Verify(input,expected,bundle,source)?0:2;
+            if(action=="verify") return Verify(pinned,bundle,source)?0:2;
             Require(action=="seal","Unknown offline action.");
             string provenance=null;
             if(fromPlan)

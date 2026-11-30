@@ -1,0 +1,312 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text.RegularExpressions;
+using SolidWorks.Interop.cosworks;
+using SolidWorks.Interop.sldworks;
+
+public partial class StaticRunner {
+    static ICWStudy SelectSavedStudy(IModelDoc2 doc, string name, string configuration) {
+        var manager = sim.ActiveDoc.StudyManager;
+        var indices = Enumerable.Range(0, manager.StudyCount).Where(i => {
+            var s = manager.GetStudy(i);
+            return s.AnalysisType == 0 && s.MeshType == 0 && (name == null || s.Name == name)
+                && (configuration == null || s.ConfigurationName == configuration);
+        }).ToArray();
+        Require(indices.Length == 1, "Found " + indices.Length + " matching solid static studies. Use inspect and select the saved study/configuration.");
+        var selected = manager.GetStudy(indices[0]);
+        var studyName = selected.Name;
+        var config = selected.ConfigurationName;
+        Require(doc.ConfigurationManager.ActiveConfiguration.Name == config || doc.ShowConfiguration2(config), "Cannot activate configuration " + config);
+        manager = sim.ActiveDoc.StudyManager;
+        manager.ActiveStudy = indices[0];
+        selected = manager.GetStudy(manager.ActiveStudy);
+        Require(selected.Name == studyName && selected.ConfigurationName == config
+            && doc.ConfigurationManager.ActiveConfiguration.Name == config, "Active study/configuration mismatch.");
+        return selected;
+    }
+
+    static object DescribeSelection(IModelDoc2 doc, object entity) {
+        var face = entity as IFace2;
+        var reference = entity == null ? null : doc.Extension.GetPersistReference3(entity) as byte[];
+        if (face == null) return new { kind = "other", persist_ref = reference };
+        var surface = face.IGetSurface();
+        var feature = face.IGetFeature();
+        return new { kind = "face", feature = feature == null ? null : feature.Name,
+            surface = surface.IsPlane() ? "plane" : surface.IsCylinder() ? "cylinder" : "other",
+            area_m2 = face.GetArea(), box_m = Numbers(face.GetBox()),
+            normal = surface.IsPlane() ? Numbers(face.Normal) : null, persist_ref = reference };
+    }
+
+    static object SavedBoundaryParameters(ICWLoadsAndRestraints item) {
+        if (item.Type == 35) { // Elastic support, exposed through ICWElasticConnector.
+            var s = (ICWElasticConnector)item;
+            return new { kind = "elastic_support", unit = ((swsUnit_e)s.Unit).ToString(),
+                stiffness_type = ((swsStiffnessType_e)s.StiffnessType).ToString(),
+                normal_stiffness = s.NormalStiffnessValue, shear_stiffness = s.ShearStiffnessValue };
+        }
+        if (item.Type == (int)swsLoadsAndRestraintsType_e.swsLoadsAndRestraintsTypeRestraint) {
+            var r = (ICWRestraint)item;
+            bool tx, ty, tz, rx, ry, rz;
+            double x, y, z, ax, ay, az;
+            r.GetTranslationComponentsValues2(out tx, out ty, out tz, out x, out y, out z);
+            r.GetRotationComponentsValues2(out rx, out ry, out rz, out ax, out ay, out az);
+            return new { kind = "restraint", restraint_type = ((swsRestraintType_e)r.RestraintType).ToString(),
+                unit_code = r.Unit, coordinate_type = r.GetCoordinateType(),
+                translation_enabled = new[] {tx, ty, tz}, translation = new[] {x, y, z},
+                rotation_enabled = new[] {rx, ry, rz}, rotation = new[] {ax, ay, az} };
+        }
+        if (item.Type == (int)swsLoadsAndRestraintsType_e.swsLoadsAndRestraintsTypeForce) {
+            var f = (ICWForce)item;
+            bool tx, ty, tz, rx, ry, rz;
+            double x, y, z, ax, ay, az;
+            f.GetForceComponentValues2(out tx, out ty, out tz, out x, out y, out z);
+            f.GetMomentComponentValues2(out rx, out ry, out rz, out ax, out ay, out az);
+            return new { kind = "force", force_type = ((swsForceType_e)f.ForceType).ToString(),
+                unit = ((swsForceUnit_e)f.Unit).ToString(), normal_force_or_torque = f.NormalForceOrTorqueValue,
+                components_enabled = new[] {tx, ty, tz}, components = new[] {x, y, z},
+                moments_enabled = new[] {rx, ry, rz}, moments = new[] {ax, ay, az},
+                nonuniform = f.IncludeNonUniformDistribution2 };
+        }
+        return new { kind = "native_definition_not_expanded", native_type = item.Type };
+    }
+
+    static object SavedDefinition(IModelDoc2 doc, ICWStudy study) {
+        var components = study.SolidManager;
+        int code;
+        Require(components.ComponentCount == 1, "This adapter expects a part.");
+        var component = components.GetComponentAt(0, out code);
+        Check(code, "Read simulation component");
+        var materials = new List<object>();
+        for (int i = 0; i < component.SolidBodyCount; i++) {
+            var body = component.GetSolidBodyAt(i, out code);
+            Check(code, "Read simulation body");
+            var material = body.GetSolidBodyMaterial();
+            Require(material != null, "Missing material on " + body.SolidBodyName);
+            var properties = new Dictionary<string,object>();
+            foreach (var key in new[] {"EX", "NUXY", "DENS", "SIGYLD"}) {
+                bool curve;
+                var value = material.GetPropertyByName2(0, key, out curve);
+                properties[key] = new { value, temperature_curve = curve };
+            }
+            materials.Add(new { body = body.SolidBodyName, name = material.MaterialName,
+                model_type = ((swsMaterialModelType_e)material.ModelType).ToString(), properties_SI = properties });
+        }
+        var definitions = new List<object>();
+        var manager = study.LoadsAndRestraintsManager;
+        for (int i = 0; i < manager.Count; i++) {
+            var item = manager.GetLoadsAndRestraints(i, out code);
+            Check(code, "Read boundary " + i);
+            var selected = new List<object>();
+            int selectionType;
+            for (int j = 0; j < item.EntityCount; j++) {
+                var entity = item.GetEntityAt(j, out selectionType);
+                Require(entity != null, "Missing entity on " + item.Name);
+                selected.Add(DescribeSelection(doc, entity));
+            }
+            var reference = item.GetReferenceGeometry(out selectionType);
+            var direction = item.GetDirection() as Array;
+            definitions.Add(new { name = item.Name, type_code = item.Type, state_raw = item.State, selected,
+                reference = reference == null ? null : DescribeSelection(doc, reference),
+                direction_raw = direction == null ? null : Numbers(direction), parameters = SavedBoundaryParameters(item) });
+        }
+        var opt = study.StaticStudyOptions;
+        return new { study = study.Name, configuration = study.ConfigurationName, materials, boundaries = definitions,
+            solver_type = opt.SolverType, large_displacement = opt.LargeDisplacement2, soft_springs = opt.UseSoftSpring2,
+            inertial_relief = opt.UseInertialRelief2, thermal_results = opt.ThermalResults, flow_pressure = opt.CheckFlowPressure,
+            contact_sets = study.ContactManager.ContactSetCount, component_contacts = study.ContactManager.ContactComponentCount };
+    }
+
+    sealed class SavedMaximum {
+        public int node;
+        public double value;
+        public double[] xyz_m;
+    }
+
+    sealed class SavedReading {
+        public int nodes, elements;
+        public SavedMaximum ures_max_mm, von_nodal_max_MPa;
+        public SupportReaction[] support_reactions;
+    }
+
+    static SupportReaction[] SavedSupportReactions(ICWStudy study) {
+        var groups = new List<SupportReaction>();
+        var manager = study.LoadsAndRestraintsManager;
+        for (int i = 0; i < manager.Count; i++) {
+            int code;
+            var item = manager.GetLoadsAndRestraints(i, out code);
+            Check(code, "Read support");
+            if (item.Type != 35 && item.Type != (int)swsLoadsAndRestraintsType_e.swsLoadsAndRestraintsTypeRestraint) continue;
+            var row = new SupportReaction { name = item.Name };
+            try {
+                int selectionType;
+                var faces = new object[item.EntityCount];
+                Require(faces.Length > 0, "Empty support selection.");
+                for (int j = 0; j < faces.Length; j++) {
+                    faces[j] = item.GetEntityAt(j, out selectionType);
+                    Require(faces[j] is IFace2, "Reaction query expects face selections.");
+                }
+                object combined, perFace;
+                study.Results.GetReactionForcesAndMomentsWithSelections(1, null, 0, faces, out combined, out perFace, out code);
+                Check(code, "Selected reaction");
+                var data = Numbers(combined);
+                Require(data.Length == 16 && data.Take(3).All(Finite), "Unexpected selected/model reaction array.");
+                row.force_N = data.Take(3).ToArray();
+            } catch (Exception ex) {
+                // Other result channels can still be measured on a study without reactions.
+                row.detail = ex.Message;
+            }
+            groups.Add(row);
+        }
+        return groups.ToArray();
+    }
+
+    static SavedMaximum Maximum(ICWMesh mesh, object data, int code) {
+        Check(code, "Read native extrema");
+        var values = Numbers(data);
+        Require(values.Length == 4 && values.All(Finite) && values[2] >= 1 && values[2] == Math.Truncate(values[2]), "Invalid extrema array.");
+        int node = checked((int)values[2]);
+        double x, y, z;
+        Check(mesh.GetNodeLocation(node, out x, out y, out z), "Locate maximum node");
+        var xyz = new[] {x, y, z};
+        Require(xyz.All(Finite), "Invalid node coordinates.");
+        return new SavedMaximum { node = node, value = values[3], xyz_m = xyz };
+    }
+
+    static SavedReading ReadSavedResults(ICWStudy study) {
+        var mesh = study.Mesh;
+        var results = study.Results;
+        Require(results != null, "No result object after solve.");
+        int code;
+        var u = results.GetMinMaxDisplacement((int)swsDisplacementComponent_e.swsDisplacementComponentURES, 1, null,
+            (int)swsLinearUnit_e.swsLinearUnitMillimeters, out code);
+        var displacement = Maximum(mesh, u, code);
+        var s = results.GetMinMaxStress((int)swsStressComponent_e.swsStressComponentVON, 0, 1, null,
+            (int)swsStrengthUnit_e.swsStrengthUnitNewtonPerSquareMillimeter, out code);
+        return new SavedReading { nodes = mesh.NodeCount, elements = mesh.ElementCount,
+            ures_max_mm = displacement, von_nodal_max_MPa = Maximum(mesh, s, code), support_reactions = SavedSupportReactions(study) };
+    }
+
+    static bool SameMaximum(SavedMaximum a, SavedMaximum b) {
+        return a.node == b.node && Close(a.value, b.value) && a.xyz_m.Zip(b.xyz_m, Close).All(equal => equal);
+    }
+
+    static void SelectEquationSolver(ICWStudy study,int? listingSolver) {
+        if (!listingSolver.HasValue) return;
+        int requested = (int)(listingSolver.Value == 5 ? swsSolverType_e.swsSolverTypeINTEL : swsSolverType_e.swsSolverTypeFFEPlus);
+        study.StaticStudyOptions.SolverType = requested;
+        Require(study.StaticStudyOptions.SolverType == requested, "Equation solver setting was not applied to the working study.");
+    }
+
+    static int? ActualListingSolver(string listing) {
+        if (listing == null || !File.Exists(listing)) return null;
+        foreach (string line in File.ReadLines(listing)) {
+            var match = Regex.Match(line, @"\(FISOL\)\s*=\s*(\d+)\s*$");
+            if (match.Success) return int.Parse(match.Groups[1].Value);
+        }
+        return null;
+    }
+
+    static void RerunSavedStudy(string requestPath, string dir) {
+        var frozen = Path.Combine(dir, "request.json");
+        File.Copy(requestPath, frozen);
+        var request = ReadObject(frozen);
+        Keys(request, "model", "configuration study model_sha256 mesh_scale equation_solver");
+        int? requestedSolver = RequestedListingSolver(request);
+        var model = TextField(request, "model");
+        Require(Path.IsPathRooted(model) && string.Equals(Path.GetExtension(model), ".sldprt", StringComparison.OrdinalIgnoreCase), "Expected an absolute SLDPRT path.");
+        var sourceHash = Hash(model);
+        if (request.ContainsKey("model_sha256"))
+            Require(SameDigest(sourceHash, TextField(request, "model_sha256")), "Approved model hash differs.");
+        var studyName = request.ContainsKey("study") ? TextField(request, "study") : null;
+        var config = request.ContainsKey("configuration") ? TextField(request, "configuration") : null;
+        var scale = request.ContainsKey("mesh_scale") ? Number(request["mesh_scale"], "mesh_scale") : 1.0;
+        Require(scale > 0, "mesh_scale must be positive.");
+        var copy = Path.Combine(dir, "work_" + Guid.NewGuid().ToString("N").Substring(0, 12) + ".sldprt");
+        File.Copy(model, copy);
+        File.SetAttributes(copy, FileAttributes.Normal);
+        Require(SameDigest(sourceHash, Hash(copy)), "Input changed during copying.");
+        bool owned;
+        var doc = OpenPart(copy, false, out owned);
+        SavedReading live;
+        string meshOnlyHash;
+        try {
+            var s = SelectSavedStudy(doc, studyName, config);
+            studyName = s.Name;
+            config = s.ConfigurationName;
+            var opt = s.StaticStudyOptions;
+            Require(!opt.LargeDisplacement2, "The selected study uses large displacement.");
+            opt.ResultFolder = dir;
+            Require(string.Equals(Path.GetFullPath(opt.ResultFolder).TrimEnd('\\'), dir.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase), "Result folder mismatch.");
+            SelectEquationSolver(s,requestedSolver);
+            Write(Path.Combine(dir, "definition.json"), SavedDefinition(doc, s));
+            var mesh = s.Mesh;
+            // Read and submit lengths in the same explicit unit.
+            const int metres = (int)swsLinearUnit_e.swsLinearUnitMeters;
+            mesh.Unit = metres;
+            Require(mesh.Unit == metres, "Cannot establish mesh length unit.");
+            var size = mesh.ElementSize * scale;
+            var tolerance = mesh.Tolerance * scale;
+            Require(Finite(size) && size > 0 && Finite(tolerance) && tolerance > 0, "Missing stored mesh lengths.");
+            if (scale != 1 && mesh.MesherType != 0) {
+                var min = mesh.MinElementSize * scale;
+                var max = mesh.MaxElementSize * scale;
+                Require(min > 0 && max >= min, "Invalid curvature mesh sizes.");
+                // Keep the interval valid while changing both bounds.
+                if (scale < 1) { mesh.MinElementSize = min; mesh.MaxElementSize = max; }
+                else { mesh.MaxElementSize = max; mesh.MinElementSize = min; }
+            }
+            Require(Directory.GetFiles(dir, "*.cwr").Length == 0, "A CWR existed before remeshing.");
+            int meshCode = s.CreateMesh(metres, size, tolerance);
+            var meshFiles = Directory.GetFiles(dir, "*.cwr");
+            Require(meshFiles.Length <= 1, "Multiple CWR files after meshing.");
+            meshOnlyHash = meshFiles.Length == 0 ? null : Hash(meshFiles[0]);
+            Write(Path.Combine(dir, "mesh.json"), new { code = meshCode, scale, size_m = size, tolerance_m = tolerance,
+                mesher = mesh.MesherType, quality = mesh.Quality, controls = mesh.MeshControlCount,
+                nodes = mesh.NodeCount, elements = mesh.ElementCount, failed = mesh.IsMeshFailed2, mesh_only_cwr_sha256 = meshOnlyHash });
+            Check(meshCode, "Create mesh");
+            Require(!mesh.IsMeshFailed2 && mesh.NodeCount > 0 && mesh.ElementCount > 0, "No valid mesh.");
+            SelectEquationSolver(s,requestedSolver);
+            int solverOption = s.StaticStudyOptions.SolverType;
+            var started = DateTime.UtcNow;
+            var solverCode = s.RunAnalysis();
+            ArchiveSolverLogs(dir);
+            var resultFiles = Directory.GetFiles(dir,"*.cwr");
+            string listing = resultFiles.Length == 1 ? Path.Combine(dir,SolverListingPath(resultFiles[0])) : null;
+            int? actualSolver = ActualListingSolver(listing);
+            Write(Path.Combine(dir, "solver.json"), new { code = solverCode, started_utc = started.ToString("o"),
+                finished_utc = DateTime.UtcNow.ToString("o"), sw_version = sw.RevisionNumber(), simulation_version = sim.VersionNumber,
+                solver_option_before_analysis = solverOption, actual_listing_solver = actualSolver });
+            Check(solverCode, "Run native study");
+            Require(!requestedSolver.HasValue || actualSolver == requestedSolver, "Requested equation solver differs from the actual FISOL in the current OUT.");
+            live = ReadSavedResults(s);
+            Write(Path.Combine(dir, "live.json"), live);
+            int error = 0, warnings = 0;
+            Require(doc.Save3(1, ref error, ref warnings) && error == 0, "Cannot save solved study: " + error);
+        } finally { if (owned) sw.CloseDoc(doc.GetTitle()); }
+        var files = Directory.GetFiles(dir, "*.cwr");
+        Require(files.Length == 1 && new FileInfo(files[0]).Length > 0, "Expected one fresh CWR.");
+        Require(meshOnlyHash == null || !SameDigest(meshOnlyHash, Hash(files[0])), "CWR still contains the mesh-stage bytes.");
+        SavedReading reopened;
+        doc = OpenPart(copy, true, out owned);
+        try {
+            reopened = ReadSavedResults(SelectSavedStudy(doc, studyName, config));
+            Write(Path.Combine(dir, "reopened.json"), reopened);
+        } finally { if (owned) sw.CloseDoc(doc.GetTitle()); }
+        Require(live.nodes == reopened.nodes && live.elements == reopened.elements
+            && SameMaximum(live.ures_max_mm, reopened.ures_max_mm) && SameMaximum(live.von_nodal_max_MPa, reopened.von_nodal_max_MPa), "Reopen readback differs.");
+        Require(SameDigest(sourceHash, Hash(model)), "Source part changed during rerun.");
+        bool? reactionMatch = SameSupportForces(live.support_reactions, reopened.support_reactions);
+        Write(Path.Combine(dir, "rerun.json"), new { study = studyName, configuration = config, step = 1,
+            component_frame = "model_global", source_sha256 = sourceHash, model = Path.GetFileName(copy), cwr = Path.GetFileName(files[0]),
+            reopened, reopen_matched = true, support_reopen_matched = reactionMatch, mesh_convergence = "not_assessed_by_single_run" });
+        var root = dir.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        var entries = Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories)
+            .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
+            .Select(f => new { path = f.Substring(root.Length).Replace('\\', '/'), length = new FileInfo(f).Length, sha256 = Hash(f) }).ToArray();
+        var manifest = Path.Combine(dir, "rerun-manifest.json");
+        Write(manifest, new { schema = "saved-static-study/1", files = entries });
+        Console.WriteLine(Json.Serialize(new { study = studyName, configuration = config, reopened, manifest, sha256 = Hash(manifest) }));
+    }
+}

@@ -207,6 +207,107 @@ class Workflow(unittest.TestCase):
         self.assertFalse(self.verify(expected, code=2)["ok"])
         self.assertFalse(self.verify(sha(self.seal), code=2)["ok"])
 
+    def test_saved_study_verification_binds_request_model_and_cwr(self):
+        run = self.work / "saved-study"
+        run.mkdir()
+        request = self.work / "saved-request.json"
+        write(request, dict(model=str(self.model), model_sha256=sha(self.model), study="Load A"))
+        shutil.copyfile(request, run / "request.json")
+        measured = dict(nodes=17, elements=4, ures_max_mm=dict(node=9, value=0.5, xyz_m=[0, 1, 0]),
+                        von_nodal_max_MPa=dict(node=8, value=1.5, xyz_m=[0, 0, 1]))
+        for name in ("live.json", "reopened.json"):
+            write(run / name, measured)
+        write(run / "definition.json", dict(study="Load A", configuration="Default"))
+        write(run / "mesh.json", dict(code=0, nodes=17, elements=4))
+        write(run / "solver.json", dict(code=0))
+        (run / "work.sldprt").write_bytes(b"solved copy")
+        cwr = run / "work.cwr"
+        cwr.write_bytes(b"result ABC")
+        write(run / "rerun.json", dict(study="Load A", configuration="Default", source_sha256=sha(self.model),
+                                      model="work.sldprt", cwr="work.cwr", reopen_matched=True, reopened=measured))
+        manifest = run / "rerun-manifest.json"
+        def inventory():
+            entries = [dict(path=p.relative_to(run).as_posix(), length=p.stat().st_size, sha256=sha(p))
+                       for p in run.rglob("*") if p != manifest and p.is_file()]
+            write(manifest, dict(schema="saved-static-study/1", files=entries))
+        inventory()
+        def verify(code=0):
+            return json.loads(self.native("verify", manifest, code=code, RunDirectory=run,
+                                          InputsFile=request, ExpectedSha256=sha(manifest)))
+        legacy = verify()
+        self.assertTrue(legacy["ok"])
+        self.assertEqual(legacy["solver_listing"]["status"], "not_recorded")
+        write(run / "definition.json", dict(study="Load B", configuration="Default"))
+        inventory()
+        self.assertIn("definition", verify(2)["error"])
+        write(run / "definition.json", dict(study="Load A", configuration="Default"))
+        inventory()
+        # Re-pin a self-inconsistent evidence bundle to test semantic checks independently of byte hashes.
+        live = dict(measured, support_reactions=[dict(name="Left", force_N=[0, 2, 0], detail=None)])
+        reopened = copy.deepcopy(live)
+        reopened["support_reactions"][0]["force_N"][1] = 1
+        summary = read(run / "rerun.json")
+        summary.update(support_reopen_matched=True, reopened=reopened)
+        write(run / "live.json", live)
+        write(run / "reopened.json", reopened)
+        write(run / "rerun.json", summary)
+        inventory()
+        self.assertIn("support_reopen_matched", verify(2)["error"])
+        summary["support_reopen_matched"] = False
+        write(run / "rerun.json", summary)
+        inventory()
+        self.assertIs(verify()["support_reopen_matched"], False)
+        live["support_reactions"][0].update(force_N=None, detail="unavailable")
+        summary["support_reopen_matched"] = None
+        write(run / "live.json", live)
+        write(run / "rerun.json", summary)
+        inventory()
+        self.assertIsNone(verify()["support_reopen_matched"])
+        live["support_reactions"] = copy.deepcopy(reopened["support_reactions"])
+        summary["support_reopen_matched"] = True
+        write(run / "live.json", live)
+        write(run / "rerun.json", summary)
+        inventory()
+        self.assertIs(verify()["support_reopen_matched"], True)
+        (run / "solver-logs").mkdir()
+        listing = run / "solver-logs/work.OUT"
+        listing_text = ("International System of Units, SI, is used for all input/output data.\n"
+                        "(NUMNP) = 17\n(NUME) = 4\n(NLCASE) = 1\n(FISOL) = 5\n"
+                        "MAXIMUM RESULTANT DISPLACEMENT\nNODE 9\nMAX. 5.00000E-04\n"
+                        "MAXIMUM NODAL VON MISES STRESS & ERROR ESTIMATE FOR LOAD CASE 1\n"
+                        "********\nNODE 8\nMAX. 0.15000E+07\n")
+        listing.write_text(listing_text, encoding="ascii")
+        inventory()
+        checked = verify()["solver_listing"]
+        self.assertEqual((checked["status"], checked["flags"]["FISOL"]), ("matched", 5))
+        base_request = read(request)
+        write(request, dict(base_request, equation_solver="intel_direct_sparse"))
+        shutil.copyfile(request, run / "request.json")
+        inventory()
+        self.assertTrue(verify()["ok"])
+        listing.write_text(listing_text.replace("(FISOL) = 5", "(FISOL) = 2"), encoding="ascii")
+        inventory()
+        self.assertIn("FISOL", verify(2)["error"])
+        write(request, base_request)
+        shutil.copyfile(request, run / "request.json")
+        listing.write_text(listing_text.replace("NODE 9", "NODE 10"), encoding="ascii")
+        inventory()
+        self.assertEqual(verify()["solver_listing"]["status"], "values_agree_nodes_differ")
+        listing.write_text(listing_text.replace("5.00000E-04", "5.00000E-01"), encoding="ascii")
+        inventory()
+        self.assertIn("URES", verify(2)["error"])
+        listing.write_text(listing_text.replace("(NLCASE) = 1", "(NLCASE) = 2"), encoding="ascii")
+        inventory()
+        self.assertEqual(verify()["solver_listing"]["status"], "unsupported_listing")
+        cwr.write_bytes(b"result XYZ")
+        self.assertIn("work.cwr", verify(2)["error"])
+        cwr.write_bytes(b"result ABC")
+        write(request, dict(model=str(self.model), study="Another study"))
+        self.assertIn("request differs", verify(2)["error"])
+        shutil.copyfile(run / "request.json", request)
+        self.model.write_bytes(b"another model")
+        self.assertIn("model differs", verify(2)["error"])
+
     def test_cross_run_and_no_overwrite(self):
         receipt = self.make_seal()
         call = ["pwsh", "-NoProfile", "-File", CLI, "-Action", "seal", "-InputFile", self.summary,
@@ -258,6 +359,93 @@ class Workflow(unittest.TestCase):
         for optimized in (False, True):
             result = self.grade(code=2, optimized=optimized)
             self.assertIn("Independent numerical gates", result["error"])
+
+    def independent_reference(self):
+        case = read(self.case)
+        case.pop("criterion")
+        write(self.case, case)
+        return {
+            "schema_version": 1,
+            "model": {"sha256": sha(self.model).upper(), "configuration": "Default", "representation": "solid"},
+            "load_case": {
+                "analysis_type": "linear_static", "result_step": 1, "connections": [],
+                "material": {"young_pa": 1e9, "poisson": .25, "density_kg_m3": 1},
+                "restraints": [{"kind": "fixed_face", "axis": "Z", "side": "min", "coordinate_m": 0}],
+                "loads": [{"kind": "gravity", "frame": "model_global", "vector_m_s2": [-8, 0, 0]}],
+            },
+            "metric": {
+                "quantity": "displacement", "unit": "m", "component": "X", "aggregation": "min",
+                "sampling": "nodal", "frame": "model_global", "surface": "not_applicable",
+                "value_mode": "negative_magnitude",
+                "region": {"kind": "planar_face", "axis": "Z", "side": "max", "coordinate_m": 1},
+            },
+            "value": .001125, "source": "Independent synthetic bend reference",
+            "tolerance": {"unit": "m", "absolute": .000125, "relative": 0, "source": "Registered tolerance"},
+        }
+
+    def score_reference(self, reference, code=0):
+        path = self.work / "reference.json"
+        write(path, reference)
+        return self.grade(code=code, extra=["--reference", path, "--reference-sha256", sha(path)])
+
+    def test_reference_comparison_gates_scope_units_and_tolerance(self):
+        reference = self.independent_reference()
+        self.make_seal()
+        verified = self.score_reference(reference)
+        self.assertTrue(verified["evidence_verified"])
+        self.assertEqual(verified["comparison"]["value"], .001)
+        self.assertEqual(verified["comparison"]["margin"], 0)
+        self.assertEqual(verified["compliance"], "met")
+        tighter = copy.deepcopy(reference)
+        tighter["tolerance"]["absolute"] = .000124
+        self.assertEqual(self.score_reference(tighter, code=3)["compliance"], "unmet")
+
+        unknown = copy.deepcopy(reference)
+        unknown["load_case"]["result_step"] = 21
+        unknown["load_case"]["loads"][0]["vector_m_s2"] = [-4, 0, 0]
+        unknown["model"]["sha256"] = "a"*64
+        unknown["metric"]["component"] = "Y"
+        unknown["metric"]["value_mode"] = "signed"
+        unknown["metric"]["region"] = {"kind": "whole_model"}
+        unknown["metric"].pop("unit")
+        unknown.pop("tolerance")
+        decision = self.score_reference(unknown, code=4)
+        self.assertEqual(decision["compliance"], "indeterminate")
+        self.assertIsNone(decision["comparison"])
+        self.assertEqual({issue["field"] for issue in decision["issues"]}, {
+            "load_case.result_step", "load_case.loads[0].vector_m_s2[0]", "model.sha256", "metric.component",
+            "metric.value_mode", "metric.region.kind", "metric.region.axis", "metric.region.side",
+            "metric.region.coordinate_m", "metric.unit", "reference.tolerance",
+        })
+
+    def test_reference_is_only_read_after_verification(self):
+        reference = self.independent_reference()
+        self.make_seal()
+        path = self.work / "reference.json"
+        write(path, reference)
+        frozen_hash = sha(path)
+        write(path, dict(reference, value=10))
+        self.assertIn("SHA-256 mismatch", self.grade(code=2, extra=[
+            "--reference", path, "--reference-sha256", frozen_hash])["error"])
+        path.unlink()
+        self.assertIn("reference.json", self.grade(code=2, extra=[
+            "--reference", path, "--reference-sha256", frozen_hash])["error"])
+        part = Path(self.rows[-1]["cwr"])
+        part.write_bytes(b"changed CWR")
+        blocked = self.grade(code=2, extra=["--reference", path, "--reference-sha256", frozen_hash])
+        self.assertIn(part.name, blocked["error"])
+        self.assertNotIn("reference.json", blocked["error"])
+        self.assertEqual(blocked["compliance"], "indeterminate")
+
+    def test_reference_needs_numerically_valid_measurement(self):
+        reference = self.independent_reference()
+        self.req["mesh_rel_tol"] = .01
+        self.persist(valid=False)
+        self.make_seal()
+        decision = self.score_reference(reference, code=4)
+        self.assertTrue(decision["evidence_verified"])
+        self.assertFalse(decision["numerically_valid"])
+        self.assertEqual([issue["reason"] for issue in decision["issues"]], ["numerical_evidence_insufficient"])
 
 
 if __name__ == "__main__":

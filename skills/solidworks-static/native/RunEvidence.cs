@@ -159,7 +159,7 @@ public partial class StaticRunner {
             string log=stem+"-BenchMark-Solver.txt";
             object solver=null;
             if(File.Exists(bundle.Local(log))) solver=SolverLog(bundle.Attach(log,true),row,log);
-            foreach(string sidecar in new[]{stem+".gsz",folder+"/PerformanceLog.txt"})
+            foreach(string sidecar in new[]{stem+".gsz",folder+"/PerformanceLog.txt",folder+"/"+SolverListingPath(cwr)})
                 if(File.Exists(bundle.Local(sidecar))) bundle.Attach(sidecar);
             result.levels.Add(new {record=recordFile,model=model,cwr=cwr,solver=solver,
                 input_sha256=result.modelHash,request_sha256=result.requestHash,model_sha256=bundle.files[model].sha256,cwr_sha256=bundle.files[cwr].sha256});
@@ -240,8 +240,87 @@ public partial class StaticRunner {
                 mesh_relative_change=data.gates.mesh_relative_change,mesh_change_percent=100*data.gates.mesh_relative_change},
             engineering_requirement="not_specified"};
     }
-    static bool Verify(string path,string expected,Bundle bundle,Dictionary<string,object> source) {
-        var seal=ReadPinned(path,expected);
+    static SupportReaction[] ReadSupportForces(Dictionary<string,object> reading) {
+        var rows=Field(reading,"support_reactions") as IList;
+        Require(rows!=null,"Expected support_reactions array.");
+        return rows.Cast<object>().Select(raw => {
+            var row=ObjectAt(raw,"support reaction");
+            var support=new SupportReaction {name=TextField(row,"name"),detail=row.ContainsKey("detail") ? row["detail"] as string : null};
+            object force;
+            Require(row.TryGetValue("force_N",out force),"Missing support force_N.");
+            if(force!=null) {
+                NumberArray(force,"support force_N",3);
+                support.force_N=((IList)force).Cast<object>().Select(Convert.ToDouble).ToArray();
+            }
+            return support;
+        }).ToArray();
+    }
+
+    static void VerifySavedManifest(Dictionary<string,object> manifest,Bundle bundle,string approvedRequest,Dictionary<string,object> request) {
+        var rows=Field(manifest,"files") as IList;
+        Require(rows!=null,"Missing saved-study inventory.");
+        var digests=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+        foreach(var raw in rows) {
+            var row=ObjectAt(raw,"file");
+            var relative=TextField(row,"path");
+            var path=bundle.Local(relative);
+            var digest=TextField(row,"sha256");
+            Require(File.Exists(path) && new FileInfo(path).Length==Number(Field(row,"length"),"length")
+                && SameDigest(Hash(path),digest),"Missing or changed saved-study evidence: "+relative);
+            digests.Add(relative,digest);
+        }
+        foreach(var name in new[]{"request.json","definition.json","mesh.json","solver.json","live.json","reopened.json","rerun.json"})
+            Require(digests.ContainsKey(name),"Omitted saved-study evidence: "+name);
+        Require(SameDigest(Hash(approvedRequest),digests["request.json"]),"Approved rerun request differs.");
+        var summary=ReadPinned(bundle.Local("rerun.json"),digests["rerun.json"]);
+        var source=TextField(request,"model");
+        var inputHash=TextField(summary,"source_sha256");
+        Require(Path.IsPathRooted(source) && SameDigest(Hash(source),inputHash),"Approved source model differs.");
+        if(request.ContainsKey("model_sha256"))
+            Require(SameDigest(TextField(request,"model_sha256"),inputHash),"Source differs from the pinned request.");
+        var definition=ReadPinned(bundle.Local("definition.json"),digests["definition.json"]);
+        foreach(var key in new[]{"configuration","study"}) {
+            string identity=TextField(summary,key);
+            Require(TextField(definition,key)==identity,"Saved-study definition disagrees with summary: "+key);
+            if(request.ContainsKey(key)) Require(TextField(request,key)==identity,"Saved-study identity differs: "+key);
+        }
+        foreach(var key in new[]{"model","cwr"})
+            Require(digests.ContainsKey(TextField(summary,key)),"Missing native artifact: "+key);
+        Require(Path.GetExtension(TextField(summary,"model")).Equals(".sldprt",StringComparison.OrdinalIgnoreCase)
+            && Path.GetExtension(TextField(summary,"cwr")).Equals(".cwr",StringComparison.OrdinalIgnoreCase),"Invalid native artifact types.");
+        var live=ReadPinned(bundle.Local("live.json"),digests["live.json"]);
+        var reopened=ReadPinned(bundle.Local("reopened.json"),digests["reopened.json"]);
+        var mesh=ReadPinned(bundle.Local("mesh.json"),digests["mesh.json"]);
+        var solver=ReadPinned(bundle.Local("solver.json"),digests["solver.json"]);
+        Require(Number(Field(mesh,"code"),"mesh code")==0 && Number(Field(solver,"code"),"solver code")==0,"Native solve did not succeed.");
+        foreach(var key in new[]{"nodes","elements"})
+            Require(Number(Field(mesh,key),key)>0 && SameJson(mesh[key],Field(live,key)) && SameJson(mesh[key],Field(reopened,key)),"Mesh readback differs: "+key);
+        foreach(var key in new[]{"ures_max_mm","von_nodal_max_MPa"}) {
+            var a=ObjectAt(Field(live,key),key);
+            var b=ObjectAt(Field(reopened,key),key);
+            NumberArray(Field(a,"xyz_m"),"live coordinates",3);
+            NumberArray(Field(b,"xyz_m"),"reopened coordinates",3);
+            var xyzA=((IList)a["xyz_m"]).Cast<object>().Select(Convert.ToDouble);
+            var xyzB=((IList)b["xyz_m"]).Cast<object>().Select(Convert.ToDouble);
+            Require(SameJson(Field(a,"node"),Field(b,"node")) && Close(Number(Field(a,"value"),key),Number(Field(b,"value"),key))
+                && xyzA.Zip(xyzB,Close).All(equal=>equal),"Saved maximum differs after reopen: "+key);
+        }
+        Require(object.Equals(Field(summary,"reopen_matched"),true) && SameJson(Field(summary,"reopened"),reopened),
+            "Saved-study readback differs from summary.");
+        bool? supportMatch=null;
+        if(live.ContainsKey("support_reactions") || reopened.ContainsKey("support_reactions") || summary.ContainsKey("support_reopen_matched")) {
+            supportMatch=SameSupportForces(ReadSupportForces(live),ReadSupportForces(reopened));
+            object claim;
+            Require(summary.TryGetValue("support_reopen_matched",out claim) && object.Equals(claim,supportMatch),
+                "support_reopen_matched conflicts with the live and reopened support forces.");
+        }
+        string listingPath=SolverListingPath(TextField(summary,"cwr")), listingDigest;
+        digests.TryGetValue(listingPath,out listingDigest);
+        var listing=CheckSavedListing(bundle.Local(listingPath),listingPath,listingDigest,mesh,reopened,RequestedListingSolver(request));
+        Console.WriteLine(Json.Serialize(new {ok=true,files=digests.Count,source_sha256=inputHash,study=summary["study"],
+            support_reopen_matched=supportMatch,solver_listing=listing,reopened}));
+    }
+    static bool Verify(Dictionary<string,object> seal,Bundle bundle,Dictionary<string,object> source) {
         Require(TextField(seal,"kind")=="static_run_seal" && Number(Field(seal,"schema_version"),"schema_version")==1,"Unsupported seal version.");
         var refs=ObjectAt(Field(seal,"files"),"files");
         var checks=new List<object>();

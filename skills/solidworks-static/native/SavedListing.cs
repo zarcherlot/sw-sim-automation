@@ -1,0 +1,128 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Text.RegularExpressions;
+
+public partial class StaticRunner {
+    // Compare only the English, SI, single-load-case listing associated with this CWR.
+    sealed class PrintedPeak {
+        public int node;
+        public string token;
+    }
+
+    sealed class SolverListing {
+        public bool si, ambiguous;
+        public string sha256;
+        public readonly Dictionary<string,int> flags=new Dictionary<string,int>();
+        public readonly Dictionary<string,PrintedPeak> peaks=new Dictionary<string,PrintedPeak>();
+
+        public bool SingleStaticCase {
+            get {
+                int cases, mode;
+                return si && !ambiguous && flags.TryGetValue("NLCASE",out cases) && cases==1 &&
+                    (!flags.TryGetValue("MODEX",out mode) || mode==0) && flags.ContainsKey("NUMNP") && flags.ContainsKey("NUME");
+            }
+        }
+
+        public bool TryPeak(string channel,out PrintedPeak peak) {
+            return peaks.TryGetValue(channel,out peak) && peak.token!=null;
+        }
+    }
+
+    static string SolverListingPath(string cwr) {
+        return "solver-logs/"+Path.GetFileNameWithoutExtension(cwr)+".OUT";
+    }
+
+    static double LastPrintedUnit(string token) {
+        var pieces=token.ToUpperInvariant().Replace('D','E').Split('E');
+        int exponent=pieces.Length==1 ? 0 : int.Parse(pieces[1],CultureInfo.InvariantCulture);
+        int point=pieces[0].IndexOf('.');
+        int decimals=point<0 ? 0 : pieces[0].Length-point-1;
+        return Math.Pow(10.0,exponent-decimals);
+    }
+
+    static double PrintedValue(PrintedPeak peak) {
+        return double.Parse(peak.token.Replace('D','E'),CultureInfo.InvariantCulture);
+    }
+
+    static double PrintedWindow(PrintedPeak peak,double actual) {
+        // The result API exports a float. Allow half a printed digit and its float roundoff.
+        return 0.5*LastPrintedUnit(peak.token)+Math.Abs(actual)*5.960464477539063e-8;
+    }
+
+    static bool CheckPrintedPeak(PrintedPeak peak,Dictionary<string,object> reading,double toSI,string channel) {
+        double printed=PrintedValue(peak);
+        double actual=Number(Field(reading,"value"),channel)*toSI;
+        Require(Finite(printed) && Finite(actual) && Math.Abs(printed-actual)<=PrintedWindow(peak,actual),
+            "Native solver listing disagrees with "+channel+" at printed precision.");
+        return peak.node==Number(Field(reading,"node"),channel+" node");
+    }
+
+    static SolverListing ReadSolverListing(string path,string expectedDigest=null) {
+        var listing=new SolverListing();
+        var control=new Regex(@"\((NUMNP|NUME|NLCASE|MODEX|FISOL|IGRAV|ITHERM|ISOFT)\)\s*=\s*(\d+)\s*$");
+        var stress=new Regex(@"^MAXIMUM NODAL VON MISES STRESS & ERROR ESTIMATE FOR LOAD CASE\s+1$");
+        var node=new Regex(@"^NODE\s+(\d+)$");
+        var max=new Regex(@"^MAX\.\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[ED][+-]?\d+)?)$");
+        PrintedPeak current=null;
+        using(var stream=File.OpenRead(path)) {
+            using(var hash=System.Security.Cryptography.SHA256.Create())
+                listing.sha256=BitConverter.ToString(hash.ComputeHash(stream)).Replace("-","").ToLowerInvariant();
+            Require(expectedDigest==null || SameDigest(listing.sha256,expectedDigest),"Solver listing changed.");
+            stream.Position=0;
+            using(var reader=new StreamReader(stream)) {
+                string line;
+                while((line=reader.ReadLine())!=null) {
+                    line=line.Trim().ToUpperInvariant();
+                    if(line.Contains("INTERNATIONAL SYSTEM OF UNITS, SI")) listing.si=true;
+                    var flag=control.Match(line);
+                    if(flag.Success) {
+                        string key=flag.Groups[1].Value;
+                        int observed=int.Parse(flag.Groups[2].Value,CultureInfo.InvariantCulture), previous;
+                        listing.ambiguous|=listing.flags.TryGetValue(key,out previous) && previous!=observed;
+                        listing.flags[key]=observed;
+                    }
+                    if(line=="MAXIMUM RESULTANT DISPLACEMENT" || stress.IsMatch(line)) {
+                        string channel=line=="MAXIMUM RESULTANT DISPLACEMENT" ? "URES" : "VON";
+                        listing.ambiguous|=listing.peaks.ContainsKey(channel);
+                        current=new PrintedPeak();
+                        listing.peaks[channel]=current;
+                    } else if(current!=null && line.Length>0 && line.Trim('*').Length>0) {
+                        var id=node.Match(line);
+                        var value=max.Match(line);
+                        if(id.Success && current.node==0) current.node=int.Parse(id.Groups[1].Value,CultureInfo.InvariantCulture);
+                        else {
+                            if(value.Success && current.node>0) current.token=value.Groups[1].Value;
+                            current=null;
+                        }
+                    }
+                }
+            }
+        }
+        return listing;
+    }
+
+    static object CheckSavedListing(string path,string relative,string digest,Dictionary<string,object> mesh,
+                                    Dictionary<string,object> readings,int? requiredSolver) {
+        if(digest==null) {
+            Require(!requiredSolver.HasValue,"Missing solver listing for requested equation_solver.");
+            return new {status="not_recorded"};
+        }
+        var listing=ReadSolverListing(path,digest);
+        var flags=listing.flags;
+        PrintedPeak u,s;
+        int actual;
+        Require(!requiredSolver.HasValue || (flags.TryGetValue("FISOL",out actual) && actual==requiredSolver.Value),
+            "Actual FISOL differs from the requested equation_solver.");
+        if(!listing.SingleStaticCase || !listing.TryPeak("URES",out u) || !listing.TryPeak("VON",out s))
+            return new {status="unsupported_listing",file=relative,flags};
+        Require(flags["NUMNP"]==Number(Field(mesh,"nodes"),"nodes") && flags["NUME"]==Number(Field(mesh,"elements"),"elements"),
+            "Native solver listing mesh counts disagree.");
+        bool uNode=CheckPrintedPeak(u,ObjectAt(Field(readings,"ures_max_mm"),"URES"),0.001,"URES");
+        bool sNode=CheckPrintedPeak(s,ObjectAt(Field(readings,"von_nodal_max_MPa"),"VON"),1e6,"VON");
+        // Tied peaks may legitimately resolve to different nodes in the two output channels.
+        return new {status=uNode && sNode ? "matched" : "values_agree_nodes_differ",file=relative,flags,
+            ures_m=u.token,ures_node=u.node,ures_node_matched=uNode,von_Pa=s.token,von_node=s.node,von_node_matched=sNode};
+    }
+}
