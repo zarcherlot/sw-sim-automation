@@ -33,6 +33,25 @@ public partial class StaticRunner {
         public double centroid_mm, area_mm2, radius_mm, axis_offset_mm, direction;
     }
 
+    sealed class FaceForceLoad {
+        public FaceForceTarget target;
+        public double[] force_N;
+    }
+
+    static FaceForceLoad[] ReadVectorFaceLoads(object raw) {
+        var entries = raw as IList;
+        Require(entries != null && entries.Count > 0, "loads must contain one or more face loads.");
+        return entries.Cast<object>().Select((value, i) => {
+            string field = "loads[" + i + "]";
+            var entry = ObjectAt(value, field);
+            Keys(entry, "face force_N");
+            var vector = FaceForceVector(entry["force_N"], field + ".force_N");
+            double magnitude = Norm(vector);
+            Require(Finite(magnitude) && magnitude > 0, field + ": expected a nonzero finite total force.");
+            return new FaceForceLoad { target = ReadFaceForceTarget(entry["face"], field + ".face", true), force_N = vector };
+        }).ToArray();
+    }
+
     static FaceForceTarget ReadFaceForceTarget(object raw, string field, bool typed) {
         var data = ObjectAt(raw, field);
         string surface = typed ? TextField(data, "surface") : "plane";
@@ -183,6 +202,30 @@ public partial class StaticRunner {
                 "Saved material differs from the input.");
     }
 
+    static void AddFaceForceSupport(ICWLoadsAndRestraintsManager manager, IFace2[] fixedFaces) {
+        int code;
+        manager.AddRestraint((int)swsRestraintType_e.swsRestraintTypeFixed, fixedFaces.Cast<object>().ToArray(), null, out code);
+        Check(code, "Add fixed support");
+    }
+
+    static ICWLoadsAndRestraints[] ReadFaceForceBoundaries(ICWLoadsAndRestraintsManager manager, IFace2[] fixedFaces, int loadCount) {
+        Require(manager.Count == loadCount + 1, "Unexpected number of fixtures and loads.");
+        var items = Enumerable.Range(0, manager.Count).Select(i => {
+            int error;
+            var item = manager.GetLoadsAndRestraints(i, out error);
+            Check(error, "Read committed boundary " + i);
+            return item;
+        }).ToArray();
+        var support = items.Single(item => item.Type == (int)swsLoadsAndRestraintsType_e.swsLoadsAndRestraintsTypeRestraint);
+        var selected = SavedBoundarySelections(support, null);
+        Require(((ICWRestraint)support).RestraintType == (int)swsRestraintType_e.swsRestraintTypeFixed &&
+            selected.Length == fixedFaces.Length && fixedFaces.All(face => selected.Count(entity => sw.IsSame(entity, face) == 1) == 1),
+            "Saved fixed support does not match the selected faces.");
+        var loads = items.Where(item => item.Type == (int)swsLoadsAndRestraintsType_e.swsLoadsAndRestraintsTypeForce).ToArray();
+        Require(loads.Length == loadCount, "Unexpected number of saved face forces.");
+        return loads;
+    }
+
     static void ApplyNormalFaceForce(ICWStudy study, IFace2[] fixedFaces, IFace2 loadedFace, double[] appliedForce) {
         var normal = Numbers(loadedFace.Normal);
         // The signed normal force uses compression as positive in the native API.
@@ -193,8 +236,7 @@ public partial class StaticRunner {
             "The global force vector must be normal to the selected plane.");
         var manager = study.LoadsAndRestraintsManager;
         int code, selection;
-        manager.AddRestraint((int)swsRestraintType_e.swsRestraintTypeFixed, fixedFaces.Cast<object>().ToArray(), null, out code);
-        Check(code, "Add fixed support");
+        AddFaceForceSupport(manager, fixedFaces);
         var force = manager.AddForce3((int)swsForceType_e.swsForceTypeNormal,
             (int)swsSelectionType_e.swsSelectionFaceEdgeVertexPoint, -1, 0, 0, 0, new double[0], new double[0],
             false, false, 0, 0, 0, magnitude, Enumerable.Repeat(1.0, 6).ToArray(), false, false,
@@ -204,43 +246,70 @@ public partial class StaticRunner {
         force.Unit = (int)swsForceUnit_e.swsForceUnitNOrNm;
         force.NormalForceOrTorqueValue = signedMagnitude;
         Check(force.ForceEndEdit(), "Set signed normal force in newtons");
-        Require(manager.Count == 2, "Expected one fixture and one load.");
-        var items = Enumerable.Range(0, manager.Count).Select(i => {
-            int error;
-            var item = manager.GetLoadsAndRestraints(i, out error);
-            Check(error, "Read committed boundary " + i);
-            return item;
-        }).ToArray();
-        var savedSupport = items.Single(item => item.Type == (int)swsLoadsAndRestraintsType_e.swsLoadsAndRestraintsTypeRestraint);
-        var savedLoad = items.Single(item => item.Type == (int)swsLoadsAndRestraintsType_e.swsLoadsAndRestraintsTypeForce);
-        var fixture = (ICWRestraint)savedSupport;
+        var savedLoad = ReadFaceForceBoundaries(manager, fixedFaces, 1).Single();
         var savedForce = (ICWForce)savedLoad;
         var direction = Numbers(savedLoad.GetDirection());
-        var selected = Enumerable.Range(0, savedSupport.EntityCount).Select(i => savedSupport.GetEntityAt(i, out selection)).ToArray();
-        bool supportMatches = selected.Length == fixedFaces.Length &&
-            fixedFaces.All(f => selected.Count(s => sw.IsSame(s, f) == 1) == 1);
         bool loadMatches = savedLoad.EntityCount == 1 && sw.IsSame(savedLoad.GetEntityAt(0, out selection), loadedFace) == 1;
         // GetDirection exposes the normal axis. The signed value and CAD normal determine traction.
         bool directionMatches = direction.Length == 3 && direction.All(Finite) &&
             Math.Abs(Math.Abs(FaceForceDot(direction, normal)) - 1) <= 1e-7;
-        Require(fixture.RestraintType == (int)swsRestraintType_e.swsRestraintTypeFixed
-                && supportMatches
-                && savedForce.ForceType == (int)swsForceType_e.swsForceTypeNormal
+        Require(savedForce.ForceType == (int)swsForceType_e.swsForceTypeNormal
                 && savedForce.Unit == (int)swsForceUnit_e.swsForceUnitNOrNm && !savedForce.IncludeNonUniformDistribution2
                 && loadMatches && directionMatches && Close(savedForce.NormalForceOrTorqueValue, signedMagnitude)
                 && Math.Sign(savedForce.NormalForceOrTorqueValue) == Math.Sign(signedMagnitude),
-                "Native boundary readback differs: " + Json.Serialize(new { supportMatches, loadMatches, direction,
-                    restraint_type = fixture.RestraintType, force_type = savedForce.ForceType, force_unit = savedForce.Unit,
+                "Native boundary readback differs: " + Json.Serialize(new { loadMatches, direction,
+                    force_type = savedForce.ForceType, force_unit = savedForce.Unit,
                     native_force = savedForce.NormalForceOrTorqueValue, nonuniform = savedForce.IncludeNonUniformDistribution2,
                     expected_force_N = appliedForce, boundary_count = manager.Count }));
+    }
+
+    static void ApplyVectorFaceForces(ICWStudy study, IFeature basis, IFace2[] fixedFaces, IFace2[] loadedFaces,
+                                      FaceForceLoad[] loads) {
+        var manager = study.LoadsAndRestraintsManager;
+        AddFaceForceSupport(manager, fixedFaces);
+        for (int i = 0; i < loads.Length; i++) {
+            var vector = loads[i].force_N;
+            int componentMask = (vector[0] != 0 ? 1 : 0) | (vector[1] != 0 ? 2 : 0) | (vector[2] != 0 ? 4 : 0);
+            int code;
+            // Selected direction in the identity XY plane basis, with one total force per face.
+            manager.AddForce3((int)swsForceType_e.swsForceTypeForceOrMoment,
+                (int)swsSelectionType_e.swsSelectionFaceEdgeVertexPoint, 2, 0, 0, 0, new double[0], new double[0],
+                false, false, 0, 0, componentMask, 0, vector.Concat(new double[3]).ToArray(), false, false,
+                new object[] { loadedFaces[i] }, basis, false, out code);
+            Check(code, "Add uniform vector force to loaded face " + (i + 1));
+        }
+
+        var matched = new HashSet<int>();
+        foreach (var item in ReadFaceForceBoundaries(manager, fixedFaces, loads.Length)) {
+            int selectionType;
+            var reference = item.GetReferenceGeometry(out selectionType);
+            Require(reference != null && sw.IsSame(reference, basis) == 1, "Saved force reference differs: " + item.Name);
+            var selected = SavedBoundarySelections(item, reference).Where(entity => sw.IsSame(entity, basis) != 1).ToArray();
+            Require(selected.Length == 1 && selected[0] is IFace2, "Expected one selected face on " + item.Name);
+            int index = Array.FindIndex(loadedFaces, face => sw.IsSame(face, selected[0]) == 1);
+            Require(index >= 0 && matched.Add(index), "Unexpected or repeated loaded face on " + item.Name);
+            var force = (ICWForce)item;
+            bool fx, fy, fz, mx, my, mz;
+            double x, y, z, ignoredX, ignoredY, ignoredZ;
+            force.GetForceComponentValues2(out fx, out fy, out fz, out x, out y, out z);
+            force.GetMomentComponentValues2(out mx, out my, out mz, out ignoredX, out ignoredY, out ignoredZ);
+            var enabled = new[] { fx, fy, fz };
+            var vector = new[] { fx ? x : 0, fy ? y : 0, fz ? z : 0 };
+            var expected = loads[index].force_N;
+            Require(force.ForceType == (int)swsForceType_e.swsForceTypeForceOrMoment &&
+                force.Unit == (int)swsForceUnit_e.swsForceUnitNOrNm && !force.IncludeNonUniformDistribution2 &&
+                !mx && !my && !mz && enabled.SequenceEqual(expected.Select(v => v != 0)) &&
+                VectorDifference(vector, expected) <= 1e-7 * Norm(expected),
+                "Saved force components or distribution differ: " + Json.Serialize(new { item.Name, vector, expected }));
+        }
     }
 
     static void PrepareFaceForce(string requestFile, string dir) {
         string requestPath = Path.Combine(dir, "request.json");
         File.Copy(requestFile, requestPath);
         var request = ReadObject(requestPath);
-        Keys(request, "model model_sha256 configuration study material loaded_face force_N mesh",
-            "fixed_face fixed_faces centroid_tol_mm area_tol_mm2 radius_tol_mm axis_offset_tol_mm direction_tol");
+        Keys(request, "model model_sha256 configuration study material mesh",
+            "fixed_face fixed_faces loaded_face force_N loads centroid_tol_mm area_tol_mm2 radius_tol_mm axis_offset_tol_mm direction_tol");
         string source = TextField(request, "model");
         string sourceHash = TextField(request, "model_sha256");
         string configuration = TextField(request, "configuration");
@@ -257,8 +326,13 @@ public partial class StaticRunner {
             fixedTargets = entries.Cast<object>().Select((value, i) =>
                 ReadFaceForceTarget(value, "fixed_faces[" + i + "]", true)).ToArray();
         }
-        var loadTarget = ReadFaceForceTarget(request["loaded_face"], "loaded_face", false);
-        var force = FaceForceVector(request["force_N"], "force_N");
+        bool vectorLoads = request.ContainsKey("loads");
+        Require(vectorLoads ? !request.ContainsKey("loaded_face") && !request.ContainsKey("force_N") :
+            request.ContainsKey("loaded_face") && request.ContainsKey("force_N"),
+            "Specify loads or the legacy loaded_face and force_N pair.");
+        var loadInputs = vectorLoads ? ReadVectorFaceLoads(request["loads"]) : new[] { new FaceForceLoad {
+            target = ReadFaceForceTarget(request["loaded_face"], "loaded_face", false),
+            force_N = FaceForceVector(request["force_N"], "force_N") } };
         var tolerance = new FaceForceTolerances {
             centroid_mm = FaceForceTolerance(request, "centroid_tol_mm", 0.001),
             area_mm2 = FaceForceTolerance(request, "area_tol_mm2", 0.001),
@@ -297,15 +371,18 @@ public partial class StaticRunner {
             var faces = Faces(bodies[0]);
             var clamps = fixedTargets.Select((target, i) =>
                 BindFaceForceTarget(doc, faces, target, tolerance, "Fixed face " + (i + 1))).ToArray();
-            var load = BindFaceForceTarget(doc, faces, loadTarget, tolerance, "Loaded face");
-            for (int i = 0; i < clamps.Length; i++) {
-                Require(sw.IsSame(clamps[i].Item1, load.Item1) != 1, "Fixed and loaded faces must be distinct.");
-                Require(clamps.Take(i).All(item => sw.IsSame(item.Item1, clamps[i].Item1) != 1),
-                    "Fixed face targets must match distinct native faces.");
-            }
-            object faceEvidence = legacy
-                ? (object)new { model, configuration, fixed_face = clamps[0].Item2, loaded_face = load.Item2 }
-                : new { model, configuration, fixed_faces = clamps.Select(item => item.Item2).ToArray(), loaded_face = load.Item2 };
+            var loads = loadInputs.Select((target, i) => BindFaceForceTarget(doc, faces, target.target, tolerance,
+                "Loaded face " + (i + 1))).ToArray();
+            var selected = clamps.Concat(loads).Select(row => row.Item1).ToArray();
+            for (int i = 0; i < selected.Length; i++)
+                Require(selected.Take(i).All(face => sw.IsSame(face, selected[i]) != 1),
+                    "Fixed and loaded face targets must match distinct native faces.");
+            var faceEvidence = new Dictionary<string, object> { { "model", model }, { "configuration", configuration } };
+            if (legacy) faceEvidence.Add("fixed_face", clamps[0].Item2);
+            else faceEvidence.Add("fixed_faces", clamps.Select(item => item.Item2).ToArray());
+            if (vectorLoads) faceEvidence.Add("loaded_faces", loads.Select((item, i) => new {
+                face = item.Item2, force_N = loadInputs[i].force_N }).ToArray());
+            else faceEvidence.Add("loaded_face", loads[0].Item2);
             Write(Path.Combine(dir, "face-matches.json"), faceEvidence);
             var manager = sim.ActiveDoc.StudyManager;
             Require(!Enumerable.Range(0, manager.StudyCount).Any(i => manager.GetStudy(i).Name == studyName),
@@ -331,7 +408,10 @@ public partial class StaticRunner {
             Require(string.Equals(Path.GetFullPath(options.ResultFolder).TrimEnd('\\'), dir.TrimEnd('\\'),
                     StringComparison.OrdinalIgnoreCase), "Study result directory differs from the work directory.");
             ApplyFaceForceMaterial(study, material);
-            ApplyNormalFaceForce(study, clamps.Select(item => item.Item1).ToArray(), load.Item1, force);
+            var fixedFaces = clamps.Select(item => item.Item1).ToArray();
+            if (vectorLoads) ApplyVectorFaceForces(study, GlobalXY(doc), fixedFaces,
+                loads.Select(item => item.Item1).ToArray(), loadInputs);
+            else ApplyNormalFaceForce(study, fixedFaces, loads[0].Item1, loadInputs[0].force_N);
             Write(Path.Combine(dir, "definition.json"), SavedDefinition(doc, study));
 
             var mesh = study.Mesh;

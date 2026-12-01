@@ -1,6 +1,6 @@
 # 本机原生执行器
 
-入口为技能目录下的 `scripts/sw-static.ps1`。Windows x64 上，`inspect`、`rerun`、`solve`、`prepare-face-force`、`read-solid-fields`、`shell-gravity`、`shell-bending` 和 `read-level` 连接已打开的 SOLIDWORKS 与已加载的 Simulation 插件，在输出目录旁用注册的官方 COM 程序集编译执行器。`plan / check / seal / verify` 用 .NET Framework 在临时目录编译离线执行器。检查、规划和每次求解各使用全新输出目录。通过独立 PowerShell 进程调用可以保留退出码。[实体平面总力和场值读回](face-force.md)
+入口为技能目录下的 `scripts/sw-static.ps1`。Windows x64 上，`inspect`、`rerun`、`solve`、`prepare-face-force`、`read-solid-fields`、`shell-gravity`、`shell-bending` 和 `read-level` 连接已打开的 SOLIDWORKS 与已加载的 Simulation 插件，在输出目录旁用注册的官方 COM 程序集编译执行器。`plan / check / seal / verify` 用 .NET Framework 在临时目录编译离线执行器。检查、规划和每次求解各使用全新输出目录。通过独立 PowerShell 进程调用可以保留退出码。[实体均布面力和场值读回](face-force.md)
 
 ```powershell
 pwsh -NoProfile -File "<技能目录>/scripts/sw-static.ps1" -Action inspect -InputFile "<零件绝对路径>" -OutputDirectory "<运行根>/inspection"
@@ -32,7 +32,7 @@ pwsh -File $tool -Action verify -InputFile "$newRun/rerun-manifest.json" -RunDir
 
 执行器在副本上保留研究材料、载荷、夹具和求解选项。`definition.json` 记录配置、研究、实体材料、边界类型与原生状态码、所选面和可读取的方向。面力记录类型、单位、数值与分布标记，弹性支承记录法向、剪切刚度及总刚度或分布刚度类型。标为 `native_definition_not_expanded` 的边界需要另行读回才能判断其物理含义。抑制状态有版本歧义时，用当次载荷和支承反力确认参与性。
 
-求解器单因素对照可在 `rerun` 请求中指定 `equation_solver`，取值为 `ffeplus` 或 `intel_direct_sparse`。工具在实际求解副本上应用选择，网格完成后再次确认，并从当次 CWR 对应的 OUT 核实实际使用的 `FISOL`。求解器未按请求运行或无法确认时返回 2，并保留已产生的诊断记录。原生枚举码与 OUT 中的编号须分别记录。
+求解器单因素对照可在 `rerun` 请求中指定 `equation_solver`，取值为 `ffeplus` 或 `intel_direct_sparse`。工具在实际求解副本上应用选择，网格完成后再次确认，并从当次 CWR 对应的 OUT 核实实际使用的 `FISOL`。求解器未按请求运行或无法确认时返回 2，并保留已产生的诊断记录。原生枚举码与 OUT 中的编号须分别记录。自动模式可能随网格改变实际求解器。量化网格单因素时，核对相邻档的实际 `FISOL`，有差异时用共同求解器补跑受影响的档位。
 
 执行器在空结果目录重新划网格。部分版本在建网时已写入 CWR，`mesh.json` 会保存这个阶段的摘要。成功求解后的 CWR 须有新的内容。求解器可能在关模时清理文本日志，执行器先将当前目录内的 OUT、LOG 和 GSZ 保存至 `solver-logs`。手工查找日志时先验证目标文件实际存在，再把绝对文件名交给检索命令。
 

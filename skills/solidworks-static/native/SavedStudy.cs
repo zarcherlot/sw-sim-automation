@@ -72,6 +72,24 @@ public partial class StaticRunner {
         return new { kind = "native_definition_not_expanded", native_type = item.Type };
     }
 
+    static object[] SavedBoundarySelections(ICWLoadsAndRestraints item, object reference) {
+        bool selectedDirection = reference != null &&
+            item.Type == (int)swsLoadsAndRestraintsType_e.swsLoadsAndRestraintsTypeForce &&
+            ((ICWForce)item).ForceType == (int)swsForceType_e.swsForceTypeForceOrMoment;
+        var selections = new List<object>();
+        int count = item.EntityCount;
+        for (int i = 0; i < count; i++) {
+            int selectionType;
+            var entity = item.GetEntityAt(i, out selectionType);
+            // SOLIDWORKS can expose a trailing empty reference slot on a selected-direction force.
+            if (entity == null && selectedDirection && i == count - 1 && selectionType == 0 &&
+                selections.Any(selected => sw.IsSame(selected, reference) != 1)) continue;
+            Require(entity != null, "Missing entity on " + item.Name);
+            selections.Add(entity);
+        }
+        return selections.ToArray();
+    }
+
     static object SavedDefinition(IModelDoc2 doc, ICWStudy study) {
         var components = study.SolidManager;
         int code;
@@ -98,14 +116,9 @@ public partial class StaticRunner {
         for (int i = 0; i < manager.Count; i++) {
             var item = manager.GetLoadsAndRestraints(i, out code);
             Check(code, "Read boundary " + i);
-            var selected = new List<object>();
             int selectionType;
-            for (int j = 0; j < item.EntityCount; j++) {
-                var entity = item.GetEntityAt(j, out selectionType);
-                Require(entity != null, "Missing entity on " + item.Name);
-                selected.Add(DescribeSelection(doc, entity));
-            }
             var reference = item.GetReferenceGeometry(out selectionType);
+            var selected = SavedBoundarySelections(item, reference).Select(entity => DescribeSelection(doc, entity)).ToArray();
             var direction = item.GetDirection() as Array;
             definitions.Add(new { name = item.Name, type_code = item.Type, state_raw = item.State, selected,
                 reference = reference == null ? null : DescribeSelection(doc, reference),
