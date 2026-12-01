@@ -1,10 +1,10 @@
 # 实体平面总力研究与节点结果
 
-单一实体、小位移、各向同性线弹性、一处平面固定、另一处平面承受均布向内法向总力时，用 `prepare-face-force` 建立研究，再用 `rerun` 复算。STEP 先用 `import-step` 导入，并用 `inspect` 读取配置和几何。
+单一实体、小位移、各向同性线弹性、一个或多个平面或圆柱面固定、另一处平面承受均布法向总力时，用 `prepare-face-force` 建立研究，再用 `rerun` 复算。STEP 先用 `import-step` 导入，并用 `inspect` 读取配置和几何。
 
 ## 准备工作副本
 
-输入为 UTF-8 JSON。模型使用 SLDPRT 绝对路径和批准的 SHA-256。配置和研究名填写原名。每处面给出面积（mm²）、全局面积质心（mm）和单位外法向。执行器从裁剪后的平面生成临时面体，按均匀面密度取面积质心，并以原面的面积校核面体。匹配结果须唯一。`centroid_tol_mm`、`area_tol_mm2` 可选，缺省均为 0.001，适用于三个小数位左右的输入。按面定义的精度选择容差。外法向按单位向量差的模匹配。[面体质量属性接口](https://help.solidworks.com/2026/English/api/sldworksapi/SOLIDWORKS.Interop.sldworks~SOLIDWORKS.Interop.sldworks.IBody2~GetMassProperties.html)
+输入为 UTF-8 JSON。模型使用 SLDPRT 绝对路径和批准的 SHA-256。配置和研究名填写原名。每处面给出面积（mm²）和全局面积质心（mm）。执行器从裁剪后的面生成临时面体，按均匀面密度积分取得质心，并以原面的面积校核面体。每个面应唯一匹配，且各目标应绑定到不同的原生面。[面体质量属性接口](https://help.solidworks.com/2026/English/api/sldworksapi/SOLIDWORKS.Interop.sldworks~SOLIDWORKS.Interop.sldworks.IBody2~GetMassProperties.html)
 
 ```json
 {
@@ -20,7 +20,11 @@
 }
 ```
 
-`force_N` 是全局合力矢量。程序按实际加载面的外法向校对向内方向，回读原生选面、法向轴、正的压入总力、单位和均匀分布。`GetDirection` 可能返回法向轴的任一朝向，以外法向乘以负的压入总力得到全局载荷。用节点反力与外载总和复核符号。材料使用 `young_pa` 和 `poisson`。`density_kg_m3` 可在来源明确时给出，此研究为无重力工况。省略时材料卡可显示原生默认密度值，线弹性计算使用给定的弹性常数。
+`fixed_face` 接受旧式单平面定义。使用 `fixed_faces` 时，提供一个或多个带 `surface` 的目标，并省略 `fixed_face`。平面目标取 `surface: "plane"`，其余字段和 `loaded_face` 相同。圆柱目标取 `surface: "cylinder"`，另给 `radius_mm`、单位 `axis_direction`、轴线上任一点 `axis_point_mm` 和布尔值 `concave`。轴向可取任一朝向。孔壁的外法向从材料指向孔轴，外圆柱的外法向背离轴。工具在裁剪面上取样确认凹凸。多个固定面写入同一个固定支承，反力用固定面节点并集汇总。
+
+`centroid_tol_mm`、`area_tol_mm2`、`radius_tol_mm` 和 `axis_offset_tol_mm` 缺省均为 0.001。轴线位置比较取源轴线点到原生轴线的垂距。`direction_tol` 是单位向量差的容差，缺省为 `1e-6`。按源面定义的精度提供这些可选容差。导入若合并了边界区域，先依据源分界修复工作副本并核对几何体积、范围和恢复后的面。需要分别约束的相邻区域应能单独选取。
+
+`force_N` 是全局合力矢量，方向须与加载面的单位外法向共线。原生法向面力以压入为正，拉出为负。提交后从载荷管理器重新取对象，回读带符号数值、单位、分布和选面。用该数值乘以负的外法向恢复全局载荷，并用求解后支承反力和位移方向核对。材料使用 `young_pa` 和 `poisson`。`density_kg_m3` 可在来源明确时给出，此研究为无重力工况。省略时材料卡可显示原生默认密度值。
 
 `mesh.order` 取 1 或 2，对应 SOLIDWORKS 的四节点或十节点四面体。上、下限是曲率网格器的名义控制值。曲率模式下，`CreateMesh` 的两个长度参数是最大、最小值。适配器统一用 m 提交，读取网格设置后换算为 mm 并核对。
 
@@ -28,7 +32,7 @@
 pwsh -File $tool -Action prepare-face-force -InputFile $request -OutputDirectory $preparedDir
 ```
 
-`face-matches.json` 记录匹配面的实测几何和持久引用。`definition.json` 记录材料、夹具、载荷及小位移选项。`prepared.json` 记录已保存副本和网格设置。用其中的 `model`、`model_sha256`、`study` 和 `configuration` 建立 `rerun` 请求，在新的目录中求解和验封。[复算及验封](runtime.md#复算保存的研究)
+`face-matches.json` 记录匹配面的实测几何和持久引用，圆柱面另记录法向抽样点。`definition.json` 记录材料、夹具、载荷及小位移选项。`prepared.json` 记录已保存副本和网格设置。用其中的 `model`、`model_sha256`、`study` 和 `configuration` 建立 `rerun` 请求，在新的目录中求解和验封。[复算及验封](runtime.md#复算保存的研究)
 
 ## 重开实体节点结果
 

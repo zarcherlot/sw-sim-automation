@@ -4,7 +4,7 @@
 
 技能负责把工程问题翻译成可观测指标、识别缺失的物理信息、解释失败、提出下一次改动。原生工具负责与 SOLIDWORKS 交互、回读实际设置、求解、提取数值，以及按冻结的规则计算裁决。每轮提交的依据是简短的“现象、原因假设、改动、预期观察”。报告保留可以复核的事实与决策。
 
-当前原生适配器面向 Windows 桌面版 SOLIDWORKS Simulation 的小位移、线弹性静力。支持复制并复算已有实体研究，为单实体新建固定面与重力，或在匹配的平面上建立固定支承和均布法向总力。等厚单一连通中面可计算固支横向自重，或按显式边支承和单条直边均布总力建立线静力研究。材料或边界会随载荷显著改变时，按实际物理条件选分析类型。已有研究含超出适配器能力的对象时，记录具体对象、可读证据和对目标的影响。[原生运行手册](runtime.md) · [薄壁 STEP 契约与路由](thin-wall-step.md) · [SOLIDWORKS 线性静力学假设](https://help.solidworks.com/2026/english/SolidWorks/cworks/c_Linear_Static_Analysis.htm)
+当前原生适配器面向 Windows 桌面版 SOLIDWORKS Simulation 的小位移、线弹性静力。支持复制并复算已有实体研究，为单实体新建固定面与重力，或用按几何匹配的平面或圆柱面作固定支承，在一个平面上施加均布法向总力。等厚单一连通中面可计算固支横向自重，或按显式边支承和单条直边均布总力建立线静力研究。材料或边界会随载荷显著改变时，按实际物理条件选分析类型。已有研究含超出适配器能力的对象时，记录具体对象、可读证据和对目标的影响。[原生运行手册](runtime.md) · [薄壁 STEP 契约与路由](thin-wall-step.md) · [SOLIDWORKS 线性静力学假设](https://help.solidworks.com/2026/english/SolidWorks/cworks/c_Linear_Static_Analysis.htm)
 
 ## 输入
 
