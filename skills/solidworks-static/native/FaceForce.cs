@@ -226,6 +226,57 @@ public partial class StaticRunner {
         return loads;
     }
 
+    sealed class UniformFaceForceReading {
+        public IFace2 face;
+        public double[] force_N;
+        public bool[] components_enabled;
+    }
+
+    static UniformFaceForceReading ReadUniformFaceForce(ICWLoadsAndRestraints item, IFeature basis) {
+        var force = (ICWForce)item;
+        bool normal = force.ForceType == (int)swsForceType_e.swsForceTypeNormal;
+        Require((normal || force.ForceType == (int)swsForceType_e.swsForceTypeForceOrMoment) &&
+                force.Unit == (int)swsForceUnit_e.swsForceUnitNOrNm && !force.IncludeNonUniformDistribution2,
+                "Expected a uniform face force in newtons on " + item.Name);
+
+        object reference = null;
+        if (!normal) {
+            int selectionType;
+            reference = item.GetReferenceGeometry(out selectionType);
+            Require(reference != null && basis != null && sw.IsSame(reference, basis) == 1,
+                    "Expected the global XY force reference on " + item.Name);
+        }
+        var selections = SavedBoundarySelections(item, reference)
+            .Where(entity => reference == null || sw.IsSame(entity, reference) != 1).ToArray();
+        var face = selections.Length == 1 ? selections[0] as IFace2 : null;
+        Require(face != null, "Expected one selected face on " + item.Name);
+        var surface = face.IGetSurface();
+        double[] vector;
+        bool[] enabled = null;
+        if (normal) {
+            Require(surface.IsPlane(), "Expected a plane for the normal force on " + item.Name);
+            var outward = Numbers(face.Normal);
+            var direction = Numbers(item.GetDirection());
+            // Compression is positive in the API. The saved direction identifies the axis.
+            Require(outward.Length == 3 && outward.All(Finite) && direction.Length == 3 && direction.All(Finite) &&
+                    Math.Abs(Math.Abs(FaceForceDot(direction, outward)) - 1) <= 1e-7,
+                    "Invalid saved normal force direction on " + item.Name);
+            vector = outward.Select(v => -force.NormalForceOrTorqueValue * v).ToArray();
+        } else {
+            Require(surface.IsPlane() || surface.IsCylinder(), "Expected a plane or cylinder on " + item.Name);
+            bool fx, fy, fz, mx, my, mz;
+            double x, y, z, ignoredX, ignoredY, ignoredZ;
+            force.GetForceComponentValues2(out fx, out fy, out fz, out x, out y, out z);
+            force.GetMomentComponentValues2(out mx, out my, out mz, out ignoredX, out ignoredY, out ignoredZ);
+            Require(!mx && !my && !mz, "Applied moments are outside the face-force audit on " + item.Name);
+            enabled = new[] { fx, fy, fz };
+            vector = new[] { fx ? x : 0, fy ? y : 0, fz ? z : 0 };
+        }
+        double magnitude = Norm(vector);
+        Require(Finite(magnitude) && magnitude > 0, "Invalid total face force on " + item.Name);
+        return new UniformFaceForceReading { face = face, force_N = vector, components_enabled = enabled };
+    }
+
     static void ApplyNormalFaceForce(ICWStudy study, IFace2[] fixedFaces, IFace2 loadedFace, double[] appliedForce) {
         var normal = Numbers(loadedFace.Normal);
         // The signed normal force uses compression as positive in the native API.
@@ -235,7 +286,7 @@ public partial class StaticRunner {
             VectorDifference(appliedForce, normal.Select(v => -signedMagnitude * v).ToArray()) <= 1e-7 * magnitude,
             "The global force vector must be normal to the selected plane.");
         var manager = study.LoadsAndRestraintsManager;
-        int code, selection;
+        int code;
         AddFaceForceSupport(manager, fixedFaces);
         var force = manager.AddForce3((int)swsForceType_e.swsForceTypeNormal,
             (int)swsSelectionType_e.swsSelectionFaceEdgeVertexPoint, -1, 0, 0, 0, new double[0], new double[0],
@@ -247,20 +298,11 @@ public partial class StaticRunner {
         force.NormalForceOrTorqueValue = signedMagnitude;
         Check(force.ForceEndEdit(), "Set signed normal force in newtons");
         var savedLoad = ReadFaceForceBoundaries(manager, fixedFaces, 1).Single();
-        var savedForce = (ICWForce)savedLoad;
-        var direction = Numbers(savedLoad.GetDirection());
-        bool loadMatches = savedLoad.EntityCount == 1 && sw.IsSame(savedLoad.GetEntityAt(0, out selection), loadedFace) == 1;
-        // GetDirection exposes the normal axis. The signed value and CAD normal determine traction.
-        bool directionMatches = direction.Length == 3 && direction.All(Finite) &&
-            Math.Abs(Math.Abs(FaceForceDot(direction, normal)) - 1) <= 1e-7;
-        Require(savedForce.ForceType == (int)swsForceType_e.swsForceTypeNormal
-                && savedForce.Unit == (int)swsForceUnit_e.swsForceUnitNOrNm && !savedForce.IncludeNonUniformDistribution2
-                && loadMatches && directionMatches && Close(savedForce.NormalForceOrTorqueValue, signedMagnitude)
-                && Math.Sign(savedForce.NormalForceOrTorqueValue) == Math.Sign(signedMagnitude),
-                "Native boundary readback differs: " + Json.Serialize(new { loadMatches, direction,
-                    force_type = savedForce.ForceType, force_unit = savedForce.Unit,
-                    native_force = savedForce.NormalForceOrTorqueValue, nonuniform = savedForce.IncludeNonUniformDistribution2,
-                    expected_force_N = appliedForce, boundary_count = manager.Count }));
+        var observed = ReadUniformFaceForce(savedLoad, null);
+        double normalComponent = FaceForceDot(observed.force_N, normal);
+        Require(observed.components_enabled == null && sw.IsSame(observed.face, loadedFace) == 1 &&
+                Close(normalComponent, -signedMagnitude) && Math.Sign(normalComponent) == -Math.Sign(signedMagnitude),
+                "Saved normal force differs from the requested face or load.");
     }
 
     static void ApplyVectorFaceForces(ICWStudy study, IFeature basis, IFace2[] fixedFaces, IFace2[] loadedFaces,
@@ -281,26 +323,13 @@ public partial class StaticRunner {
 
         var matched = new HashSet<int>();
         foreach (var item in ReadFaceForceBoundaries(manager, fixedFaces, loads.Length)) {
-            int selectionType;
-            var reference = item.GetReferenceGeometry(out selectionType);
-            Require(reference != null && sw.IsSame(reference, basis) == 1, "Saved force reference differs: " + item.Name);
-            var selected = SavedBoundarySelections(item, reference).Where(entity => sw.IsSame(entity, basis) != 1).ToArray();
-            Require(selected.Length == 1 && selected[0] is IFace2, "Expected one selected face on " + item.Name);
-            int index = Array.FindIndex(loadedFaces, face => sw.IsSame(face, selected[0]) == 1);
+            var observed = ReadUniformFaceForce(item, basis);
+            int index = Array.FindIndex(loadedFaces, face => sw.IsSame(face, observed.face) == 1);
             Require(index >= 0 && matched.Add(index), "Unexpected or repeated loaded face on " + item.Name);
-            var force = (ICWForce)item;
-            bool fx, fy, fz, mx, my, mz;
-            double x, y, z, ignoredX, ignoredY, ignoredZ;
-            force.GetForceComponentValues2(out fx, out fy, out fz, out x, out y, out z);
-            force.GetMomentComponentValues2(out mx, out my, out mz, out ignoredX, out ignoredY, out ignoredZ);
-            var enabled = new[] { fx, fy, fz };
-            var vector = new[] { fx ? x : 0, fy ? y : 0, fz ? z : 0 };
             var expected = loads[index].force_N;
-            Require(force.ForceType == (int)swsForceType_e.swsForceTypeForceOrMoment &&
-                force.Unit == (int)swsForceUnit_e.swsForceUnitNOrNm && !force.IncludeNonUniformDistribution2 &&
-                !mx && !my && !mz && enabled.SequenceEqual(expected.Select(v => v != 0)) &&
-                VectorDifference(vector, expected) <= 1e-7 * Norm(expected),
-                "Saved force components or distribution differ: " + Json.Serialize(new { item.Name, vector, expected }));
+            Require(observed.components_enabled != null && observed.components_enabled.SequenceEqual(expected.Select(v => v != 0)) &&
+                VectorDifference(observed.force_N, expected) <= 1e-7 * Norm(expected),
+                "Saved force components differ: " + Json.Serialize(new { item.Name, observed.force_N, expected }));
         }
     }
 

@@ -24,6 +24,12 @@ public partial class StaticRunner {
         return nodes;
     }
 
+    sealed class FixedFaceReactionReading {
+        public string status = "measured", scope = "union of fixed-face mesh nodes", frame = "model_global";
+        public int fixed_nodes;
+        public double[] force_N, moment_about_global_origin_Nm;
+    }
+
     static object ReadFixedFaceNodeReactions(ICWStudy study) {
         var nodes = FixedFaceNodes(study);
         if (nodes == null) return new { status = "unsupported_fixed_selection" };
@@ -50,8 +56,72 @@ public partial class StaticRunner {
             }
         }
         Require(seen.Count == nodes.Count && force.All(Finite) && moment.All(Finite), "Incomplete fixed-face reactions.");
-        return new { status = "measured", scope = "union of fixed-face mesh nodes", frame = "model_global",
-            fixed_nodes = nodes.Count, force_N = force, moment_about_global_origin_Nm = moment };
+        return new FixedFaceReactionReading { fixed_nodes = nodes.Count, force_N = force, moment_about_global_origin_Nm = moment };
+    }
+
+    sealed class FaceForceLoading {
+        public readonly double[] force_N = new double[3], moment_Nm = new double[3];
+        public readonly List<object> loads = new List<object>();
+    }
+
+    static FaceForceLoading ReadFaceForceLoading(IModelDoc2 doc, ICWStudy study, ICWStaticStudyOptions options) {
+        Require(!options.UseSoftSpring2 && !options.UseInertialRelief2 && options.CheckFlowPressure == 0 &&
+                options.ThermalResults == (int)swsThermalOption_e.swsThermalOption_InputTemperature &&
+                study.ContactManager.ContactSetCount == 0 && study.ContactManager.ContactComponentCount == 0,
+                "Face-force equilibrium requires a study without added stabilization, contact or transferred loads.");
+        int code;
+        var solids = study.SolidManager;
+        Require(solids.ComponentCount == 1, "Face-force equilibrium requires a single solid.");
+        var component = solids.GetComponentAt(0, out code);
+        Check(code, "Read simulation component for equilibrium");
+        Require(component.SolidBodyCount == 1, "Face-force equilibrium requires a single solid.");
+
+        var applied = new FaceForceLoading();
+        IFeature basis = null;
+        var manager = study.LoadsAndRestraintsManager;
+        for (int i = 0; i < manager.Count; i++) {
+            var item = manager.GetLoadsAndRestraints(i, out code);
+            Check(code, "Read equilibrium boundary " + i);
+            // The saved load/fixture State reports zero for active features.
+            int state = item.State;
+            Require(state == 0, "Unsupported suppression status on " + item.Name + ": " + state);
+            if (item.Type == (int)swsLoadsAndRestraintsType_e.swsLoadsAndRestraintsTypeRestraint) {
+                Require(((ICWRestraint)item).RestraintType == (int)swsRestraintType_e.swsRestraintTypeFixed,
+                        "Face-force equilibrium requires fixed face supports: " + item.Name);
+                continue;
+            }
+            Require(item.Type == (int)swsLoadsAndRestraintsType_e.swsLoadsAndRestraintsTypeForce,
+                    "Unsupported load or connector for face-force equilibrium: " + item.Name);
+            if (basis == null && ((ICWForce)item).ForceType == (int)swsForceType_e.swsForceTypeForceOrMoment)
+                basis = GlobalXY(doc);
+            var observed = ReadUniformFaceForce(item, basis);
+            bool planar = observed.face.IGetSurface().IsPlane();
+            double area = observed.face.GetArea();
+            Require(Finite(area) && area > 0, "Invalid surface area on " + item.Name);
+            var centroid = TrimmedFaceCentroid(observed.face, planar).Select(x => x / 1000).ToArray();
+            var moment = BendingCross(centroid, observed.force_N);
+            for (int axis = 0; axis < 3; axis++) {
+                applied.force_N[axis] += observed.force_N[axis];
+                applied.moment_Nm[axis] += moment[axis];
+            }
+            applied.loads.Add(new { name = item.Name, surface = planar ? "plane" : "cylinder", area_m2 = area,
+                centroid_m = centroid, observed.force_N, moment_about_global_origin_Nm = moment });
+        }
+        Require(applied.loads.Count > 0, "Face-force equilibrium requires at least one uniform face force.");
+        return applied;
+    }
+
+    static object FaceForceEquilibrium(FaceForceLoading applied, object fixedReactions) {
+        var reaction = fixedReactions as FixedFaceReactionReading;
+        Require(reaction != null, "Face-force equilibrium needs complete fixed-face node reactions.");
+        var forceResidual = applied.force_N.Zip(reaction.force_N, (f, r) => f + r).ToArray();
+        var momentResidual = applied.moment_Nm.Zip(reaction.moment_about_global_origin_Nm, (m, r) => m + r).ToArray();
+        double forceNorm = Norm(forceResidual), momentNorm = Norm(momentResidual);
+        Require(Finite(forceNorm) && Finite(momentNorm), "Nonfinite face-force equilibrium residual.");
+        return new { static_step = 1, frame = "model_global", applied.loads,
+            applied_force_N = applied.force_N, applied_moment_about_global_origin_Nm = applied.moment_Nm,
+            fixed_face_node_reactions = reaction, force_residual_N = forceResidual, force_residual_norm_N = forceNorm,
+            moment_residual_about_global_origin_Nm = momentResidual, moment_residual_norm_Nm = momentNorm };
     }
 
     static object ReadSolidNodalDisplacements(ICWStudy study, SavedMaximum nativePeak) {
@@ -91,15 +161,21 @@ public partial class StaticRunner {
             max_fixed_displacement_mm = fixedSeen > 0 ? (double?)fixedPeak : null };
     }
 
+    static bool SolidFieldsFlag(Dictionary<string, object> request, string name) {
+        object value;
+        if (!request.TryGetValue(name, out value)) return false;
+        Require(value is bool, name + " must be a boolean.");
+        return (bool)value;
+    }
+
     static void ReadSolidFields(string requestFile, string dir) {
         var frozen = Path.Combine(dir, "request.json");
         File.Copy(requestFile, frozen);
         var request = ReadObject(frozen);
-        Keys(request, "model model_sha256 cwr cwr_sha256 study configuration", "check_nodal_displacements");
-        object checkDisplacements;
-        bool auditDisplacements = request.TryGetValue("check_nodal_displacements", out checkDisplacements);
-        Require(!auditDisplacements || checkDisplacements is bool, "check_nodal_displacements must be a boolean.");
-        auditDisplacements = auditDisplacements && (bool)checkDisplacements;
+        Keys(request, "model model_sha256 cwr cwr_sha256 study configuration",
+            "check_nodal_displacements check_face_force_equilibrium");
+        bool auditDisplacements = SolidFieldsFlag(request, "check_nodal_displacements");
+        bool auditEquilibrium = SolidFieldsFlag(request, "check_face_force_equilibrium");
         var model = TextField(request, "model");
         var cwr = TextField(request, "cwr");
         var modelHash = TextField(request, "model_sha256");
@@ -114,14 +190,17 @@ public partial class StaticRunner {
         var previous = sw.IActiveDoc2 == null ? null : sw.IActiveDoc2.GetTitle();
         bool owned;
         var doc = OpenPart(model, true, out owned);
-        object result, displacementAudit = null;
+        object result, displacementAudit = null, equilibrium = null;
         try {
             var study = SelectSavedStudy(doc, studyName, configuration);
-            var currentCwr = Path.Combine(study.StaticStudyOptions.ResultFolder,
+            var options = study.StaticStudyOptions;
+            var currentCwr = Path.Combine(options.ResultFolder,
                 Path.GetFileNameWithoutExtension(model) + "-" + studyName + ".CWR");
-            Require(!study.StaticStudyOptions.LargeDisplacement2 &&
+            Require(!options.LargeDisplacement2 &&
                     string.Equals(Path.GetFullPath(currentCwr), Path.GetFullPath(cwr), StringComparison.OrdinalIgnoreCase),
                     "Selected study does not refer to the approved small-displacement result database.");
+            // Read study settings before field APIs load the result database.
+            var applied = auditEquilibrium ? ReadFaceForceLoading(doc, study, options) : null;
             var saved = ReadSavedResults(study);
             var principal = ReadSolidStress(study, swsStressComponent_e.swsStressComponentP1);
             var intensity = ReadSolidStress(study, swsStressComponent_e.swsStressComponentINT);
@@ -130,6 +209,7 @@ public partial class StaticRunner {
             try { fixedReactions = ReadFixedFaceNodeReactions(study); }
             catch (Exception ex) { fixedReactions = new { status = "read_failed", detail = ex.Message }; }
             if (auditDisplacements) displacementAudit = ReadSolidNodalDisplacements(study, saved.ures_max_mm);
+            if (applied != null) equilibrium = FaceForceEquilibrium(applied, fixedReactions);
             result = new { model, model_sha256 = modelHash, cwr, cwr_sha256 = cwrHash, study = studyName, configuration,
                 static_step = 1, scope = "whole-model nodal extrema", stress_recovery = "native SOLIDWORKS nodal results",
                 nodes = saved.nodes, elements = saved.elements, mesh_quality = study.Mesh.Quality,
@@ -146,6 +226,7 @@ public partial class StaticRunner {
         }
         Require(SameDigest(Hash(model), modelHash) && SameDigest(Hash(cwr), cwrHash), "Readback changed the model or result database.");
         if (displacementAudit != null) Write(Path.Combine(dir, "displacement-audit.json"), displacementAudit);
+        if (equilibrium != null) Write(Path.Combine(dir, "face-force-equilibrium.json"), equilibrium);
         Write(Path.Combine(dir, "fields.json"), result);
         Console.WriteLine(Json.Serialize(result));
     }
