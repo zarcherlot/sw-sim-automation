@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using SolidWorks.Interop.cosworks;
@@ -30,33 +31,45 @@ public partial class StaticRunner {
         public double[] force_N, moment_about_global_origin_Nm;
     }
 
+    sealed class SolidNodalWrench {
+        public readonly double[] force_N = new double[3], moment_about_global_origin_Nm = new double[3];
+    }
+
+    static SolidNodalWrench ReadSolidNodalWrench(ICWStudy study, Dictionary<int, double[]> positions,
+                                                IEnumerable<int> supportNodes, bool allowOtherNodes) {
+        int error;
+        var data = Numbers(study.Results.GetReactionForcesAndMoments(1, null, (int)swsUnit_e.swsUnitSI, out error));
+        Check(error, "Read whole-model nodal reactions");
+        Require(data.Length > 0 && data.Length % 9 == 0, "Unexpected nodal reaction table.");
+        var seen = new HashSet<int>();
+        var wrench = new SolidNodalWrench();
+        for (int i = 0; i < data.Length; i += 9) {
+            int id = PositiveMeshIndex(data[i]);
+            double[] point;
+            if (!positions.TryGetValue(id, out point)) {
+                Require(allowOtherNodes, "Native reaction refers to a node outside the mesh.");
+                continue;
+            }
+            Require(seen.Add(id), "Duplicate node reaction.");
+            var nodalForce = new[] { data[i + 1], data[i + 2], data[i + 3] };
+            var armMoment = BendingCross(point, nodalForce);
+            for (int axis = 0; axis < 3; axis++) {
+                wrench.force_N[axis] += nodalForce[axis];
+                wrench.moment_about_global_origin_Nm[axis] += armMoment[axis] + data[i + 5 + axis];
+            }
+        }
+        Require(supportNodes.All(seen.Contains) && wrench.force_N.All(Finite) && wrench.moment_about_global_origin_Nm.All(Finite),
+            "Incomplete or nonfinite support reactions.");
+        return wrench;
+    }
+
     static object ReadFixedFaceNodeReactions(ICWStudy study) {
         var nodes = FixedFaceNodes(study);
         if (nodes == null) return new { status = "unsupported_fixed_selection" };
         if (nodes.Count == 0) return new { status = "no_fixed_face_nodes" };
-        int error;
-        var res = study.Results;
-        var data = Numbers(res.GetReactionForcesAndMoments(1, null, (int)swsUnit_e.swsUnitSI, out error));
-        Check(error, "Read whole-model nodal reactions");
-        Require(data.Length % 9 == 0, "Unexpected nodal reaction table.");
-        var seen = new HashSet<int>();
-        var force = new double[3];
-        var moment = new double[3];
-        for (int i = 0; i < data.Length; i += 9) {
-            int id = checked((int)data[i]);
-            Require(id > 0 && id == data[i], "Invalid reaction mesh node ID.");
-            double[] point;
-            if (!nodes.TryGetValue(id, out point)) continue;
-            Require(seen.Add(id), "Duplicate fixed-face node reaction.");
-            var nodalForce = new[] { data[i + 1], data[i + 2], data[i + 3] };
-            var armMoment = BendingCross(point, nodalForce);
-            for (int axis = 0; axis < 3; axis++) {
-                force[axis] += nodalForce[axis];
-                moment[axis] += armMoment[axis] + data[i + 5 + axis];
-            }
-        }
-        Require(seen.Count == nodes.Count && force.All(Finite) && moment.All(Finite), "Incomplete fixed-face reactions.");
-        return new FixedFaceReactionReading { fixed_nodes = nodes.Count, force_N = force, moment_about_global_origin_Nm = moment };
+        var wrench = ReadSolidNodalWrench(study, nodes, nodes.Keys, true);
+        return new FixedFaceReactionReading { fixed_nodes = nodes.Count, force_N = wrench.force_N,
+            moment_about_global_origin_Nm = wrench.moment_about_global_origin_Nm };
     }
 
     sealed class FaceForceLoading {
@@ -124,7 +137,25 @@ public partial class StaticRunner {
             moment_residual_about_global_origin_Nm = momentResidual, moment_residual_norm_Nm = momentNorm };
     }
 
-    static object ReadSolidNodalDisplacements(ICWStudy study, SavedMaximum nativePeak) {
+    static void WriteDisplacementMesh(ICWMesh mesh, double[] displacements, string directory) {
+        Require(mesh.Quality == (int)swsMeshQuality_e.swsMeshQualityHigh, "Displacement mesh export requires Tet10.");
+        var nodes = Path.Combine(directory, "nodes.csv");
+        var elements = Path.Combine(directory, "tet10.csv");
+        var field = Path.Combine(directory, "displacements.csv");
+        ExportTet10Tables(mesh, ReadTet10NodeTable(mesh), nodes, elements);
+        using (var writer = new StreamWriter(field)) {
+            writer.WriteLine("id,ux_mm,uy_mm,uz_mm");
+            for (int i = 0; i < displacements.Length; i += 5)
+                writer.WriteLine(string.Format(CultureInfo.InvariantCulture, "{0},{1:R},{2:R},{3:R}",
+                    PositiveMeshIndex(displacements[i]), displacements[i+1], displacements[i+2], displacements[i+3]));
+        }
+        Write(Path.Combine(directory, "displacement-mesh.json"), new { schema = "native-solid-displacement-mesh/1",
+            static_step = 1, nodes = mesh.NodeCount, elements = mesh.ElementCount,
+            files = new[] { nodes, elements, field }.Select(file => new { path = Path.GetFileName(file),
+                sha256 = Hash(file) }).ToArray() });
+    }
+
+    static object ReadSolidNodalDisplacements(ICWStudy study, SavedMaximum nativePeak, string exportDirectory) {
         int error;
         var data = Numbers(study.Results.GetTranslationalDisplacement(1, null,
             (int)swsLinearUnit_e.swsLinearUnitMillimeters, out error));
@@ -153,6 +184,7 @@ public partial class StaticRunner {
         Require(peakVector != null && Math.Abs(peak - nativePeak.value) <= comparisonTolerance &&
             Math.Abs(Norm(peakVector) - peak) <= comparisonTolerance, "Nodal vectors do not reproduce the native URES extreme.");
         Require(fixedNodes == null || fixedSeen == fixedNodes.Count, "Incomplete displacement coverage of the fixed faces.");
+        if (exportDirectory != null) WriteDisplacementMesh(study.Mesh, data, exportDirectory);
         string fixedStatus = fixedNodes == null ? "unsupported_fixed_selection" :
             fixedSeen == 0 ? "no_fixed_face_nodes" : "measured";
         return new { static_step = 1, frame = "model_global", nodes, peak_node = nativePeak.node,
@@ -173,8 +205,9 @@ public partial class StaticRunner {
         File.Copy(requestFile, frozen);
         var request = ReadObject(frozen);
         Keys(request, "model model_sha256 cwr cwr_sha256 study configuration",
-            "check_nodal_displacements check_face_force_equilibrium");
-        bool auditDisplacements = SolidFieldsFlag(request, "check_nodal_displacements");
+            "check_nodal_displacements check_face_force_equilibrium export_displacement_mesh");
+        bool exportDisplacementMesh = SolidFieldsFlag(request, "export_displacement_mesh");
+        bool auditDisplacements = exportDisplacementMesh || SolidFieldsFlag(request, "check_nodal_displacements");
         bool auditEquilibrium = SolidFieldsFlag(request, "check_face_force_equilibrium");
         var model = TextField(request, "model");
         var cwr = TextField(request, "cwr");
@@ -208,7 +241,8 @@ public partial class StaticRunner {
             object fixedReactions;
             try { fixedReactions = ReadFixedFaceNodeReactions(study); }
             catch (Exception ex) { fixedReactions = new { status = "read_failed", detail = ex.Message }; }
-            if (auditDisplacements) displacementAudit = ReadSolidNodalDisplacements(study, saved.ures_max_mm);
+            if (auditDisplacements)
+                displacementAudit = ReadSolidNodalDisplacements(study, saved.ures_max_mm, exportDisplacementMesh ? dir : null);
             if (applied != null) equilibrium = FaceForceEquilibrium(applied, fixedReactions);
             result = new { model, model_sha256 = modelHash, cwr, cwr_sha256 = cwrHash, study = studyName, configuration,
                 static_step = 1, scope = "whole-model nodal extrema", stress_recovery = "native SOLIDWORKS nodal results",

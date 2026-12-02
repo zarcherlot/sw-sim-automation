@@ -1,6 +1,6 @@
 ---
 name: solidworks-static
-description: 在本机 SOLIDWORKS Simulation 中复算、建立或评估线性静力学研究。适用于薄壁 STEP 的几何核对、独立表征和同工况复算，也适用于需要原生网格、结果读回和工程验收的静力任务。
+description: 在本机 SOLIDWORKS Simulation 中建立、复算或评估线性静力研究，适用于薄壁 STEP、实体与壳网格和原生结果核对。也可在符合条件的实体静力网格上独立复算线弹性屈曲因子。
 ---
 
 # SOLIDWORKS 静力学仿真
@@ -20,13 +20,15 @@ description: 在本机 SOLIDWORKS Simulation 中复算、建立或评估线性�
 - **改进**设计，先确定允许改变的尺寸或材料、取值范围和必须同时满足的约束。在副本上迭代。
 - **表征**结构响应，给出有依据的位移、应力或反力。用户只要响应值时，工程验收状态为“未设要求”。
 
+任务给出最小正弹性屈曲因子时，采集参考载荷与屈曲定义。用参考载荷求预屈曲静力状态，再执行特征值分析并按出版物的载荷缩放口径比较。对支持的直边 Tet10 实体，可从已保存研究读回任意全局方向的平面均布牵引与整实体重力，在同一网格上独立复算预载、核对力与力矩并求屈曲。独立求解与原生研究分别记录。[实体弹性屈曲复算](references/solid-buckling.md)
+
 把已解析的工况、物理条件、指标、门槛来源及允许的改动写入本次分析约定。[分析约定与支持范围](references/analysis-plan.md)
 
 ## 驱动一次分析
 
 1. 用 `inspect` 定位配置和已有研究。STEP 用多站截线与纵向自由边核对源 CAD，再通过 `import-step` 和端边对照确认原生工作件的拓扑。将文档里的受力、支承和测区绑定到唯一匹配的几何区域。[截面配对与自由边](references/step-sections.md) · [导入与核对](references/thin-wall-step.md#源-step-与原生拓扑)
-2. 已保存的实体静力研究用 `rerun`。单实体固定面与均匀重力用 `plan / solve`。单实体在平面或圆柱面上固定、在其他平面或圆柱面施加均布的全局矢量总力时用 `prepare-face-force / rerun`。等厚单一中面的固支横向自重用 `shell-gravity`。同类中面采用显式边支承和单条直自由边上的均布总力时用 `shell-bending`，可选全固定或仅限制三向平移，限定线性静力第 1 步。先按工况核对实际能力，分步加载、接触、变厚和非线性需相应经验证的适配器。[实体运行手册](references/runtime.md) · [实体均布面力](references/face-force.md) · [壳自重](references/shell-gravity.md) · [壳边总力](references/shell-bending.md)
-3. 按同一工况和取值口径检查网格差、反力残差、变形方向和量级。实体固定面与均布面力可用 `read-solid-fields` 从重开研究核算合力与力矩闭合。数值证据不足时在预算内细化。输入冲突时回到相应资料。达到停止条件后保存测量记录，任何改动都有可追溯原因。[门禁算法与停止条件](references/gates.md)
-4. 交付每档读数与单位、控制位置、模型、CWR 和门禁记录。工程许用值缺失时标记为未设工程要求。`rerun` 自动生成工件清单，`solve` 和 `shell-bending` 可用 `check` 重放门禁并用 `seal` 封存。向评测方独立提交 SHA-256，双方用 `verify` 对照批准输入验封。评测方再按冻结的工况、步号、分量、符号、测区、壳面和容差配对独立参考。[验封与裁决](references/thin-wall-step.md#封存和裁决)
+2. 已保存的实体静力研究用 `rerun`。单实体固定面与均匀重力用 `plan / solve`。单实体在平面或圆柱面上固定、在其他平面或圆柱面施加均布的全局矢量总力时用 `prepare-face-force / rerun`。等厚单一中面的固支横向自重用 `shell-gravity`。同类中面采用显式边支承和单条直自由边上的均布总力时用 `shell-bending`，可选全固定或仅限制三向平移，限定线性静力第 1 步。先按工况核对实际能力，分步加载、接触、变厚和非线性需相应经验证的适配器。已有单一远程力或力矩研究可结合独立重开资料核对力与力矩及求解系统计数。[实体运行手册](references/runtime.md) · [远程载荷验封](references/runtime.md#单一分布式远程载荷的验封) · [实体均布面力](references/face-force.md) · [壳自重](references/shell-gravity.md) · [壳边总力](references/shell-bending.md)
+3. 按同一工况和取值口径检查网格差、反力残差、变形方向和量级。实体固定面与均布面力可用 `read-solid-fields` 从重开研究核算合力与力矩闭合。需要完整坐标平面的位移均值时，可导出 Tet10 网格和位移并记录面积积分与节点均值。数值证据不足时在预算内细化。输入冲突时回到相应资料。达到停止条件后保存测量记录，任何改动都有可追溯原因。[门禁算法与停止条件](references/gates.md) · [平面取值](references/face-force.md#坐标平面的位移均值)
+4. 交付每档读数与单位、控制位置、模型、CWR 和门禁记录。工程许用值缺失时标记为未设工程要求。`rerun` 自动生成工件清单，`solve` 和 `shell-bending` 可用 `check` 重放门禁并用 `seal` 封存。向评测方独立提交 SHA-256，双方用 `verify` 对照批准输入验封。[验封与裁决](references/thin-wall-step.md#封存和裁决)
 
-参考来自 CalculiX 等源求解档案时，先核对实际网格、载荷和结果步。[源档案取证](references/face-force.md#网格协议取证)
+原生重放按本次求解、结果文件归属和重开读数裁决。评测方验封后读取独立参考，确认工况、取值口径、参考值和容差后计算偏差。配对证据缺失或冲突时，保留来源并报告“同工况不可判定”。参考来自 CalculiX 等源求解档案时，先核对实际网格、载荷和结果步。[参考配对门禁](references/gates.md#独立参考配对) · [源档案取证](references/face-force.md#网格协议取证)

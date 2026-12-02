@@ -39,6 +39,14 @@ public partial class StaticRunner {
             normal = surface.IsPlane() ? Numbers(face.Normal) : null, persist_ref = reference };
     }
 
+    static double[] SavedGravityAcceleration(ICWGravity gravity) {
+        double x, y, z;
+        gravity.GetGravitationalAcclerationValues(out x, out y, out z);
+        var acceleration = new[] {x, y, z};
+        Require(acceleration.All(Finite), "Saved gravity acceleration is not finite.");
+        return acceleration;
+    }
+
     static object SavedBoundaryParameters(ICWLoadsAndRestraints item) {
         if (item.Type == 35) { // Elastic support, exposed through ICWElasticConnector.
             var s = (ICWElasticConnector)item;
@@ -69,6 +77,17 @@ public partial class StaticRunner {
                 moments_enabled = new[] {rx, ry, rz}, moments = new[] {ax, ay, az},
                 nonuniform = f.IncludeNonUniformDistribution2 };
         }
+        if (item.Type == (int)swsLoadsAndRestraintsType_e.swsLoadsAndRestraintsTypePressure) {
+            var p = (ICWPressure)item;
+            return new { kind = "pressure", pressure_type = ((swsPressureType_e)p.PressureType).ToString(),
+                unit = ((swsStrengthUnit_e)p.Unit).ToString(), unit_code = p.Unit, value = p.Value,
+                reverse_direction = p.ReverseDirection2, nonuniform = p.IncludeNonUniformDistribution2 };
+        }
+        if (item.Type == (int)swsLoadsAndRestraintsType_e.swsLoadsAndRestraintsTypeGravity) {
+            var gravity = (ICWGravity)item;
+            return new { kind = "body_gravity", unit_code = gravity.Unit,
+                acceleration_in_reference_frame = SavedGravityAcceleration(gravity) };
+        }
         return new { kind = "native_definition_not_expanded", native_type = item.Type };
     }
 
@@ -78,12 +97,16 @@ public partial class StaticRunner {
             ((ICWForce)item).ForceType == (int)swsForceType_e.swsForceTypeForceOrMoment;
         var selections = new List<object>();
         int count = item.EntityCount;
+        bool wholeBodyGravity = reference != null && count == 1 &&
+            item.Type == (int)swsLoadsAndRestraintsType_e.swsLoadsAndRestraintsTypeGravity;
         for (int i = 0; i < count; i++) {
             int selectionType;
             var entity = item.GetEntityAt(i, out selectionType);
             // SOLIDWORKS can expose a trailing empty reference slot on a selected-direction force.
             if (entity == null && selectedDirection && i == count - 1 && selectionType == 0 &&
                 selections.Any(selected => sw.IsSame(selected, reference) != 1)) continue;
+            // Whole-body gravity can have one empty slot in addition to its separate reference geometry.
+            if (entity == null && wholeBodyGravity && selectionType == 0) continue;
             Require(entity != null, "Missing entity on " + item.Name);
             selections.Add(entity);
         }

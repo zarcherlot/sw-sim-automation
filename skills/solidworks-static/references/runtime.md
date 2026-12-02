@@ -1,13 +1,17 @@
 # 本机原生执行器
 
-入口为技能目录下的 `scripts/sw-static.ps1`。Windows x64 上，`inspect`、`rerun`、`solve`、`prepare-face-force`、`read-solid-fields`、`shell-gravity`、`shell-bending` 和 `read-level` 连接已打开的 SOLIDWORKS 与已加载的 Simulation 插件，在输出目录旁用注册的官方 COM 程序集编译执行器。`plan / check / seal / verify` 用 .NET Framework 在临时目录编译离线执行器。检查、规划和每次求解各使用全新输出目录。通过独立 PowerShell 进程调用可以保留退出码。[实体均布面力和场值读回](face-force.md)
+入口为技能目录下的 `scripts/sw-static.ps1`。Windows x64 上，`inspect`、`rerun`、`solve`、`prepare-face-force`、`read-solid-fields`、`shell-gravity`、`shell-bending`、`read-level` 和 `export-solid-mesh` 连接已打开的 SOLIDWORKS 与已加载的 Simulation 插件，在输出目录旁用注册的官方 COM 程序集编译执行器。`plan / check / seal / verify` 用 .NET Framework 在临时目录编译离线执行器。检查、规划和每次求解各使用全新输出目录。通过独立 PowerShell 进程调用可以保留退出码。[实体均布面力和场值读回](face-force.md) · [实体网格导出及独立屈曲求解](solid-buckling.md)
 
 ```powershell
 pwsh -NoProfile -File "<技能目录>/scripts/sw-static.ps1" -Action inspect -InputFile "<零件绝对路径>" -OutputDirectory "<运行根>/inspection"
 pwsh -NoProfile -File "<技能目录>/scripts/sw-static.ps1" -Action solve -InputFile "<运行根>/plan.json" -OutputDirectory "<运行根>/attempt-1"
 ```
 
-`inspect` 读取零件的 SHA-256、当前配置、各研究所属配置和分析类型、实体体积、面法向、面积与包围盒。
+`inspect` 读取零件的 SHA-256、当前配置、各研究所属配置和分析类型、实体体积、面法向、面积与包围盒。平面另报告裁剪后的面积质心 `trimmed_centroid_mm`，以均匀面密度积分并核对原面面积。不可读时该字段为 `null`。
+
+新增原生几何分支时，用 `OpenCadPart` 激活指定零件并核对绝对路径。`shell-ends` 采用这一入口。需要访问研究、材料、网格或结果时，先初始化 `ICosmosWorks`，再用 `OpenPart` 确认活动 Simulation 文档。
+
+扩展频率研究时，先按[频率研究的输入](analysis-plan.md#频率研究的输入)冻结工况。分别记录研究创建码、`RunAnalysis()` 返回码以及可重开读出的频率和振型。`22` 对应求解授权失败。工况允许独立模态复算时，应先重开验证原生网格、约束和材料，再把独立特征值及质量加权振型对应随网格证据交付。验封后使用[频率参考配对与超差诊断](gates.md#频率参考配对与超差诊断)。
 
 ## 导入 STEP
 
@@ -15,7 +19,15 @@ pwsh -NoProfile -File "<技能目录>/scripts/sw-static.ps1" -Action solve -Inpu
 pwsh -File $tool -Action import-step -InputFile $step -OutputDirectory $newDirectory -NativeWaitSeconds 120
 ```
 
-`import-step` 使用已打开的 SOLIDWORKS，导入 .step 或 .stp，另存 SLDPRT 并重新打开，核实实体、曲面体和线体的数量。原 STEP 的摘要、工作零件路径、摘要及状态码写入 `import.json`。保留原 STEP 以便 3D Interconnect 外部链接解析。导入为装配体时记录文档类型。启用原生实体静力学之前，另核对材料、工况和几何与原 STEP 的一致性。
+`import-step` 使用已打开的 SOLIDWORKS，导入 .step 或 .stp，另存 SLDPRT 并重新打开，核实实体、曲面体和线体的数量。原 STEP 的摘要、工作零件路径、摘要及状态码写入 `import.json`。同名标题已在会话中打开时，执行器选用可用的 `imported-2.SLDPRT` 等名称。后续操作以 `model` 和 `model_sha256` 定位重开验证过的零件。保留原 STEP 以便 3D Interconnect 外部链接解析。导入为装配体时记录文档类型。启用原生实体静力学之前，另核对材料、工况和几何与原 STEP 的一致性。
+
+源 STEP 被默认映射为装配体，且工况所需的实体应在同一个零件文档中时，可用 `-ImportAsMultibodyPart` 在新目录重试。执行器在原生会话锁内暂时采用多实体零件映射，成功或失败时恢复原设置，并将前值、有效值和恢复值写入 `import-options.json`。根据 `import.json` 和后续 `inspect` 核对重开后的实体数、范围、体积与受力和支承区域。
+
+```powershell
+pwsh -File $tool -Action import-step -InputFile $step -OutputDirectory $newDirectory -NativeWaitSeconds 120 -ImportAsMultibodyPart
+```
+
+发布工况把多个同材料区域定义为连续体，且界面是完全重合的整面时，可在副本中用原外表面缝合为一个实体。缝合前按面型、面积、质心、法向和边界唯一匹配外面，确认内部双面成对且法向相反。缝合后对照总材料体积、所有外表面以及载荷和约束边界。对需要独立施载的共面区域保留分界。圆弧、曲面或有间隙的区域按实际拓扑核对，矩形面的质心可用四角坐标均值。多实体粘结的 OUT 可能包含界面单元，记录它与 CAD 网格的单元计数差。
 
 原生命令共用 SOLIDWORKS 会话。已有算例占用时，可选 `-NativeWaitSeconds` 等待其释放，等待期间保留其他算例的求解。默认值为 0。结构化 `plan` 的模型来源是传入的 `inspection.json`，其工况描述中省略 `model`。直接传给 `solve` 的原生请求需要填写 `model`。
 
@@ -30,7 +42,7 @@ pwsh -File $tool -Action rerun -InputFile $request -OutputDirectory $newRun
 pwsh -File $tool -Action verify -InputFile "$newRun/rerun-manifest.json" -RunDirectory $newRun -InputsFile $request -ExpectedSha256 $recordedDigest
 ```
 
-执行器在副本上保留研究材料、载荷、夹具和求解选项。`definition.json` 记录配置、研究、实体材料、边界类型与原生状态码、所选面和可读取的方向。面力记录类型、单位、数值与分布标记，弹性支承记录法向、剪切刚度及总刚度或分布刚度类型。标为 `native_definition_not_expanded` 的边界需要另行读回才能判断其物理含义。抑制状态有版本歧义时，用当次载荷和支承反力确认参与性。
+执行器在副本上保留研究材料、载荷、夹具和求解选项。`definition.json` 记录配置、研究、实体材料、边界类型与原生状态码、所选面和可读取的方向。面力记录类型、单位、数值与分布标记，压力另记录反向标记。平面均布压力可用 Pa 设置并回读，再按外法向、面积和方向标记核算全局合力。弹性支承记录法向、剪切刚度及总刚度或分布刚度类型。标为 `native_definition_not_expanded` 的边界需要另行读回才能判断其物理含义。抑制状态有版本歧义时，用当次载荷和支承反力确认参与性。
 
 求解器单因素对照可在 `rerun` 请求中指定 `equation_solver`，取值为 `ffeplus` 或 `intel_direct_sparse`。工具在实际求解副本上应用选择，网格完成后再次确认，并从当次 CWR 对应的 OUT 核实实际使用的 `FISOL`。求解器未按请求运行或无法确认时返回 2，并保留已产生的诊断记录。原生枚举码与 OUT 中的编号须分别记录。自动模式可能随网格改变实际求解器。量化网格单因素时，核对相邻档的实际 `FISOL`，有差异时用共同求解器补跑受影响的档位。
 
@@ -38,9 +50,25 @@ pwsh -File $tool -Action verify -InputFile "$newRun/rerun-manifest.json" -RunDir
 
 `live.json` 和 `reopened.json` 记录静力步 1、全模型最大合位移 URES（mm）、最大节点 von Mises 应力（MPa）、控制节点与全局坐标（m）。固定或弹性支承面组另读全局反力（N），读取失败时在该组保留原因。相邻支承组共享节点时须对节点去重再求合力。原点力矩需要节点位置及对应反力。多载荷步、特殊分布或指定区域应补查相应设置和测量。
 
+需要固定端反力矢量或整体平衡时，将 `GetNodeDataFromEntity` 的支承节点号与 `GetReactionForcesAndMoments` 的全场节点记录配对。注明共边节点的归属，整体合力每个节点只计一次。分别检查固定端位移、滚柱面法向位移、受力方向和合力及力矩闭合。某一反力分量的网格差明显时，在同工况下针对敏感支承面细化并单列变化量。
+
 `rerun.json` 记录重开校验结果。单档成功退出码为 0，输入、求解或位移和应力重开校验失败返回 2。收敛、整体平衡及工程验收分别凭本工况所需的证据裁决。`rerun-manifest.json` 收录本次文件的长度和 SHA-256。验封需要原始请求、可核对的原始 CAD 及独立记录的清单摘要。
 
 验封时，工具核对已选研究和配置在请求、定义读回与汇总中的身份。`support_reopen_matched` 由两份支承记录的组名和三个全局力分量重算。`true` 表示重复读数一致，`false` 表示不同，`null` 表示缺少可比读数。清单声称的状态与原始记录冲突时，验封返回 2。对与 CWR 同名的英文 SI 单载荷工况 `.OUT`，`solver_listing` 核对节点数、单元数、URES 和节点 VON 的单位及打印精度，列出控制节点和实际求解器标记。等值极值的控制节点不同会单列。没有收录文本或格式超出支持范围时分别记录 `not_recorded` 或 `unsupported_listing`。
+
+### 单一分布式远程载荷的验封
+
+对已保存的小位移实体线性静力研究，从已求解副本独立提取远程点、坐标系、启用分量、带符号的力及力矩，并匹配固定面和受载面。保存远程连接类型和权重的设置依据。COM 仅提供写入属性时，保留实际设置和提交返回码，以及可重开读出的作用点、范围和载荷。单独核对参考求解器公开的参考点、独立和从属自由度、节点集与权重。比较两侧力矩时换算至同一点 \(M_Q=M_P+(P-Q)\times F\)。
+
+支承节点去重后，以作用点为矩心累加反力矩及力臂叉乘 \(M_R=\sum_i(M_i+(x_i-P)\times R_i)\)。固定节点位移、合力和合力矩独立检查。以下补充验封入口覆盖一个完全固定的面组、一个启用的原生直接远程力或力矩组、没有接触和附加载荷的单静力步研究。它通过已验散列绑定独立重开审计、原生清单内的模型和 CWR、网格、URES 峰值与支承重复读数。研究采用校核过的分布式耦合设置时，可据此解释远程耦合系统的报表计数。
+
+```powershell
+pwsh -File $tool -Action verify -InputFile $manifest -RunDirectory $level -InputsFile $request -ExpectedSha256 $manifestSha -RemoteLoadEvidenceFile $remoteEvidence -RemoteLoadEvidenceSha256 $remoteEvidenceSha
+```
+
+补充输入使用 `schema: static-remote-load-evidence/1`，`audit` 给出独立重开 JSON 的绝对 `path` 和审核时取得的 `sha256`。同时填写已批准的全局 `application_point_mm`、`force_N`、`moment_N_m` 三分量，以及 `balance_length_m` 和小数分率 `balance_relative_tolerance`。审计记录须提供模型及 CWR 哈希、静力步、网格与固定/受载节点数、固定节点最大位移、URES 峰值与节点、已回读的远程定义，以及关于该作用点的全局支承合力和力矩。工具交叉核对原始残差和门槛。审计格式采用 `model_sha256`、`cwr_sha256`、`step`、`nodes`、`elements`、`fixture_nodes`、`load_nodes`、`max_fixed_displacement_mm`、`max_displacement_mm` 和 `peak_node`。在 `definition` 保存 `support_name`、`remote_load_name`、`scope_readback`、`distributed_supported`、`load_type`、`point_mm`、`applied_force_N` 和 `applied_moment_N_m`。在审计顶层保存 `reaction_N`、`reaction_moment_at_remote_point_N_m`、两项绝对残差 `force_balance_residual_N`、`moment_balance_residual_N_m`、`relative_wrench_residual` 和 `force_moment_checks_passed`。按特征长度 \(L\) 将力和力矩分别归一化，尺度为 \(\max(\|F\|,\|M\|/L,1~\mathrm{N})\) 和 \(\max(\|M\|,\|F\|L,1~\mathrm{N\,m})\)。
+
+英文 SI 单工况 OUT 中，实体网格和求解系统可能分别计数。工具仅在明确通过补充验封时接受额外一个节点与一个单元，并报告 `mesh_count_basis: single_remote_load_solver_system`、两项计数差和峰值打印精度核对。常规验封仍要求两套计数一致。读回权重有限或局部分配证据不足时，工程比较可报告可证实的整体闭合与标量容差，并将逐节点等效性单独注明。
 
 ## 新建固定面与重力研究
 

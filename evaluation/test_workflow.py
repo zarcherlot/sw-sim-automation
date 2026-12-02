@@ -308,6 +308,110 @@ class Workflow(unittest.TestCase):
         self.model.write_bytes(b"another model")
         self.assertIn("model differs", verify(2)["error"])
 
+
+    def test_saved_remote_listing_requires_pinned_scope_and_wrench(self):
+        run = self.work / "saved-remote"
+        run.mkdir()
+        request = self.work / "remote-request.json"
+        write(request, dict(model=str(self.model), study="Direct", equation_solver="ffeplus"))
+        shutil.copyfile(request, run / "request.json")
+        model = run / "work.sldprt"
+        cwr = run / "work.cwr"
+        model.write_bytes(b"native model stand-in")
+        cwr.write_bytes(b"native CWR stand-in")
+        measured = dict(nodes=17, elements=4, ures_max_mm=dict(node=9, value=.5, xyz_m=[0, 1, 0]),
+                        von_nodal_max_MPa=dict(node=8, value=1.5, xyz_m=[0, 0, 1]),
+                        support_reactions=[dict(name="Fixed", force_N=[-100, .2, 0], detail=None)])
+        for name in ("live.json", "reopened.json"):
+            write(run / name, measured)
+        selection = [dict(kind="face")]
+        fixture = dict(name="Fixed", type_code=2, state_raw=0, selected=selection,
+                       parameters=dict(restraint_type="swsRestraintTypeFixed"))
+        remote = dict(name="Distributed", type_code=11, state_raw=0, selected=selection)
+        write(run / "definition.json", dict(study="Direct", configuration="Default", boundaries=[fixture, remote],
+                                             large_displacement=False, soft_springs=False, inertial_relief=False,
+                                             thermal_results=0, flow_pressure=0, contact_sets=0, component_contacts=0))
+        write(run / "mesh.json", dict(code=0, nodes=17, elements=4))
+        write(run / "solver.json", dict(code=0))
+        write(run / "rerun.json", dict(study="Direct", configuration="Default", source_sha256=sha(self.model),
+                                      model=model.name, cwr=cwr.name, reopen_matched=True,
+                                      support_reopen_matched=True, reopened=measured))
+        manifest = run / "rerun-manifest.json"
+        (run / "solver-logs").mkdir()
+        listing = run / "solver-logs/work.OUT"
+        text = ("International System of Units, SI\n(NLCASE) = 1\n(MODEX) = 0\n(FISOL) = 2\n"
+                "(NUMNP) = 18\n(NUME) = 5\n"
+                "MAXIMUM RESULTANT DISPLACEMENT\nNODE 9\nMAX. 5.00000E-04\n"
+                "MAXIMUM NODAL VON MISES STRESS & ERROR ESTIMATE FOR LOAD CASE 1\nNODE 8\nMAX. 1.50000E+06\n")
+        listing.write_text(text, encoding="ascii")
+
+        def rebuild_manifest():
+            write(manifest, dict(schema="saved-static-study/1", files=[
+                dict(path=path.relative_to(run).as_posix(), length=path.stat().st_size, sha256=sha(path))
+                for path in run.rglob("*") if path.is_file() and path != manifest]))
+
+        rebuild_manifest()
+        audit = self.work / "independent-audit.json"
+        proof = self.work / "remote-evidence.json"
+        point = [1, 2, 3]
+        force, moment = [100, 0, 0], [0, 0, 10]
+        report = dict(model_sha256=sha(model), cwr_sha256=sha(cwr), nodes=17, elements=4, step=1,
+                      fixture_nodes=5, load_nodes=7, max_displacement_mm=.5, peak_node=9, max_fixed_displacement_mm=0,
+                      definition=dict(support_name="Fixed", remote_load_name="Distributed", load_type=0, scope_readback=True,
+                                      distributed_supported=True, point_mm=point, applied_force_N=force, applied_moment_N_m=moment),
+                      reaction_N=[-100, .2, 0], reaction_moment_at_remote_point_N_m=[0, 0, -10],
+                      force_balance_residual_N=.2, moment_balance_residual_N_m=0,
+                      relative_wrench_residual=.002, force_moment_checks_passed=True)
+
+        def save_corroboration():
+            write(audit, report)
+            write(proof, dict(schema="static-remote-load-evidence/1", audit=dict(path=str(audit), sha256=sha(audit)),
+                              application_point_mm=point, force_N=force, moment_N_m=moment,
+                              balance_length_m=.2, balance_relative_tolerance=.005))
+
+        def verify(code=0, *, with_proof=True, digest=None):
+            extra = {"RemoteLoadEvidenceFile":proof, "RemoteLoadEvidenceSha256":digest or sha(proof)} if with_proof else {}
+            return json.loads(self.native("verify", manifest, code=code, RunDirectory=run, InputsFile=request,
+                                          ExpectedSha256=sha(manifest), **extra))
+
+        save_corroboration()
+        self.assertIn("mesh counts", verify(2, with_proof=False)["error"])
+        self.assertIn("SHA-256 mismatch", verify(2, digest="0"*64)["error"])
+        passed = verify()
+        self.assertEqual(passed["solver_listing"]["mesh_count_basis"], "single_remote_load_solver_system")
+        self.assertEqual((passed["solver_listing"]["extra_nodes"], passed["solver_listing"]["extra_elements"]), (1, 1))
+        self.assertEqual(passed["remote_load_evidence"]["relative_wrench_residual"], .002)
+
+        # Near-cancelling archived forces can shift a few piconewtons when JSON is reparsed.
+        original = copy.deepcopy(report)
+        force[0] = 50000
+        report["reaction_N"] = [-49999.9995, 0, 0]
+        report["force_balance_residual_N"] = .00050000001
+        report["relative_wrench_residual"] = .00050000001 / force[0]
+        save_corroboration()
+        self.assertTrue(verify()["ok"])
+        force[0] = 100
+        report = original
+        save_corroboration()
+
+        listing.write_text(text.replace("(NUME) = 5", "(NUME) = 6"), encoding="ascii")
+        rebuild_manifest()
+        self.assertIn("mesh counts", verify(2)["error"])
+        listing.write_text(text.replace("(NUMNP) = 18", "(NUMNP) = 17").replace("(NUME) = 5","(NUME) = 4"), encoding="ascii")
+        rebuild_manifest()
+        self.assertEqual(verify(with_proof=False)["solver_listing"]["mesh_count_basis"], "finite_element_mesh")
+        listing.write_text(text, encoding="ascii")
+        rebuild_manifest()
+
+        report["reaction_moment_at_remote_point_N_m"] = [0, 0, -9]
+        report["moment_balance_residual_N_m"] = 1
+        report["relative_wrench_residual"] = .05
+        save_corroboration()
+        self.assertIn("exceeds", verify(2)["error"])
+        report["cwr_sha256"] = "0"*64
+        save_corroboration()
+        self.assertIn("sealed model and CWR", verify(2)["error"])
+
     def test_cross_run_and_no_overwrite(self):
         receipt = self.make_seal()
         call = ["pwsh", "-NoProfile", "-File", CLI, "-Action", "seal", "-InputFile", self.summary,

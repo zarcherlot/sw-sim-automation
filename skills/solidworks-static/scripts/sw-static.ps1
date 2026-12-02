@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('inspect','solve','rerun','prepare-face-force','read-solid-fields','import-step','read-level','shell-gravity','shell-bending','shell-ends','rebuild-prism','plan','check','seal','verify')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('inspect','solve','rerun','prepare-face-force','read-solid-fields','export-solid-mesh','import-step','read-level','shell-gravity','shell-bending','shell-ends','rebuild-prism','plan','check','seal','verify')][string]$Action,
     [Parameter(Mandatory)][string]$InputFile,
     [string]$OutputDirectory,
     [string]$OutputFile,
@@ -8,17 +8,24 @@ param(
     [string]$InspectionFile,
     [string]$InputsFile,
     [string]$ExpectedSha256,
+    [string]$RemoteLoadEvidenceFile,
+    [string]$RemoteLoadEvidenceSha256,
     [ValidateRange(0,2147483)][int]$NativeWaitSeconds = 0,
-    [switch]$CheckSolverListing
+    [switch]$CheckSolverListing,
+    [switch]$ImportAsMultibodyPart
 )
 $ErrorActionPreference = 'Stop'
+if (([bool]$RemoteLoadEvidenceFile -ne [bool]$RemoteLoadEvidenceSha256) -or ($RemoteLoadEvidenceFile -and $Action -ne 'verify')) {
+    throw 'Remote-load evidence requires -Action verify and both -RemoteLoadEvidenceFile and -RemoteLoadEvidenceSha256'
+}
 if ($CheckSolverListing -and $Action -ne 'read-level') { throw '-CheckSolverListing requires read-level' }
+if ($ImportAsMultibodyPart -and $Action -ne 'import-step') { throw '-ImportAsMultibodyPart requires import-step' }
 function FullPath([string]$PathValue) {
     $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PathValue)
 }
 $inputPath = (Resolve-Path -LiteralPath $InputFile).ProviderPath
 $outputPath = '-'
-if ($Action -in 'inspect','solve','rerun','prepare-face-force','read-solid-fields','import-step','read-level','shell-gravity','shell-bending','shell-ends','rebuild-prism','plan') {
+if ($Action -in 'inspect','solve','rerun','prepare-face-force','read-solid-fields','export-solid-mesh','import-step','read-level','shell-gravity','shell-bending','shell-ends','rebuild-prism','plan') {
     if (!$OutputDirectory) { throw "$Action requires -OutputDirectory" }
     $outputPath = FullPath $OutputDirectory
 } elseif ($Action -eq 'seal') {
@@ -26,7 +33,7 @@ if ($Action -in 'inspect','solve','rerun','prepare-face-force','read-solid-field
     $outputPath = FullPath $OutputFile
 }
 if ($outputPath -ne '-' -and (Test-Path -LiteralPath $outputPath)) { throw "Choose a new output path: $outputPath" }
-$online = $Action -in 'inspect','solve','rerun','prepare-face-force','read-solid-fields','import-step','read-level','shell-gravity','shell-bending','shell-ends','rebuild-prism'
+$online = $Action -in 'inspect','solve','rerun','prepare-face-force','read-solid-fields','export-solid-mesh','import-step','read-level','shell-gravity','shell-bending','shell-ends','rebuild-prism'
 if ($Action -in 'verify','seal' -and !$InputsFile) { throw "$Action requires -InputsFile with the approved inputs" }
 if ($Action -eq 'verify' -and (!$RunDirectory -or !$ExpectedSha256)) { throw 'verify requires -RunDirectory and -ExpectedSha256' }
 if ($Action -eq 'plan' -and !$InspectionFile) { throw 'plan requires -InspectionFile' }
@@ -38,6 +45,8 @@ if ($InspectionFile) { $inspectionPath = FullPath $InspectionFile }
 elseif ($Action -eq 'seal') { $inspectionPath = Join-Path $runPath 'inspection/inspection.json' }
 $listPath = if ($InputsFile) { (Resolve-Path -LiteralPath $InputsFile).ProviderPath } else { '-' }
 if (!$ExpectedSha256) { $ExpectedSha256 = '-' }
+$remoteEvidencePath = if ($RemoteLoadEvidenceFile) { (Resolve-Path -LiteralPath $RemoteLoadEvidenceFile).ProviderPath } else { '-' }
+$remoteEvidenceDigest = if ($RemoteLoadEvidenceSha256) { $RemoteLoadEvidenceSha256 } else { '-' }
 
 $native = Join-Path (Split-Path $PSScriptRoot) 'native'
 $compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -54,7 +63,7 @@ try {
         $match = [regex]::Match($server, '(?i)^\s*"?([^"]+?\.exe)')
         if (!$match.Success) { throw 'Cannot locate the registered SOLIDWORKS executable.' }
         $api = Join-Path (Split-Path $match.Groups[1].Value) 'api\redist'
-        foreach ($assembly in 'sldworks','cosworks') {
+        foreach ($assembly in 'sldworks','cosworks','swconst') {
             $name = "SolidWorks.Interop.$assembly.dll"
             Copy-Item -LiteralPath (Join-Path $api $name) -Destination $build
             $references += '/reference:' + (Join-Path $build $name)
@@ -63,6 +72,7 @@ try {
         $sources += Join-Path $native 'SavedStudy.cs'
         $sources += Join-Path $native 'FaceForce.cs'
         $sources += Join-Path $native 'SolidFields.cs'
+        $sources += Join-Path $native 'SavedSolidMesh.cs'
         $sources += Join-Path $native 'StepImport.cs'
         $sources += Join-Path $native 'ReadLevel.cs'
         $sources += Join-Path $native 'SavedListing.cs'
@@ -72,15 +82,16 @@ try {
         $sources += Join-Path $native 'ShellEnds.cs'
         $sources += Join-Path $native 'PrismSheet.cs'
     } else {
-        foreach ($name in 'RunEvidence.cs','ShellBendingEvidence.cs','SavedListing.cs','Plan.cs','OfflineRunner.cs') { $sources += Join-Path $native $name }
+        foreach ($name in 'RunEvidence.cs','ShellBendingEvidence.cs','SavedListing.cs','RemoteLoadEvidence.cs','Plan.cs','OfflineRunner.cs') { $sources += Join-Path $native $name }
     }
     & $compiler /nologo /platform:x64 /target:exe @references "/out:$exe" @sources
     if ($LASTEXITCODE -ne 0) { throw 'Native adapter compilation failed.' }
     if ($online) {
         $nativeArgs = @($Action, $inputPath, $outputPath, $NativeWaitSeconds)
         if ($CheckSolverListing) { $nativeArgs += 'check-solver-listing' }
+        if ($ImportAsMultibodyPart) { $nativeArgs += 'import-as-multibody-part' }
         & $exe @nativeArgs
-    } else { & $exe $Action $inputPath $outputPath $runPath $inspectionPath $listPath $ExpectedSha256 }
+    } else { & $exe $Action $inputPath $outputPath $runPath $inspectionPath $listPath $ExpectedSha256 $remoteEvidencePath $remoteEvidenceDigest }
     $code = $LASTEXITCODE
 } finally {
     if (!$online) {

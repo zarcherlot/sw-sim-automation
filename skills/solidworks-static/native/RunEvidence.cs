@@ -260,7 +260,8 @@ public partial class StaticRunner {
         }).ToArray();
     }
 
-    static void VerifySavedManifest(Dictionary<string,object> manifest,Bundle bundle,string approvedRequest,Dictionary<string,object> request) {
+    static void VerifySavedManifest(Dictionary<string,object> manifest,Bundle bundle,string approvedRequest,
+                                    Dictionary<string,object> request,string remotePath,string remoteSha) {
         var rows=Field(manifest,"files") as IList;
         Require(rows!=null,"Missing saved-study inventory.");
         var digests=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
@@ -320,9 +321,12 @@ public partial class StaticRunner {
         }
         string listingPath=SolverListingPath(TextField(summary,"cwr")), listingDigest;
         digests.TryGetValue(listingPath,out listingDigest);
-        var listing=CheckSavedListing(bundle.Local(listingPath),listingPath,listingDigest,mesh,reopened,RequestedListingSolver(request));
+        var remoteEvidence=remotePath=="-" ? null :
+            CheckRemoteLoadEvidence(remotePath,remoteSha,digests,summary,definition,reopened,supportMatch);
+        var listing=CheckSavedListing(bundle.Local(listingPath),listingPath,listingDigest,mesh,reopened,
+                                     RequestedListingSolver(request),remoteEvidence!=null);
         Console.WriteLine(Json.Serialize(new {ok=true,files=digests.Count,source_sha256=inputHash,study=summary["study"],
-            support_reopen_matched=supportMatch,solver_listing=listing,reopened}));
+            support_reopen_matched=supportMatch,solver_listing=listing,remote_load_evidence=remoteEvidence,reopened}));
     }
     static bool Verify(Dictionary<string,object> seal,Bundle bundle,Dictionary<string,object> source) {
         Require(TextField(seal,"kind")=="static_run_seal" && Number(Field(seal,"schema_version"),"schema_version")==1,"Unsupported seal version.");

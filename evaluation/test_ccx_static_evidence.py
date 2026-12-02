@@ -5,7 +5,9 @@ from pathlib import Path
 from struct import pack, unpack
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills/solidworks-static/scripts"))
-from ccx_static_evidence import audit, read_deck, read_displacement
+from ccx_static_evidence import (
+    audit, audit_c3d10_grouped_traction, audit_c3d10_planar_traction, read_deck, read_displacement, sample_displacements,
+)
 
 
 DECK = """*NODE
@@ -30,6 +32,83 @@ Base,1,3,0
 40,1,4.
 *END STEP
 """
+
+
+QUADRATIC_DECK = """*NODE
+1,0,0,0
+2,2,0,0
+3,0,2,0
+4,0,0,2
+5,1,-0.2,0
+6,1,1,0
+7,0,1,0
+8,0,0,1
+9,1,0,1
+10,0,1,1
+*ELEMENT, TYPE=C3D10
+1,1,2,3,4,5,6,7,8,9,10
+*NSET,NSET=Support
+1,3,4,7,8,10
+*ELASTIC
+3000,0.36
+*STEP
+*STATIC
+*BOUNDARY
+Support,1,3,0
+*CLOAD
+** node loads on shape: Loaded plane
+1,1,0
+2,1,0
+3,1,0
+5,1,-3
+6,1,-3
+7,1,-3
+*END STEP
+"""
+FIXED_PLANE = {"face_index": 8, "type": "plane", "area_mm2": 2.0, "centroid_mm": [0, 2/3, 2/3],
+               "outward_normal": [-1, 0, 0], "bbox_mm": [0, 0, 0, 0, 2, 2]}
+LOADED_PLANE = {"face_index": 12, "type": "plane", "area_mm2": 2.2, "centroid_mm": [2/3, 2/3, 0],
+                "outward_normal": [0, 0, -1], "bbox_mm": [0, -0.2, 0, 2, 2, 0]}
+
+CURVED_DECK = """*NODE
+1,1,0,0
+2,0,1,0
+3,1,0,1
+4,0,-1,0
+5,0.707106781186548,0.707106781186548,0
+6,0.707106781186548,0.707106781186548,0.5
+7,1,0,0.5
+8,0.707106781186548,-0.707106781186548,0
+9,0,0,0
+10,0.707106781186548,-0.707106781186548,0.5
+*ELEMENT, TYPE=C3D10
+1,1,3,2,4,7,6,5,8,10,9
+*NSET,NSET=Base
+1,2,4,5,8,9
+*ELASTIC
+3000,0.36
+*STEP
+*STATIC
+*BOUNDARY
+Base,1,3,0
+*CLOAD
+** node loads on shape: Positive arc
+1,2,0
+5,2,-1
+6,2,-1
+7,2,-1
+** node loads on shape: Negative arc
+7,2,2
+8,2,2
+10,2,2
+*END STEP
+"""
+END_PLANE = {"face_index": 11, "type": "plane", "area_mm2": 1.414, "centroid_mm": [0.5, 0, 0],
+             "outward_normal": [0, 0, -1], "bbox_mm": [0, -1, 0, 1, 1, 0]}
+CYLINDER = {"type": "cylinder", "area_mm2": 0.785, "radius_mm": 1.0,
+            "axis_point_mm": [0, 0, 0], "axis_direction": [0, 0, 1]}
+POSITIVE_ARC = CYLINDER | {"face_index": 12, "bbox_mm": [0, 0, 0, 1, 1, 1]}
+NEGATIVE_ARC = CYLINDER | {"face_index": 13, "bbox_mm": [0, -1, 0, 1, 0, 1]}
 
 
 def vectors(values):
@@ -68,6 +147,46 @@ class CalculixEvidenceTest(unittest.TestCase):
         self.assertAlmostEqual(result["displacement"]["whole_model_max_mm"], 0.03)
         self.assertEqual(result["displacement"]["node"], 20)
 
+    def test_repeated_node_loads_accumulate_within_and_across_groups(self):
+        source = DECK.replace("*END STEP", """20,2,1
+30,3,0
+** node loads on shape: Region B
+20,2,5
+30,3,0
+40,1,-4
+*CLOAD
+** node loads on shape: Region B
+20,2,-1
+*END STEP""")
+        self.inp.write_text(source, encoding="ascii")
+        deck = read_deck(self.inp)
+        self.assertEqual(deck.loads, {(20, 2): 2, (30, 3): 0, (40, 1): 0})
+        self.assertEqual(deck.load_groups["Region A"], {(20, 2): -2, (30, 3): 0, (40, 1): 4})
+        self.assertEqual(deck.load_groups["Region B"], {(20, 2): 4, (30, 3): 0, (40, 1): -4})
+        result = audit(deck, None, "mm", "N")
+        self.assertEqual(result["cload"]["force_N"], [0, 2, 0])
+        self.assertEqual(result["cload_groups"]["Region A"]["force_N"], [4, -2, 0])
+        self.assertEqual(result["cload_groups"]["Region B"]["force_N"], [-4, 4, 0])
+
+    def test_point_samples_require_a_unique_node_in_coordinate_tolerance(self):
+        deck = read_deck(self.inp)
+        self.write_frd(deck.nodes)
+        field = read_displacement(self.frd, deck.nodes)
+        points_mm = [(9000., 0., 0.), (0., 500., 0.), (0., 2500., 0.)]
+        matched, ambiguous, outside = sample_displacements(deck, field, points_mm, 510., "m")
+
+        self.assertEqual(matched["status"], "matched")
+        self.assertEqual(matched["nearest_node"], 20)
+        self.assertAlmostEqual(matched["distance_mm"], 0.00501)
+        self.assertEqual(matched["vector_mm"], [10., -20., -20.])
+        self.assertAlmostEqual(matched["magnitude_mm"], 30.)
+        self.assertEqual(ambiguous["status"], "ambiguous")
+        self.assertEqual(ambiguous["nodes_in_tolerance"], 2)
+        self.assertNotIn("magnitude_mm", ambiguous)
+        self.assertEqual(outside["status"], "outside_tolerance")
+        self.assertEqual(outside["nearest_node"], 30)
+        self.assertNotIn("vector_mm", outside)
+
     def test_matching_ids_are_insufficient_if_geometry_differs(self):
         deck = read_deck(self.inp)
         self.write_frd(dict(deck.nodes) | {40: (0, 0, 1.001)})
@@ -82,6 +201,78 @@ class CalculixEvidenceTest(unittest.TestCase):
         self.write_frd(read_deck(self.inp).nodes, DISP + DISP)
         with self.assertRaisesRegex(ValueError, "single saved DISP"):
             read_displacement(self.frd)
+
+    def test_quadratic_planar_load_matches_with_zero_or_absent_corner_records(self):
+        omitted = QUADRATIC_DECK.replace("1,1,0\n2,1,0\n3,1,0\n", "")
+        for source, recorded_corners in ((QUADRATIC_DECK, 3), (omitted, 0)):
+            with self.subTest(recorded_corners=recorded_corners):
+                self.inp.write_text(source, encoding="ascii")
+                report = audit_c3d10_planar_traction(read_deck(self.inp), [FIXED_PLANE], LOADED_PLANE, "mm", "N")
+                load = report["load"]
+                self.assertTrue(report["matched"])
+                self.assertEqual(report["supports"]["expected_nodes"], 6)
+                self.assertEqual(load["recorded_corner_nodes"], recorded_corners)
+                self.assertEqual(load["active_corner_nodes"], 0)
+                self.assertEqual(load["active_midside_nodes"], 3)
+                self.assertEqual(load["force_N"], [-9, 0, 0])
+                self.assertAlmostEqual(load["mesh_area_mm2"], 2.2)
+                self.assertAlmostEqual(load["nodal_force_l1_relative_difference"], 0)
+
+    def test_quadratic_planar_load_checks_distribution_and_boundary_with_same_resultant(self):
+        shifted_weights = QUADRATIC_DECK.replace("5,1,-3\n6,1,-3", "5,1,-4\n6,1,-2")
+        off_face = QUADRATIC_DECK.replace("6,1,-3", "9,1,-3")
+        for source, extra_nodes in ((shifted_weights, 0), (off_face, 1)):
+            with self.subTest(extra_nodes=extra_nodes):
+                self.inp.write_text(source, encoding="ascii")
+                report = audit_c3d10_planar_traction(read_deck(self.inp), [FIXED_PLANE], LOADED_PLANE, "mm", "N")
+                self.assertTrue(report["supports"]["matched"])
+                self.assertFalse(report["matched"])
+                self.assertEqual(report["load"]["force_N"], [-9, 0, 0])
+                self.assertEqual(report["load"]["extra_active_nodes"], extra_nodes)
+                self.assertGreater(report["load"]["nodal_force_l1_relative_difference"], .2)
+
+    def test_quadratic_planar_pairing_requires_complete_fixed_face_dofs(self):
+        self.inp.write_text(QUADRATIC_DECK.replace("Support,1,3,0", "Support,1,2,0"), encoding="ascii")
+        report = audit_c3d10_planar_traction(read_deck(self.inp), [FIXED_PLANE], LOADED_PLANE, "mm", "N")
+        self.assertTrue(report["load"]["matched"])
+        self.assertFalse(report["matched"])
+        self.assertEqual(report["supports"]["partial_dof_nodes"], 6)
+
+    def test_grouped_cylinders_pair_complete_midsides_across_a_shared_edge(self):
+        self.inp.write_text(CURVED_DECK, encoding="ascii")
+        deck = read_deck(self.inp)
+        result = audit_c3d10_grouped_traction(deck, [END_PLANE], [POSITIVE_ARC, NEGATIVE_ARC], "mm", "N")
+        self.assertTrue(result["matched"])
+        self.assertEqual(result["facets_shared_between_regions"], 0)
+        self.assertEqual(result["supports"]["expected_nodes"], 6)
+        self.assertEqual(deck.loads[(7, 2)], 1)
+        for region, label, force, recorded_corners in zip(
+            result["loads"], ("Positive arc", "Negative arc"), (-3, 6), (1, 0), strict=True,
+        ):
+            self.assertEqual(region["matching_groups"], [label])
+            group = region["groups"][label]
+            self.assertEqual(group["force_N"], [0, force, 0])
+            self.assertEqual(group["recorded_corner_nodes"], recorded_corners)
+            self.assertEqual(group["active_corner_nodes"], 0)
+            self.assertEqual(group["active_midside_nodes"], 3)
+            self.assertAlmostEqual(group["nodal_force_l1_relative_difference"], 0.0)
+
+    def test_grouped_cylinders_reject_wrong_weights_and_overlapping_facets(self):
+        source = CURVED_DECK.replace("5,2,-1\n6,2,-1", "5,2,-1.25\n6,2,-0.75")
+        self.inp.write_text(source, encoding="ascii")
+        deck = read_deck(self.inp)
+        result = audit_c3d10_grouped_traction(deck, [END_PLANE], [POSITIVE_ARC, NEGATIVE_ARC], "mm", "N")
+        positive = result["loads"][0]
+        self.assertFalse(result["matched"])
+        self.assertEqual(positive["matching_groups"], [])
+        self.assertEqual(positive["groups"]["Positive arc"]["force_N"], [0, -3, 0])
+        self.assertGreater(positive["groups"]["Positive arc"]["nodal_force_l1_relative_difference"], .1)
+        self.inp.write_text(CURVED_DECK, encoding="ascii")
+        deck = read_deck(self.inp)
+        overlapping = POSITIVE_ARC | {"face_index": NEGATIVE_ARC["face_index"]}
+        result = audit_c3d10_grouped_traction(deck, [END_PLANE], [POSITIVE_ARC, overlapping], "mm", "N")
+        self.assertFalse(result["matched"])
+        self.assertEqual(result["facets_shared_between_regions"], 1)
 
 
 if __name__ == "__main__":

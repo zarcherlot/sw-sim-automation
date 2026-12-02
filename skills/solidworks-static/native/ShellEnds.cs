@@ -48,10 +48,10 @@ public partial class StaticRunner {
         File.SetAttributes(copy,FileAttributes.Normal);
         Require(SameDigest(Hash(copy),expected),"Independent boundary work copy fingerprint differs.");
         string previous=sw.IActiveDoc2==null?null:sw.IActiveDoc2.GetTitle();
-        int errors=0,warnings=0;
-        var doc=sw.OpenDoc6(copy,1,3,"",ref errors,ref warnings);
-        bool owned=doc!=null && string.Equals(Path.GetFullPath(doc.GetPathName()),Path.GetFullPath(copy),StringComparison.OrdinalIgnoreCase);
+        bool owned=false;
+        IModelDoc2 doc=null;
         try {
+            doc=OpenCadPart(copy,true,out owned);
             Require(owned,"An independent read-only view of the part is required.");
             var body=OneSheet(doc);
             var ends=new[]{BoundaryInventory(doc,body,axis,low,band),BoundaryInventory(doc,body,axis,high,band)};
@@ -59,7 +59,7 @@ public partial class StaticRunner {
             Write(Path.Combine(output,"ends.json"),new{model_sha256=expected,request_sha256=requestHash,ends=ends});
             Console.WriteLine("Read both end-edge sets on the native sheet.");
         } finally {
-            if(owned)sw.CloseDoc(doc.GetTitle());
+            if(owned && doc!=null)sw.CloseDoc(doc.GetTitle());
             if(previous!=null){int e=0;sw.ActivateDoc3(previous,false,0,ref e);}
         }
     }

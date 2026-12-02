@@ -63,6 +63,18 @@ pwsh -File $tool -Action read-solid-fields -InputFile $readbackRequest -OutputDi
 
 需要核验全场模量和固定面位移时，在请求中指定 `check_nodal_displacements: true`。`displacement-audit.json` 给出按 XYZ 分量重算的最大模量、原生峰值节点的分量及固定面节点上的最大模量，单位为 mm。执行器核对完整节点数，以 API 单精度舍入窗口比较两种峰值读数。固定面的数值容差由本次分析约定给出。
 
+## 坐标平面的位移均值
+
+在 `read-solid-fields` 请求中设置 `"export_displacement_mesh": true`，对已保存的十节点四面体小位移实体研究只读导出第 1 步。此选项启用全场位移核对。`displacement-mesh.json` 记录步号、网格计数和 `nodes.csv`、`tet10.csv`、`displacements.csv` 的 SHA-256。节点坐标和全局位移分量均以 mm 表示，网格和场值按节点号关联。
+
+对完整的外表面坐标平面，指定平面轴、坐标和几何容差，再选 `ux`、`uy`、`uz` 或对应的负分量。例中取 `z = 189 mm` 平面上的 `-uz`，并用独立 CAD 面积核对网格选区。
+
+```powershell
+python -B "$skill/scripts/planar_displacement.py" $readbackDir --plane-axis z --at-mm 189 --component=-uz --tolerance-mm 0.0002 --cad-area-mm2 5032 --output $newAverageJson
+```
+
+脚本从 Tet10 连通表识别外表面的六节点三角形，并核对平面节点覆盖。面积均值对二次位移插值与面积雅可比做六点积分。节点均值对平面上唯一节点等权平均，包含边中节点。两种读数可随网格变化，报告选区面积、节点数、取值分量及重开导出清单的指纹。配对参考时，核对其节点采样范围或积分口径。共面的多个外表面区域会合并取值。若要求单独选区，需有与该区域对应的面或边界标识。
+
 ## 从重开研究核算平衡
 
 在 `read-solid-fields` 请求中设置 `"check_face_force_equilibrium": true`。适用于单一实体的小位移静力研究，全部支承为固定面，外载为逐面均布的平面法向力，或以全局 XY 基准定义在平面、圆柱面上的全局矢量力。执行器遇到抑制特征、额外载荷、其他支承或接触时返回诊断。此时应按完整边界账目核算平衡。
@@ -87,5 +99,23 @@ python "$skill/scripts/unv_mesh_inventory.py" $projectArchive --member $meshMemb
 ```powershell
 python "$skill/scripts/ccx_static_evidence.py" $inp --frd $frd --length-unit $lengthUnit --force-unit $forceUnit --output $newAudit
 ```
+
+相邻受力面可能在同一节点、同一自由度各写一条 `*CLOAD`。单步全局节点力按条目叠加，总账按节点和自由度汇总，逐面账保留各组原始贡献。源档的组名是归属线索，几何与外表面连接用于确认归属。[CalculiX `*CLOAD` 手册](https://web.mit.edu/calculix_v2.7/CalculiX/ccx_2.7/doc/ccx/node172.html)
+
+对 C3D10 单平面均布牵引，角点的等效节点力可能为零，源档也可能省略这些零值。遇到仅凭非零角点判定载荷区不匹配时，核对外边界六节点面片的完整连接、全部受力边中点和固定面节点。以下选项用候选 `faces.json` 的平面和范围定位面片，并以每个二次面片四个线性子三角形的总面积重算三处边中点的权重。
+
+```powershell
+python "$skill/scripts/ccx_static_evidence.py" $inp --frd $frd --length-unit $lengthUnit --force-unit $forceUnit --face-table $faceTable --loaded-plane $loadFace --fixed-plane $supportFaceA --fixed-plane $supportFaceB --output $newAudit
+```
+
+按实际固定面数量提供 `--fixed-plane`。结合 `planar_traction_pairing` 核对节点覆盖、权重误差、网格面积和裁剪面是否唯一，另按批准工况核对合力及力矩。该权重适用于相应的平面载荷生成方式。载荷区归属或载荷分布仍不明确时，保留不可判定并记录缺项。
+
+对带选区注释的 FreeCAD C3D10 源档，可用 `--fixed-face` 和 `--loaded-face` 重复指定平面或圆柱面。脚本用六节点外表面片、裁剪范围、固定节点并集和逐组边中点权重验证一对一归属。允许选区共边，重叠面片或未唯一匹配的载荷组需要进一步取证。核对 `grouped_traction_pairing` 中的网格面积、逐组权重、合力和力矩，再与批准工况比较。
+
+```powershell
+python "$skill/scripts/ccx_static_evidence.py" $inp --frd $frd --length-unit $lengthUnit --force-unit $forceUnit --face-table $faceTable --fixed-face $supportFace --loaded-face $loadFaceA --loaded-face $loadFaceB --output $newAudit
+```
+
+要量化峰值节点换位的影响，用另一求解器峰值的模型全局坐标（mm）调用 `--sample-point-mm=X,Y,Z`，用 `--sample-tolerance-mm` 给出与坐标精度相称的距离容差。可重复指定采样点。报告记录最近节点和距离，并在容差内只有一个节点时给出位移分量与合位移。用同坐标位移差、全场峰值差和各自网格序列分别判断峰值选点的影响和离散化敏感性。
 
 要估计节点力分布对峰值的影响，在验封后的诊断目录中，先按源网格、材料、约束和节点力重放，核对保存的位移场。再固定这套刚度矩阵和网格，逐个载荷区保持原合力，把均布矢量牵引积分成等效节点力并复算。对比两个峰值、节点位置和外力矩。若需要检查发布逐面力的舍入，再单独替换各面的力值。源网格上的对照量化了载荷表示的影响，各网格序列另提供离散化敏感性。不同网格器的标称尺寸、实际单元和节点采样需分别记录。

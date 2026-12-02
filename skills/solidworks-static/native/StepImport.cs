@@ -1,7 +1,10 @@
 using System;
+using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using SolidWorks.Interop.sldworks;
+using SolidWorks.Interop.swconst;
 
 public partial class StaticRunner {
     static int[] TransferBodyCounts(IModelDoc2 doc) {
@@ -12,6 +15,27 @@ public partial class StaticRunner {
         }).ToArray();
     }
 
+    static void ImportStepAsMultibodyPart(string input, string directory) {
+        int preference = (int)swUserPreferenceIntegerValue_e.swImportNeutralAssemblyStructureMapping;
+        int requested = (int)swImportNeutralAssemblyStructureMapping_e.swImportNeutralAssemblyStructureMapping_MultibodyPart;
+        int previous = sw.GetUserPreferenceIntegerValue(preference);
+        int active = previous;
+        try {
+            if (previous != requested) sw.SetUserPreferenceIntegerValue(preference, requested);
+            active = sw.GetUserPreferenceIntegerValue(preference);
+            Require(active == requested, "SOLIDWORKS did not accept the STEP assembly structure mapping.");
+            ImportStep(input, directory);
+        } finally {
+            if (sw.GetUserPreferenceIntegerValue(preference) != previous)
+                sw.SetUserPreferenceIntegerValue(preference, previous);
+            int restored = sw.GetUserPreferenceIntegerValue(preference);
+            Write(Path.Combine(directory, "import-options.json"), new {
+                requested_mapping = requested, previous_mapping = previous, active_mapping = active, restored_mapping = restored
+            });
+            Require(restored == previous, "Could not restore the previous STEP assembly structure mapping.");
+        }
+    }
+
     // Keep the source STEP in place for 3D Interconnect links. Save a native work copy.
     static void ImportStep(string input, string directory) {
         string extension = Path.GetExtension(input);
@@ -19,11 +43,17 @@ public partial class StaticRunner {
                 string.Equals(extension, ".stp", StringComparison.OrdinalIgnoreCase),
                 "STEP import requires a .step or .stp file.");
         string inputHash = Hash(input);
-        string destination = Path.Combine(directory, "imported.SLDPRT");
         var previous = sw.IActiveDoc2;
         string previousTitle = previous == null ? null : previous.GetTitle();
         var openDocuments = sw.GetDocuments() as Array;
-        object[] prior = openDocuments == null ? new object[0] : openDocuments.Cast<object>().ToArray();
+        var prior = openDocuments == null ? new IModelDoc2[0] : openDocuments.Cast<IModelDoc2>().ToArray();
+        var reservedTitles = new HashSet<string>(
+            prior.Select(doc => Path.GetFileNameWithoutExtension(doc.GetTitle())),
+            StringComparer.OrdinalIgnoreCase);
+        string stem = "imported";
+        for (int suffix = 2; reservedTitles.Contains(stem); suffix++)
+            stem = "imported-" + suffix.ToString(CultureInfo.InvariantCulture);
+        string destination = Path.Combine(directory, stem + ".SLDPRT");
         IModelDoc2 imported = null, reopened = null;
         bool ownImport = false, ownReopen = false;
         int readErrors = 0, saveErrors = 0, saveWarnings = 0, reopenErrors = 0, reopenWarnings = 0;

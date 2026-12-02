@@ -8,6 +8,9 @@ public partial class StaticRunner {
         try {
             CultureInfo.CurrentCulture=CultureInfo.InvariantCulture;
             string action=args[0], input=args[1], output=args[2], run=args[3], inspection=args[4], inputList=args[5], expected=args[6];
+            string remotePath=args.Length>7 ? args[7] : "-", remoteSha=args.Length>8 ? args[8] : "-";
+            Require((remotePath=="-")== (remoteSha=="-") && (remotePath=="-" || action=="verify"),
+                    "Remote-load evidence requires both a path and digest during verification.");
             if(action=="plan") {
                 CreatePlan(input,inspection,output);
                 return 0;
@@ -29,9 +32,10 @@ public partial class StaticRunner {
             var source=ReadObject(inputList);
             var pinned=action=="verify" ? record : null;
             if(pinned!=null && pinned.ContainsKey("schema") && object.Equals(pinned["schema"],"saved-static-study/1")) {
-                VerifySavedManifest(pinned,bundle,inputList,source);
+                VerifySavedManifest(pinned,bundle,inputList,source,remotePath,remoteSha);
                 return 0;
             }
+            Require(remotePath=="-","Remote-load evidence applies to saved-study manifests.");
             bool fromPlan=source.ContainsKey("kind") && object.Equals(source["kind"],"static_plan");
             if(fromPlan) {
                 Keys(source,"kind schema_version source_ref spec_sha256 inspection_sha256 request_sha256 inputs value_mode original_spec matched_faces");

@@ -18,17 +18,38 @@ public partial class StaticRunner {
         Require(a is Array, "Simulation returned no numerical array.");
         return ((Array)a).Cast<object>().Select(Convert.ToDouble).ToArray();
     }
-    static IModelDoc2 OpenPart(string path, bool readOnly, out bool owned) {
+    static IModelDoc2 OpenCadPart(string path, bool readOnly, out bool owned) {
         path = Path.GetFullPath(path);
-        int e=0,w=0;
+        int errors=0, warnings=0;
         var doc=(IModelDoc2)sw.GetOpenDocumentByName(path);
         owned = doc == null;
-        if (owned) doc=sw.OpenDoc6(path,1,readOnly ? 3 : 1,"",ref e,ref w);
-        Require(doc!=null, "Open part failed " + e);
-        doc=(IModelDoc2)sw.ActivateDoc3(doc.GetTitle(),false,0,ref e);
-        Require(doc!=null && string.Equals(Path.GetFullPath(doc.GetPathName()),path,StringComparison.OrdinalIgnoreCase),"Active part path mismatch.");
-        Require(sim.ActiveDoc!=null, "Simulation document unavailable.");
-        return doc;
+        if (owned) doc=sw.OpenDoc6(path,1,readOnly ? 3 : 1,"",ref errors,ref warnings);
+        Require(doc!=null, "Open part failed " + errors);
+        string openedPath=doc.GetPathName();
+        Require(!string.IsNullOrEmpty(openedPath) &&
+            string.Equals(Path.GetFullPath(openedPath),path,StringComparison.OrdinalIgnoreCase),"Opened part path mismatch.");
+        try {
+            var active=(IModelDoc2)sw.ActivateDoc3(doc.GetTitle(),false,0,ref errors);
+            string activePath=active==null ? null : active.GetPathName();
+            Require(!string.IsNullOrEmpty(activePath) &&
+                string.Equals(Path.GetFullPath(activePath),path,StringComparison.OrdinalIgnoreCase),
+                "Active part path mismatch.");
+            return active;
+        } catch {
+            if (owned) sw.CloseDoc(doc.GetTitle());
+            throw;
+        }
+    }
+    static IModelDoc2 OpenPart(string path, bool readOnly, out bool owned) {
+        Require(sim!=null, "SOLIDWORKS Simulation add-in unavailable.");
+        var doc=OpenCadPart(path,readOnly,out owned);
+        try {
+            Require(sim.ActiveDoc!=null, "Simulation document unavailable.");
+            return doc;
+        } catch {
+            if (owned) sw.CloseDoc(doc.GetTitle());
+            throw;
+        }
     }
     static IBody2[] Bodies(IModelDoc2 model) {
         var bodies=((IPartDoc)model).GetBodies2(0,false) as Array;
@@ -206,6 +227,22 @@ public partial class StaticRunner {
         row.model_sha256=Hash(row.model);
         Write(Path.Combine(directory,"level.json"),row); return row;
     }
+    static double[] InspectPlanarCentroid(IFace2 face, bool planar) {
+        if (!planar) return null;
+        try { return TrimmedFaceCentroid(face, true); }
+        catch (InvalidDataException) { return null; }
+        catch (System.Runtime.InteropServices.COMException) { return null; }
+    }
+
+    static object InspectFace(IFace2 face) {
+        var surface = face.IGetSurface();
+        bool planar = surface.IsPlane();
+        return new { area_m2 = face.GetArea(), box_m = Numbers(face.GetBox()), planar,
+            plane_point_m = planar ? Numbers(surface.PlaneParams).Skip(3).Take(3).ToArray() : null,
+            normal = planar ? Numbers(face.Normal) : null,
+            trimmed_centroid_mm = InspectPlanarCentroid(face, planar) };
+    }
+
     static void Inspect(string file,string directory) {
         bool owned; var doc=OpenPart(file,true,out owned);
         try {
@@ -219,9 +256,7 @@ public partial class StaticRunner {
                 }).ToArray(),
                 bodies=bodies.Select(b=>new{volume_m3=Numbers(b.GetMassProperties(1))[3],box_m=Numbers(b.GetBodyBox()),
                     extents_m=Enumerable.Range(0,6).Select(i=>ExtremeCoordinate(b,i%3,i<3?-1:1)).ToArray(),
-                    faces=Faces(b).Select(f=>new{area_m2=f.GetArea(),box_m=Numbers(f.GetBox()),planar=f.IGetSurface().IsPlane(),
-                        plane_point_m=f.IGetSurface().IsPlane()?Numbers(f.IGetSurface().PlaneParams).Skip(3).Take(3).ToArray():null,
-                        normal=f.IGetSurface().IsPlane()?Numbers(f.Normal):null}).ToArray()}).ToArray()};
+                    faces=Faces(b).Select(InspectFace).ToArray()}).ToArray()};
             Write(Path.Combine(directory,"inspection.json"),result); Console.WriteLine(Json.Serialize(result));
         } finally { if(owned) sw.CloseDoc(doc.GetTitle()); }
     }
@@ -230,7 +265,8 @@ public partial class StaticRunner {
         string bendingDirectory=null, bendingStage=null;
         try {
             bool checkListing=args.Length==5 && args[0]=="read-level" && args[4]=="check-solver-listing";
-            Require(args.Length==3 || args.Length==4 || checkListing,
+            bool importAsMultibodyPart = args.Length == 5 && args[0] == "import-step" && args[4] == "import-as-multibody-part";
+            Require(args.Length==3 || args.Length==4 || checkListing || importAsMultibodyPart,
                     "Expected operation, input file, fresh output directory and optional wait seconds.");
             int waitSeconds=0;
             Require(args.Length==3 || (int.TryParse(args[3],out waitSeconds) && waitSeconds>=0 && waitSeconds<=2147483),
@@ -255,7 +291,11 @@ public partial class StaticRunner {
             sw=(ISldWorks)Marshal.GetActiveObject("SldWorks.Application");
             if(args[0]=="rebuild-prism") {RebuildPrism(path,dir);return 0;}
             if(args[0]=="shell-ends") {ShellEnds(path,dir);return 0;}
-            if(args[0]=="import-step") {ImportStep(path,dir);return 0;}
+            if (args[0] == "import-step") {
+                if (importAsMultibodyPart) ImportStepAsMultibodyPart(path, dir);
+                else ImportStep(path, dir);
+                return 0;
+            }
             var cb=(ICwAddincallback)sw.GetAddInObject("CosmosWorks.CosmosWorks");
             Require(cb!=null,"SOLIDWORKS Simulation add-in unavailable."); sim=cb.CosmosWorks;
             if(args[0]=="inspect") {Inspect(path,dir);return 0;}
@@ -266,6 +306,7 @@ public partial class StaticRunner {
             bool solidFaceAction=false;
             RunSolidFaceAction(args[0],path,dir,ref solidFaceAction);
             if(solidFaceAction) return 0;
+            if(args[0]=="export-solid-mesh") {ExportSavedSolidMesh(path,dir);return 0;}
             Require(args[0]=="solve","Unknown operation.");
             string frozen=Path.Combine(dir,"request.json"); File.Copy(path,frozen);
             var r=ReadRequest(ReadObject(frozen));

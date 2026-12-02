@@ -1,7 +1,7 @@
 """Audit a single-step CalculiX tetrahedral deck and its nodal displacement field."""
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from decimal import Decimal
 from hashlib import file_digest
@@ -16,6 +16,8 @@ from struct import pack, unpack
 LENGTH_TO_MM = {"mm": 1.0, "m": 1000.0, "in": 25.4}
 FORCE_TO_N = {"N": 1.0, "kN": 1000.0, "lbf": 4.4482216152605}
 TET_NODES = {"C3D4": 4, "C3D10": 10}
+C3D10_FACES = ((0, 1, 2, 4, 5, 6), (0, 1, 3, 4, 8, 7),
+               (0, 2, 3, 6, 9, 7), (1, 2, 3, 5, 9, 8))
 
 
 def require(condition, message):
@@ -132,10 +134,12 @@ def read_deck(path):
                     continue
                 node, dof, value = cells(line)
                 key = int(node), int(dof)
-                require(key[1] in (1, 2, 3) and key not in loads,
-                        f"Expected unique global translational loads at node/DOF {key}")
-                loads[key] = number(value)
-                groups.setdefault(group, {})[key] = loads[key]
+                require(key[1] in (1, 2, 3), f"Expected a global translational load at node/DOF {key}")
+                component = number(value)
+                # CalculiX adds contributions to the same node and direction within a step.
+                loads[key] = fsum((loads.get(key, 0.0), component))
+                group_loads = groups.setdefault(group, {})
+                group_loads[key] = fsum((group_loads.get(key, 0.0), component))
         elif name == "ELASTIC":
             require(options.get("TYPE", "ISOTROPIC") == "ISOTROPIC",
                     "Expected an isotropic linear elastic material")
@@ -262,6 +266,228 @@ def audit(deck, field, length_unit, force_unit):
     return report
 
 
+def c3d10_exterior_faces(deck):
+    incident = defaultdict(list)
+    for kind, connection in deck.elements.values():
+        require(kind == "C3D10", "Traction audit requires a C3D10 mesh")
+        for indices in C3D10_FACES:
+            face = tuple(connection[index] for index in indices)
+            incident[tuple(sorted(face[:3]))].append(face)
+    exterior = []
+    for faces in incident.values():
+        if len(faces) == 1:
+            exterior.append(faces[0])
+        else:
+            require(len(faces) == 2 and set(faces[0][3:]) == set(faces[1][3:]),
+                    "Non-manifold or nonconforming C3D10 face")
+    return exterior
+
+
+def face_facets(exterior, points, face, tolerance_mm):
+    surface = face["type"]
+    require(surface in {"plane", "cylinder"}, "Traction audit requires planar or cylindrical CAD regions")
+    planar = surface == "plane"
+    origin = face["centroid_mm"] if planar else face["axis_point_mm"]
+    direction = face["outward_normal"] if planar else face["axis_direction"]
+    radius = None if planar else face["radius_mm"]
+    length = hypot(*direction)
+    require(isfinite(length) and length > 0, "Invalid CAD face normal or axis")
+    require(planar or (isfinite(radius) and radius > 0), "Invalid CAD cylinder radius")
+    unit = tuple(value / length for value in direction)
+    bounds = face["bbox_mm"]
+
+    def geometry_distance(point):
+        delta = tuple(x - c for x, c in zip(point, origin, strict=True))
+        projection = fsum(x * n for x, n in zip(delta, unit, strict=True))
+        if planar:
+            residual = abs(projection)
+        else:
+            radial_length = hypot(*(x - projection * n for x, n in zip(delta, unit, strict=True)))
+            residual = abs(radial_length - radius)
+        return max(residual, *(max(lo - x, x - hi)
+                               for x, lo, hi in zip(point, bounds[:3], bounds[3:], strict=True)))
+
+    distances = {node: geometry_distance(points[node]) for node in {n for facet in exterior for n in facet}}
+    facets = [facet for facet in exterior if all(distances[node] <= tolerance_mm for node in facet)]
+    require(facets, f"No exterior C3D10 facets match {surface} face {face['face_index']}")
+
+    def area_vector(a, b, c):
+        u = tuple(x - y for x, y in zip(points[b], points[a], strict=True))
+        v = tuple(x - y for x, y in zip(points[c], points[a], strict=True))
+        return (u[1]*v[2] - u[2]*v[1], u[2]*v[0] - u[0]*v[2], u[0]*v[1] - u[1]*v[0])
+
+    areas = []
+    for a, b, c, ab, bc, ca in facets:
+        corner = area_vector(a, b, c)
+        triangles = (area_vector(a, ab, ca), area_vector(ab, b, bc),
+                     area_vector(ca, bc, c), area_vector(ab, bc, ca))
+        if planar:
+            sign = fsum(x * n for x, n in zip(corner, unit, strict=True))
+            projected = [fsum(x * n for x, n in zip(triangle, unit, strict=True)) for triangle in triangles]
+            oriented = all(area * sign > 0 for area in projected)
+            area = abs(fsum(projected)) / 2
+        else:
+            oriented = all(fsum(x * y for x, y in zip(triangle, corner, strict=True)) > 0
+                           for triangle in triangles)
+            area = fsum(hypot(*triangle) for triangle in triangles) / 2
+        require(oriented, f"Degenerate or folded {surface} subtriangle on face {face['face_index']}")
+        areas.append(area)
+    corners = {node for facet in facets for node in facet[:3]}
+    mids = {node for facet in facets for node in facet[3:]}
+    mesh_area = fsum(areas)
+    cad_area = face["area_mm2"]
+    require(isfinite(cad_area) and cad_area > 0, "Invalid CAD face area")
+    summary = {"face_index": face["face_index"], "exterior_facets": len(facets),
+               "corner_nodes": len(corners), "midside_nodes": len(mids), "mesh_area_mm2": mesh_area,
+               "cad_area_mm2": cad_area, "area_relative_difference": (mesh_area - cad_area) / cad_area,
+               "max_geometric_distance_mm": max(distances[node] for node in corners | mids)}
+    return facets, areas, corners, mids, summary
+
+
+def support_evidence(deck, regions):
+    expected = {node for _, _, corners, mids, _ in regions for node in corners | mids}
+    fixed = set(deck.fixed_dofs)
+    fixed_missing, fixed_extra = expected - fixed, fixed - expected
+    fixed_partial = sum(dofs != {1, 2, 3} for dofs in deck.fixed_dofs.values())
+    return {"matched": not (fixed_missing or fixed_extra or fixed_partial),
+            "regions": [region[4] for region in regions],
+            "expected_nodes": len(expected), "restrained_nodes": len(fixed),
+            "missing_nodes": len(fixed_missing), "extra_nodes": len(fixed_extra),
+            "partial_dof_nodes": fixed_partial}
+
+
+def traction_evidence(points, region, nodal_loads, nodal_relative_tolerance):
+    facets, areas, corners, mids, summary = region
+    # Accumulate one third of each four-subtriangle area at each edge node.
+    weights = defaultdict(float)
+    for facet, area in zip(facets, areas, strict=True):
+        for node in facet[3:]:
+            weights[node] += area / 3
+    area_sum = summary["mesh_area_mm2"]
+    total, moment = resultant(points, nodal_loads)
+    scale = hypot(*total)
+    recorded = {node for node, _ in nodal_loads}
+    active = {node for (node, _), value in nodal_loads.items() if value != 0}
+    load_missing, load_extra = mids - active, active - mids
+    deviations = []
+    for node in active | mids:
+        weight = weights.get(node, 0.0) / area_sum
+        deviations.append(hypot(*(nodal_loads.get((node, dof), 0.0) - value * weight
+                                  for dof, value in enumerate(total, 1))))
+    relative_l1 = fsum(deviations) / scale if scale else None
+    matched = not (load_missing or load_extra) and relative_l1 is not None and relative_l1 <= nodal_relative_tolerance
+    return {"matched": matched, "recorded_cload_nodes": len(recorded),
+            "recorded_corner_nodes": len(corners & recorded), "active_corner_nodes": len(corners & active),
+            "active_nodes": len(active), "active_midside_nodes": len(mids & active),
+            "missing_active_midside_nodes": len(load_missing), "extra_active_nodes": len(load_extra),
+            "recorded_nodes_outside_region": len(recorded - (corners | mids)), "force_N": total,
+            "moment_about_model_origin_Nm": [value / 1000 for value in moment],
+            "max_nodal_force_difference_N": max(deviations),
+            "nodal_force_l1_relative_difference": relative_l1}
+
+
+def audit_c3d10_planar_traction(deck, fixed_faces, loaded_face, length_unit, force_unit, *,
+                                geometry_tolerance_mm=0.003, nodal_relative_tolerance=1e-8):
+    """Check a single planar midside CLOAD pattern by area weights and exterior connectivity."""
+    require(fixed_faces and all(face["type"] == "plane" for face in [*fixed_faces, loaded_face])
+            and isfinite(geometry_tolerance_mm) and geometry_tolerance_mm >= 0
+            and isfinite(nodal_relative_tolerance) and nodal_relative_tolerance >= 0,
+            "Expected planar fixtures and finite nonnegative pairing tolerances")
+    length, force = LENGTH_TO_MM[length_unit], FORCE_TO_N[force_unit]
+    points = {node: tuple(value * length for value in xyz) for node, xyz in deck.nodes.items()}
+    exterior = c3d10_exterior_faces(deck)
+    fixed_regions = [face_facets(exterior, points, face, geometry_tolerance_mm) for face in fixed_faces]
+    support = support_evidence(deck, fixed_regions)
+    region = face_facets(exterior, points, loaded_face, geometry_tolerance_mm)
+    nodal_loads = {key: value * force for key, value in deck.loads.items()}
+    load = traction_evidence(points, region, nodal_loads, nodal_relative_tolerance)
+    require(hypot(*load["force_N"]) > 0, "Planar traction audit requires a nonzero resultant")
+    return {
+        "method": "exterior_c3d10_planar_four_subtriangle_midside_weights",
+        "matched": support["matched"] and load["matched"],
+        "geometry_tolerance_mm": geometry_tolerance_mm,
+        "nodal_relative_tolerance": nodal_relative_tolerance,
+        "supports": support,
+        "load": region[4] | load,
+    }
+
+
+def audit_c3d10_grouped_traction(deck, fixed_faces, loaded_faces, length_unit, force_unit, *,
+                                 geometry_tolerance_mm=0.003, nodal_relative_tolerance=1e-8):
+    """Pair each FreeCAD midside load group to one planar or cylindrical CAD region."""
+    indices = [face["face_index"] for face in [*fixed_faces, *loaded_faces]]
+    require(fixed_faces and loaded_faces and len(indices) == len(set(indices))
+            and isfinite(geometry_tolerance_mm) and geometry_tolerance_mm >= 0
+            and isfinite(nodal_relative_tolerance) and nodal_relative_tolerance >= 0,
+            "Expected distinct fixed and loaded faces with finite nonnegative pairing tolerances")
+    length, force = LENGTH_TO_MM[length_unit], FORCE_TO_N[force_unit]
+    points = {node: tuple(value * length for value in xyz) for node, xyz in deck.nodes.items()}
+    exterior = c3d10_exterior_faces(deck)
+    fixed_regions = [face_facets(exterior, points, face, geometry_tolerance_mm) for face in fixed_faces]
+    loaded_regions = [face_facets(exterior, points, face, geometry_tolerance_mm) for face in loaded_faces]
+    support = support_evidence(deck, fixed_regions)
+    facet_counts = Counter(facet for region in [*fixed_regions, *loaded_regions] for facet in region[0])
+    shared_facets = sum(count > 1 for count in facet_counts.values())
+    groups = {name: {key: value * force for key, value in entries.items()}
+              for name, entries in deck.load_groups.items()}
+    loads = []
+    selected_groups = []
+    for region in loaded_regions:
+        candidates = {name: traction_evidence(points, region, entries, nodal_relative_tolerance)
+                      for name, entries in groups.items()}
+        matches = [name for name, evidence in candidates.items()
+                   if evidence["matched"] and not evidence["recorded_nodes_outside_region"]]
+        if len(matches) == 1:
+            selected_groups.append(matches[0])
+        loads.append(region[4] | {"matching_groups": matches, "groups": candidates})
+    return {
+        "method": "exterior_c3d10_grouped_four_subtriangle_midside_weights",
+        "matched": support["matched"] and shared_facets == 0
+                   and len(selected_groups) == len(loads) == len(groups) and set(selected_groups) == groups.keys(),
+        "geometry_tolerance_mm": geometry_tolerance_mm,
+        "nodal_relative_tolerance": nodal_relative_tolerance,
+        "facets_shared_between_regions": shared_facets,
+        "supports": support,
+        "loads": loads,
+    }
+
+
+def sample_displacements(deck, field, points_mm, tolerance_mm, length_unit):
+    """Read XYZ displacement only when the coordinate tolerance identifies one mesh node."""
+    length = LENGTH_TO_MM[length_unit]
+    locations = {node: tuple(value * length for value in xyz) for node, xyz in deck.nodes.items()}
+    samples = []
+    for point in points_mm:
+        distances = [(dist(point, xyz), node) for node, xyz in locations.items()]
+        distance, nearest = min(distances)
+        count = sum(distance <= tolerance_mm for distance, _ in distances)
+        sample = {
+            "query_xyz_mm": list(point),
+            "coordinate_tolerance_mm": tolerance_mm,
+            "nearest_node": nearest,
+            "nearest_xyz_mm": list(locations[nearest]),
+            "distance_mm": distance,
+            "nodes_in_tolerance": count,
+        }
+        if count == 1:
+            vector_mm = [value * length for value in field[nearest]]
+            sample.update(status="matched", vector_mm=vector_mm, magnitude_mm=hypot(*vector_mm))
+        else:
+            sample["status"] = "ambiguous" if count else "outside_tolerance"
+        samples.append(sample)
+    return samples
+
+
+def parse_sample_point(text):
+    xyz = text.split(",")
+    if len(xyz) != 3:
+        raise argparse.ArgumentTypeError("Expected X,Y,Z in mm")
+    try:
+        return tuple(number(value) for value in xyz)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inp", type=Path)
@@ -269,13 +495,61 @@ def main():
     parser.add_argument("--length-unit", required=True, choices=LENGTH_TO_MM)
     parser.add_argument("--force-unit", required=True, choices=FORCE_TO_N)
     parser.add_argument("--output", type=Path, help="Write the report to a new file")
+    parser.add_argument("--sample-point-mm", action="append", type=parse_sample_point, default=[],
+                        metavar="X,Y,Z", help="Read a displacement at a global model point (repeatable)")
+    parser.add_argument("--sample-tolerance-mm", type=number,
+                        help="Maximum coordinate distance to a uniquely matching node")
+    parser.add_argument("--face-table", type=Path, help="Candidate faces.json for a C3D10 traction audit")
+    parser.add_argument("--loaded-plane", type=int, help="Candidate index of the single loaded planar face")
+    parser.add_argument("--fixed-plane", type=int, action="append", default=[],
+                        help="Candidate index of a fixed planar face (repeatable)")
+    parser.add_argument("--loaded-face", type=int, action="append", default=[],
+                        help="Candidate index of a grouped loaded face (repeatable)")
+    parser.add_argument("--fixed-face", type=int, action="append", default=[],
+                        help="Candidate index of a grouped fixed face (repeatable)")
+    parser.add_argument("--face-tolerance-mm", type=number,
+                        help="Face geometry tolerance (default: 0.003 mm)")
     args = parser.parse_args()
+    if args.sample_point_mm:
+        if args.frd is None or args.sample_tolerance_mm is None or args.sample_tolerance_mm < 0:
+            parser.error("--sample-point-mm requires --frd and a nonnegative --sample-tolerance-mm")
+    elif args.sample_tolerance_mm is not None:
+        parser.error("--sample-tolerance-mm requires --sample-point-mm")
+    grouped = bool(args.loaded_face or args.fixed_face)
+    planar = args.loaded_plane is not None or bool(args.fixed_plane)
+    if grouped and planar:
+        parser.error("Choose grouped --loaded-face and --fixed-face or the single-load planar options")
+    if grouped:
+        if args.face_table is None or not args.loaded_face or not args.fixed_face:
+            parser.error("Grouped traction audit requires --face-table, --loaded-face and --fixed-face")
+    elif planar or args.face_table is not None or args.face_tolerance_mm is not None:
+        if args.face_table is None or args.loaded_plane is None or not args.fixed_plane:
+            parser.error("Planar traction audit requires --face-table, --loaded-plane and --fixed-plane")
+        if args.loaded_plane in args.fixed_plane or len(args.fixed_plane) != len(set(args.fixed_plane)):
+            parser.error("Planar traction audit requires distinct face indices")
     try:
         deck = read_deck(args.inp)
         field = read_displacement(args.frd, deck.nodes) if args.frd else None
         result = audit(deck, field, args.length_unit, args.force_unit)
+        if args.sample_point_mm:
+            result["displacement"]["point_samples"] = sample_displacements(
+                deck, field, args.sample_point_mm, args.sample_tolerance_mm, args.length_unit,
+            )
+        if args.face_table is not None:
+            faces = {face["face_index"]: face for face in json.loads(
+                args.face_table.read_text(encoding="utf-8-sig"))["faces"]}
+            geometry_tolerance = 0.003 if args.face_tolerance_mm is None else args.face_tolerance_mm
+            if grouped:
+                result["grouped_traction_pairing"] = audit_c3d10_grouped_traction(
+                    deck, [faces[index] for index in args.fixed_face], [faces[index] for index in args.loaded_face],
+                    args.length_unit, args.force_unit, geometry_tolerance_mm=geometry_tolerance)
+            else:
+                result["planar_traction_pairing"] = audit_c3d10_planar_traction(
+                    deck, [faces[index] for index in args.fixed_plane], faces[args.loaded_plane],
+                    args.length_unit, args.force_unit, geometry_tolerance_mm=geometry_tolerance)
         result["inputs"] = {key: {"path": str(path.resolve()), "sha256": digest(path)}
-                            for key, path in (("inp", args.inp), ("frd", args.frd)) if path}
+                            for key, path in (("inp", args.inp), ("frd", args.frd),
+                                              ("face_table", args.face_table)) if path}
         text = json.dumps(result, indent=2, allow_nan=False) + "\n"
         if args.output:
             with args.output.open("x", encoding="utf-8") as stream:

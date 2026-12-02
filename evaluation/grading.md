@@ -1,6 +1,6 @@
 # 独立评分
 
-`grade.py` 使用 Python 3.11+ 标准库，支持首轮手工封存件、原生 `static_run_seal` 版本 1 和薄壳边力 `static_shell_bending_seal` 版本 1。评分方在求解前冻结物理用例和参考资料的字节摘要，收到独立交付的封存 SHA-256 后评分。盲算环境只安装技能子目录。评分资料由评测方保管。
+`grade.py` 使用 Python 3.11+ 标准库，支持首轮手工封存件、原生 `static_run_seal` 版本 1、薄壳边力 `static_shell_bending_seal` 版本 1 和已保存研究的 `saved-static-study/1`。评分方在求解前冻结物理用例和参考资料的字节摘要，收到独立交付的封存 SHA-256 后评分。盲算环境只安装技能子目录。评分资料由评测方保管。
 
 ## 验封后配对独立参考
 
@@ -35,6 +35,29 @@ python -B evaluation/grade.py --case $physicalCase --case-sha256 $caseHash --sea
 ```
 
 双侧偏差上限取 `max(绝对容差, 相对容差 × |参考值|)`，等号达标。位移支持 m、mm 与 in 换算。容差的绝对值使用参考单位，相对值用分率。证据齐全时记录偏差、允许偏差和裕量，输出 `met`（达标，退出 0）或 `unmet`（超差，退出 3）。工况缺项、字段不匹配、缺少明确的容差和数值证据不足均输出 `indeterminate`（不可判定，退出 4），列出缺项与冲突，`comparison` 为空。封存、摘要或文件读取错误返回 2。
+
+参考点值可用 `value_kind: "point"` 标明，既有点值文件可以省略此字段。图中只有显示范围时填 `value_kind: "display_range"`、`value: null`，并在显示证据中保留上下界、单位和来源。评分记录保留参考条目，返回 `indeterminate`，`comparison` 为 `null`。
+
+### 已保存的实体静力研究
+
+`--seal` 传入原生 `rerun` 生成的 `rerun-manifest.json`。评测用例通过 `inputs` 冻结发布的源零件及提交前批准的原始请求。评分入口调用技能的 `verify`，需要可运行该命令的 Windows、PowerShell 和 .NET Framework 环境。验封为离线操作。
+
+```json
+{
+  "schema_version": 1,
+  "inputs": {
+    "model": {"path":"C:/job/input/part.sldprt", "sha256":"<源零件的 SHA-256>"},
+    "request": {"path":"C:/job/input/rerun-request.json", "sha256":"<原始请求的 SHA-256>"}
+  },
+  "expected": {"metric":"ures_max_mm"}
+}
+```
+
+用例选择 `ures_max_mm` 或 `von_nodal_max_MPa`。观测以 CWR 重开记录的全模型节点最大值为准，结果步骤及坐标系取自封存汇总，附控制节点和全局坐标 m。指标格式为 `aggregation: "max"`、`sampling: "nodal"`、`region: {"kind":"whole_model"}`、`surface: "not_applicable"` 和 `value_mode: "magnitude"`。应力引用还需匹配 `extraction: "ICWResults.GetMinMaxStress"` 所指定的取值口径。
+
+参考按对应口径登记 `model.study` 和其他模型身份。`load_case` 中的实体材料含体名、材料模型、杨氏模量、泊松比及密度。载荷与支承按原生读回顺序记录类型、状态码、参数与选面及方向。材料使用 SI，边界保留 API 单位和刚度类型。参照文件由评测方独立取得。评分结果中的 `observation` 提供可核对的字段形状，`evidence_refs` 给出封存记录和 CWR 指纹。未获取的定义字段为 `null`。
+
+通过验封后输出 `native_replay: "passed"` 和 `numerical_scope: "native_replay"`，适用范围为已批准的单档软件复算。提供独立参考时，按上述门槛给出配对分数。仅验封时可以省略 `--reference` 和 `--reference-sha256`，结果为 `compliance: "not_requested"`。
 
 ### 薄壳边总力
 
@@ -78,3 +101,13 @@ python evaluation/grade.py --case $frozenCase --case-sha256 $recordedCaseHash --
 判据也可单独冻结。省略用例中的 `criterion`，同时传入 `--criterion <文件> --criterion-sha256 <预先记录的摘要>`。可读取首轮的 `frozen-criterion.json`，或本仓库的点值指标合同。两处都给出判据时会校验一致性。点值指标合同还会核验分量、端面引用、采样和单位。[回归指标合同](criteria/static-24-criterion.json)
 
 返回码 0 表示评分通过或完成无目标的表征，3 表示数值有效但超出回归容差，2 表示证据、判据或执行存在错误。成功及失败均输出 JSON 到新路径，失败包含原因。查询历史手工封存件时使用原生运行子目录作为 `--run-dir`。可用 `python -B evaluation/test_workflow.py` 在 Windows 上运行离线回归，测试使用临时合成工件和公开 CLI。
+
+## CADFEM-Bench AgentFEM 支架
+
+完成独立验封后，用 Python 3.11 及 NumPy、meshio 运行家族评测入口。
+
+```powershell
+python -X utf8 -B evaluation/review_agentfem.py $batchLedger $taskId $reviewKey --output $comparisonJson
+```
+
+评测键取自台账中该件当前的派发记录。输出使用该评测目录内的绝对新路径。入口核对验封和发布档案指纹，从 Gmsh 及原始 NPZ 重算发布的承载面节点均值和全体已导出实体节点的峰值，再对照独立验封读数。保留面积均值、角点采样及网格差异作为诊断。数值结论写在 `numerical_status`。发布配对不足时仍输出有依据的数值对照，并记录具体缺口。成功写入评测记录时退出 0，验封或评测入口失败时退出 2。

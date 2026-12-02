@@ -104,9 +104,10 @@ public partial class StaticRunner {
     }
 
     static object CheckSavedListing(string path,string relative,string digest,Dictionary<string,object> mesh,
-                                    Dictionary<string,object> readings,int? requiredSolver) {
+                                    Dictionary<string,object> readings,int? requiredSolver,bool checkedRemoteLoad) {
         if(digest==null) {
-            Require(!requiredSolver.HasValue,"Missing solver listing for requested equation_solver.");
+            Require(!requiredSolver.HasValue && !checkedRemoteLoad,
+                    "Missing solver listing for the requested equation solver or remote-load evidence.");
             return new {status="not_recorded"};
         }
         var listing=ReadSolverListing(path,digest);
@@ -115,14 +116,19 @@ public partial class StaticRunner {
         int actual;
         Require(!requiredSolver.HasValue || (flags.TryGetValue("FISOL",out actual) && actual==requiredSolver.Value),
             "Actual FISOL differs from the requested equation_solver.");
-        if(!listing.SingleStaticCase || !listing.TryPeak("URES",out u) || !listing.TryPeak("VON",out s))
+        if(!listing.SingleStaticCase || !listing.TryPeak("URES",out u) || !listing.TryPeak("VON",out s)) {
+            Require(!checkedRemoteLoad,"Remote-load evidence requires a supported single-case SI solver listing.");
             return new {status="unsupported_listing",file=relative,flags};
-        Require(flags["NUMNP"]==Number(Field(mesh,"nodes"),"nodes") && flags["NUME"]==Number(Field(mesh,"elements"),"elements"),
-            "Native solver listing mesh counts disagree.");
+        }
+        var nodeDelta=flags["NUMNP"]-Number(Field(mesh,"nodes"),"nodes");
+        var elementDelta=flags["NUME"]-Number(Field(mesh,"elements"),"elements");
+        bool remoteIncrement=checkedRemoteLoad && nodeDelta==1 && elementDelta==1;
+        Require((nodeDelta==0 && elementDelta==0) || remoteIncrement,"Native solver listing mesh counts disagree.");
         bool uNode=CheckPrintedPeak(u,ObjectAt(Field(readings,"ures_max_mm"),"URES"),0.001,"URES");
         bool sNode=CheckPrintedPeak(s,ObjectAt(Field(readings,"von_nodal_max_MPa"),"VON"),1e6,"VON");
         // Tied peaks may legitimately resolve to different nodes in the two output channels.
         return new {status=uNode && sNode ? "matched" : "values_agree_nodes_differ",file=relative,flags,
-            ures_m=u.token,ures_node=u.node,ures_node_matched=uNode,von_Pa=s.token,von_node=s.node,von_node_matched=sNode};
+            mesh_count_basis=remoteIncrement ? "single_remote_load_solver_system" : "finite_element_mesh",
+            extra_nodes=nodeDelta,extra_elements=elementDelta, ures_m=u.token,ures_node=u.node,ures_node_matched=uNode,von_Pa=s.token,von_node=s.node,von_node_matched=sNode};
     }
 }
