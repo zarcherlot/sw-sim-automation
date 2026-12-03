@@ -28,6 +28,14 @@ description: 在本机 SOLIDWORKS Simulation 中建立、复算或评估线性�
 
 把已解析的工况、物理条件、指标、门槛来源及允许的改动写入本次分析约定。[分析约定与支持范围](references/analysis-plan.md)
 
+按裂唇位移重取 I 型应力强度因子时，先核实裂面、韧带和开口符号。局部平面应变且上裂唇满足镜像对称时，可沿后向二阶网格边按物理距离外推，并用多个区间与网格检查截距。[I 型裂口位移相关](references/mode-i-crack-opening.md)
+
+混合模态内部裂纹可按指定前缘点的右手基底，从两唇的相对位移分别提取带符号的 I、II、III。采用反射减域时，先按载荷证明各分量的奇偶性，再核对韧带连续、裂面自由方向与两侧滑移。[混合模态的裂唇重构与取值](references/mixed-mode-crack-opening.md)
+
+对称四分之一椭圆角裂纹可从指定端按真实弧长定位，从曲边 Tet10 位移场计入体力项求局部 J 和带符号的 I 型强度。用实体外壁限制积分域和裂唇后向取样路径。圆柱面定轴的离心研究可重开读取转轴、单位制、转速和逐体密度。[曲边实体域积分与离心载荷读回](references/elliptical-front-j.md)
+
+稳态温度驱动轴对称圆盘裂纹时，可从同一 Quad9 温度与位移场按整圈裂纹面积重取带符号的热弹性 G，逐域核对环向贡献、本征应变与温度梯度。[热弹性裂纹的能量积分与温度场传递](references/axisymmetric-thermoelastic-j.md)
+
 ## 驱动一次分析
 
 1. 用 `inspect` 定位配置和已有研究。STEP 用多站截线与纵向自由边核对源 CAD，再通过 `import-step` 和端边对照确认原生工作件的拓扑。将文档里的受力、支承和测区绑定到唯一匹配的几何区域。[截面配对与自由边](references/step-sections.md) · [导入与核对](references/thin-wall-step.md#源-step-与原生拓扑)

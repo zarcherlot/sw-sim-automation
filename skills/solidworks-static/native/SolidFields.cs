@@ -462,12 +462,64 @@ public partial class StaticRunner {
         return (bool)value;
     }
 
+    static object ReadCylindricalCentrifugalLoad(IModelDoc2 doc, ICWStudy study) {
+        var manager = study.LoadsAndRestraintsManager;
+        var loads = new List<object>();
+        var types = new List<int>();
+        int code;
+        for (int i = 0; i < manager.Count; i++) {
+            var item = manager.GetLoadsAndRestraints(i, out code);
+            Check(code, "Read saved load or restraint");
+            types.Add(item.Type);
+            if (item.Type != (int)swsLoadsAndRestraintsType_e.swsLoadsAndRestraintsTypeCentrifugal) continue;
+            int selectionType;
+            var face = item.GetReferenceGeometry(out selectionType) as IFace2;
+            if (face == null && item.EntityCount == 1) face = item.GetEntityAt(0, out selectionType) as IFace2;
+            Require(face != null && face.IGetSurface().IsCylinder(), "Centrifugal readback expects a cylindrical reference face.");
+            var cylinder = Numbers(face.IGetSurface().CylinderParams);
+            var axis = cylinder.Skip(3).Take(3).ToArray();
+            Require(cylinder.Length == 7 && cylinder.All(Finite) && cylinder[6] > 0 && Math.Abs(Norm(axis) - 1) < 1e-8,
+                    "Invalid cylindrical axis geometry.");
+            var cf = (ICWCentriFugalForce)item;
+            int unit = cf.Unit;
+            double speed = cf.AngularVelocity, acceleration = cf.AngularAcceleration;
+            Require(Finite(speed) && Finite(acceleration), "Nonfinite centrifugal load.");
+            bool si = unit == (int)swsUnitSystem_e.swsUnitSystemSI;
+            loads.Add(new { name = item.Name, state_raw = item.State, unit_system_code = unit,
+                unit_system = ((swsUnitSystem_e)unit).ToString(), angular_velocity_raw = speed,
+                angular_acceleration_raw = acceleration, angular_velocity_rad_s = si ? (double?)speed : null,
+                angular_acceleration_rad_s2 = si ? (double?)acceleration : null,
+                reverse_velocity = cf.ReverseAngVelocityDirection2, reverse_acceleration = cf.ReverseAngAccelerationDirection2,
+                use_time_curve = cf.UseTimeCurve2, axis_point_m = cylinder.Take(3).ToArray(), axis_direction = axis,
+                cylinder_radius_m = cylinder[6], reference_selection_type = selectionType,
+                reference_persist = Convert.ToBase64String((byte[])doc.Extension.GetPersistReference3(face)) });
+        }
+        Require(loads.Count > 0, "No saved centrifugal load was found.");
+        var materials = new List<object>();
+        var solids = study.SolidManager;
+        for (int i = 0; i < solids.ComponentCount; i++) {
+            var component = solids.GetComponentAt(i, out code); Check(code, "Read centrifugal component");
+            for (int j = 0; j < component.SolidBodyCount; j++) {
+                var body = component.GetSolidBodyAt(j, out code); Check(code, "Read centrifugal body");
+                var material = body.GetSolidBodyMaterial();
+                Require(material != null, "Centrifugal body has no study material.");
+                bool curve;
+                double density = material.GetPropertyByName2((int)swsUnit_e.swsUnitSI, "DENS", out curve);
+                Require(Finite(density) && density > 0 && !curve, "Expected a constant positive study-body density.");
+                materials.Add(new { component_index = i, body = body.SolidBodyName, material = material.MaterialName, density_kg_m3 = density });
+            }
+        }
+        Require(materials.Count > 0, "Missing centrifugal body material.");
+        return new { boundary_type_codes = types, loads, materials };
+    }
+
     static void ReadSolidFields(string requestFile, string dir) {
         var frozen = Path.Combine(dir, "request.json");
         File.Copy(requestFile, frozen);
         var request = ReadObject(frozen);
         Keys(request, "model model_sha256 cwr cwr_sha256 study configuration",
-            "check_nodal_displacements check_face_force_equilibrium export_displacement_mesh free_body_equilibrium annular_end_moment");
+            "check_nodal_displacements check_face_force_equilibrium export_displacement_mesh free_body_equilibrium annular_end_moment check_centrifugal_load");
+        bool checkCentrifugal = SolidFieldsFlag(request, "check_centrifugal_load");
         bool exportDisplacementMesh = SolidFieldsFlag(request, "export_displacement_mesh");
         bool auditDisplacements = exportDisplacementMesh || SolidFieldsFlag(request, "check_nodal_displacements");
         bool auditEquilibrium = SolidFieldsFlag(request, "check_face_force_equilibrium");
@@ -490,6 +542,7 @@ public partial class StaticRunner {
         bool owned;
         var doc = OpenPart(model, true, out owned);
         object result, displacementAudit = null, equilibrium = null, freeBodyAudit = null, annularAudit = null;
+        object centrifugalAudit = null;
         bool freeBodyPassed = false;
         try {
             var study = SelectSavedStudy(doc, studyName, configuration);
@@ -500,6 +553,8 @@ public partial class StaticRunner {
                     string.Equals(Path.GetFullPath(currentCwr), Path.GetFullPath(cwr), StringComparison.OrdinalIgnoreCase),
                     "Selected study does not refer to the approved small-displacement result database.");
             // Read study settings before field APIs load the result database.
+            if (checkCentrifugal) centrifugalAudit = new { model, model_sha256 = modelHash, cwr, cwr_sha256 = cwrHash,
+                study = studyName, configuration, static_step = 1, definition = ReadCylindricalCentrifugalLoad(doc, study) };
             var endLoad=annular?ReadAnnularEndLoad(doc,study):null;
             var applied = auditEquilibrium || freeBody != null ? ReadFaceForceLoading(doc, study, options, freeBody) : null;
             var saved = ReadSavedResults(study);
@@ -532,6 +587,7 @@ public partial class StaticRunner {
         }
         Require(SameDigest(Hash(model), modelHash) && SameDigest(Hash(cwr), cwrHash), "Readback changed the model or result database.");
         if (displacementAudit != null) Write(Path.Combine(dir, "displacement-audit.json"), displacementAudit);
+        if (centrifugalAudit != null) Write(Path.Combine(dir, "centrifugal-load.json"), centrifugalAudit);
         if (equilibrium != null) Write(Path.Combine(dir, "face-force-equilibrium.json"), equilibrium);
         if (freeBodyAudit != null) Write(Path.Combine(dir, "free-body-equilibrium.json"), freeBodyAudit);
         if (annularAudit != null) Write(Path.Combine(dir,"annular-end-moment.json"),annularAudit);
