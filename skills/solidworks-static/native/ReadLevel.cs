@@ -1,9 +1,105 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using SolidWorks.Interop.cosworks;
 using SolidWorks.Interop.sldworks;
 
 public partial class StaticRunner {
+    // Bind a recorded API return to the fingerprint of the database observed at that stage.
+    static Dictionary<string,object> ReadNonlinearStage(Dictionary<string,object> pin, string cwr,
+                                                         string digest, int code, string stage) {
+        Keys(pin, "path sha256");
+        string recordPath = TextField(pin, "path");
+        Require(Path.IsPathRooted(recordPath), stage + " record requires an absolute path.");
+        var record = ReadPinned(recordPath, TextField(pin, "sha256"));
+        Require(Number(Field(record, "code"), "code") == code, stage + " must record return code " + code + ".");
+        var files = Field(record, "cwr") as object[];
+        Require(files != null, stage + " requires a CWR inventory.");
+        var matches = files.Select(item => ObjectAt(item, "cwr entry")).Where(item => {
+            string path = TextField(item, "path");
+            return Path.IsPathRooted(path) && string.Equals(Path.GetFullPath(path), cwr, StringComparison.OrdinalIgnoreCase);
+        }).ToArray();
+        Require(matches.Length == 1 && SameDigest(TextField(matches[0], "sha256"), digest)
+            && Number(Field(matches[0], "size"), "CWR size") == new FileInfo(cwr).Length,
+            stage + " does not identify the reopened CWR.");
+        return record;
+    }
+
+    static void VerifyNonlinearBlock(string requestPath, string directory) {
+        string frozen = Path.Combine(directory, "request.json");
+        File.Copy(requestPath, frozen);
+        var r = ReadObject(frozen);
+        Keys(r, "model model_sha256 cwr cwr_sha256 study configuration expected_subtype mesh_record solver_record");
+        string model = TextField(r, "model"), cwr = TextField(r, "cwr");
+        Require(Path.IsPathRooted(model) && Path.IsPathRooted(cwr) &&
+            string.Equals(Path.GetExtension(model), ".sldprt", StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(Path.GetExtension(cwr), ".cwr", StringComparison.OrdinalIgnoreCase), "Expected absolute part and CWR paths.");
+        model = Path.GetFullPath(model);
+        cwr = Path.GetFullPath(cwr);
+        string modelHash = TextField(r, "model_sha256"), cwrHash = TextField(r, "cwr_sha256");
+        Require(SameDigest(Hash(model), modelHash) && SameDigest(Hash(cwr), cwrHash), "Approved model or CWR fingerprint differs.");
+        string expected = TextField(r, "expected_subtype");
+        Require(expected == "static" || expected == "dynamic", "expected_subtype must be static or dynamic.");
+        int expectedCode = (int)(expected == "static" ? swsNonlinearAnalysisSubType_e.swsNonlinearAnalysisSubTypeStatic
+                                                      : swsNonlinearAnalysisSubType_e.swsNonlinearAnalysisSubTypeDynamic);
+        int authorizationCode = (int)swsRunAnalysisError_e.swsRunAnalysisErrorAuthorizationFailed;
+        var meshPin = ObjectAt(Field(r, "mesh_record"), "mesh_record");
+        var solverPin = ObjectAt(Field(r, "solver_record"), "solver_record");
+        var meshed = ReadNonlinearStage(meshPin, cwr, cwrHash, 0, "Mesh");
+        ReadNonlinearStage(solverPin, cwr, cwrHash, authorizationCode, "RunAnalysis");
+
+        Require(sw.GetOpenDocumentByName(model) == null, "An unopened saved part is required for independent readback.");
+        string previous = sw.IActiveDoc2 == null ? null : sw.IActiveDoc2.GetTitle();
+        bool owned;
+        var doc = OpenPart(model, true, out owned);
+        object evidence;
+        try {
+            Require(owned, "Expected a newly opened part.");
+            string name = TextField(r, "study"), config = TextField(r, "configuration");
+            Require(doc.ConfigurationManager.ActiveConfiguration.Name == config || doc.ShowConfiguration2(config),
+                "Cannot activate configuration " + config);
+            var manager = sim.ActiveDoc.StudyManager;
+            var match = Enumerable.Range(0, manager.StudyCount).Where(i => {
+                var s = manager.GetStudy(i);
+                return s.Name == name && s.ConfigurationName == config;
+            }).ToArray();
+            Require(match.Length == 1, "Expected exactly one matching saved study and configuration.");
+            manager.ActiveStudy = match[0];
+            var study = manager.GetStudy(manager.ActiveStudy);
+            Require(study.Name == name && study.ConfigurationName == config &&
+                    doc.ConfigurationManager.ActiveConfiguration.Name == config, "Active study/configuration mismatch.");
+            Require(study.AnalysisType == (int)swsAnalysisStudyType_e.swsAnalysisStudyTypeNonlinear,
+                "Expected a nonlinear study, observed AnalysisType=" + study.AnalysisType);
+            int subtype = study.NonlinearAnalysisSubType;
+            Require(subtype == expectedCode, "Reopened NonlinearAnalysisSubType=" + subtype + ", expected " + expectedCode);
+            var options = study.NonLinearStudyOptions;
+            string folder = options.ResultFolderPath;
+            Require(!string.IsNullOrWhiteSpace(folder), "The reopened nonlinear study has no bound result folder.");
+            string bound = Path.GetFullPath(Path.Combine(folder, Path.GetFileNameWithoutExtension(model) + "-" + study.Name + ".CWR"));
+            Require(string.Equals(bound, cwr, StringComparison.OrdinalIgnoreCase), "Reopened study points to another CWR.");
+            var mesh = study.Mesh;
+            int nodes = mesh.NodeCount, elements = mesh.ElementCount;
+            Require(nodes > 0 && elements > 0 && nodes == Number(Field(meshed, "nodes"), "nodes")
+                && elements == Number(Field(meshed, "elements"), "elements"), "Saved mesh counts differ from the mesh record.");
+            bool resultsPresent = study.Results != null;
+            Require(!resultsPresent, "Reopened study exposes Results. Inspect its result history separately.");
+            evidence = new { schema_version = 1, status = "authorization_blocked", model, model_sha256 = modelHash,
+                cwr, cwr_sha256 = cwrHash, study = name, configuration = config, analysis_type = study.AnalysisType,
+                saved_subtype = subtype, expected_subtype = expected, active_result_cwr = bound, nodes, elements,
+                mesh_code = 0, run_analysis_code = authorizationCode, mesh_record = meshPin, solver_record = solverPin,
+                results_object_present = resultsPresent, use_large_displacement = options.UseLargeDisplacement2,
+                use_large_strain = options.UseLargeStrain2, solver = options.SolverType,
+                sw_version = sw.RevisionNumber(), simulation_version = sim.VersionNumber };
+        } finally {
+            if (owned) sw.CloseDoc(doc.GetTitle());
+            if (previous != null) { int error = 0; sw.ActivateDoc3(previous, false, 0, ref error); }
+        }
+        Require(SameDigest(Hash(model), modelHash) && SameDigest(Hash(cwr), cwrHash), "Part or CWR changed during readback.");
+        Write(Path.Combine(directory, "nonlinear-block.json"), evidence);
+        Console.WriteLine(Json.Serialize(evidence));
+    }
+
     // Read a completed native mesh level without remeshing or saving the document.
     static int ReadLevel(string recordPath, string outputDirectory, bool checkListing) {
         string levelHash = Hash(recordPath);

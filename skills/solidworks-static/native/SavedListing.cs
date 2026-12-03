@@ -52,11 +52,16 @@ public partial class StaticRunner {
     }
 
     static bool CheckPrintedPeak(PrintedPeak peak,Dictionary<string,object> reading,double toSI,string channel) {
+        return CheckPrintedPeak(peak,Number(Field(reading,"value"),channel),
+            Number(Field(reading,"node"),channel+" node"),toSI,channel);
+    }
+
+    static bool CheckPrintedPeak(PrintedPeak peak,double value,double node,double toSI,string channel) {
         double printed=PrintedValue(peak);
-        double actual=Number(Field(reading,"value"),channel)*toSI;
+        double actual=value*toSI;
         Require(Finite(printed) && Finite(actual) && Math.Abs(printed-actual)<=PrintedWindow(peak,actual),
             "Native solver listing disagrees with "+channel+" at printed precision.");
-        return peak.node==Number(Field(reading,"node"),channel+" node");
+        return peak.node==node;
     }
 
     static SolverListing ReadSolverListing(string path,string expectedDigest=null) {

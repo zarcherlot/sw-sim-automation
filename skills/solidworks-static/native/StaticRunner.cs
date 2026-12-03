@@ -302,6 +302,7 @@ public partial class StaticRunner {
             if(bending!=null) return RunShellBending(bending,bendingHash,dir);
             if(args[0]=="shell-gravity") {ShellGravity(path,dir);return 0;}
             if(args[0]=="read-level") return ReadLevel(path,dir,checkListing);
+            if(args[0]=="verify-nonlinear-block") { VerifyNonlinearBlock(path,dir); return 0; }
             if(args[0]=="rerun") {RerunSavedStudy(path,dir);return 0;}
             bool solidFaceAction=false;
             RunSolidFaceAction(args[0],path,dir,ref solidFaceAction);

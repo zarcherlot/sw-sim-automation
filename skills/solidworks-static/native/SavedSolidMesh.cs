@@ -104,6 +104,19 @@ public partial class StaticRunner {
                     traction_MPa=observed.force_N.Select(value => value / area).ToArray() });
                 continue;
             }
+            SavedPressure pressure = null;
+            if (item.Type == (int)swsLoadsAndRestraintsType_e.swsLoadsAndRestraintsTypePressure) {
+                pressure = ReadSavedPressure(doc, (ICWPressure)item);
+                Require(pressure.pressure_type_code == (int)swsPressureType_e.swsPressureTypeNormal && !pressure.nonuniform,
+                    "Expected uniform normal pressure.");
+                // The solver can retain an inward traction with the saved reverse flag set.
+                // The definition alone cannot identify the applied side in that case.
+                Require(!pressure.reverse_direction,
+                    "Reversed normal pressure needs independent applied-traction evidence before mesh export.");
+                Require(pressure.unit_code == (int)swsStrengthUnit_e.swsStrengthUnitPascal ||
+                    pressure.unit_code == (int)swsStrengthUnit_e.swsStrengthUnitNewtonPerSquareMillimeter,"Unsupported pressure units.");
+                Require(Finite(pressure.value) && pressure.value > 0,"Expected a positive pressure magnitude.");
+            }
             for (int j=0;j<item.EntityCount;j++) {
                 var face = item.GetEntityAt(j,out selection) as IFace2;
                 var normal = PlaneNormal(face);
@@ -123,16 +136,10 @@ public partial class StaticRunner {
                     supportNodes.UnionWith(nodeIds);
                     boundaries.Add(new { kind="restraint", name=item.Name, state_raw=item.State, nodes=nodeIds, components });
                 } else {
-                    Require(item.Type == (int)swsLoadsAndRestraintsType_e.swsLoadsAndRestraintsTypePressure,
+                    Require(pressure != null,
                         "Mesh export supports uniform normal pressure, uniform planar force and whole-solid gravity.");
-                    var p = (ICWPressure)item;
-                    Require(p.PressureType == (int)swsPressureType_e.swsPressureTypeNormal && !p.IncludeNonUniformDistribution2,
-                        "Expected uniform normal pressure.");
-                    Require(p.Unit == (int)swsStrengthUnit_e.swsStrengthUnitPascal ||
-                        p.Unit == (int)swsStrengthUnit_e.swsStrengthUnitNewtonPerSquareMillimeter,"Unsupported pressure units.");
-                    double mpa = p.Unit == (int)swsStrengthUnit_e.swsStrengthUnitPascal ? p.Value/1e6 : p.Value;
-                    Require(Finite(mpa) && mpa > 0,"Expected a positive pressure magnitude.");
-                    var traction = normal.Select(n=>n*mpa*(p.ReverseDirection2 ? 1 : -1)).ToArray();
+                    double mpa = pressure.unit_code == (int)swsStrengthUnit_e.swsStrengthUnitPascal ? pressure.value/1e6 : pressure.value;
+                    var traction = normal.Select(n=>-n*mpa).ToArray();
                     boundaries.Add(new { kind="pressure", name=item.Name, state_raw=item.State, nodes=nodeIds,
                         area_mm2=1e6*face.GetArea(), traction_MPa=traction });
                 }

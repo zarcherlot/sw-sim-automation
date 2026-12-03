@@ -1,6 +1,6 @@
 # 本机原生执行器
 
-入口为技能目录下的 `scripts/sw-static.ps1`。Windows x64 上，`inspect`、`rerun`、`solve`、`prepare-face-force`、`read-solid-fields`、`shell-gravity`、`shell-bending`、`read-level` 和 `export-solid-mesh` 连接已打开的 SOLIDWORKS 与已加载的 Simulation 插件，在输出目录旁用注册的官方 COM 程序集编译执行器。`plan / check / seal / verify` 用 .NET Framework 在临时目录编译离线执行器。检查、规划和每次求解各使用全新输出目录。通过独立 PowerShell 进程调用可以保留退出码。[实体均布面力和场值读回](face-force.md) · [实体网格导出及独立屈曲求解](solid-buckling.md)
+入口为技能目录下的 `scripts/sw-static.ps1`。Windows x64 上，`inspect`、`rerun`、`solve`、`prepare-face-force`、`read-solid-fields`、`shell-gravity`、`shell-bending`、`read-level`、`verify-nonlinear-block` 和 `export-solid-mesh` 连接已打开的 SOLIDWORKS 与已加载的 Simulation 插件，在输出目录旁用注册的官方 COM 程序集编译执行器。`plan / check / seal / verify` 用 .NET Framework 在临时目录编译离线执行器。检查、规划和每次求解各使用全新输出目录。通过独立 PowerShell 进程调用可以保留退出码。[实体均布面力和场值读回](face-force.md) · [实体网格导出及独立屈曲求解](solid-buckling.md)
 
 ```powershell
 pwsh -NoProfile -File "<技能目录>/scripts/sw-static.ps1" -Action inspect -InputFile "<零件绝对路径>" -OutputDirectory "<运行根>/inspection"
@@ -12,6 +12,16 @@ pwsh -NoProfile -File "<技能目录>/scripts/sw-static.ps1" -Action solve -Inpu
 新增原生几何分支时，用 `OpenCadPart` 激活指定零件并核对绝对路径。`shell-ends` 采用这一入口。需要访问研究、材料、网格或结果时，先初始化 `ICosmosWorks`，再用 `OpenPart` 确认活动 Simulation 文档。
 
 扩展频率研究时，先按[频率研究的输入](analysis-plan.md#频率研究的输入)冻结工况。分别记录研究创建码、`RunAnalysis()` 返回码以及可重开读出的频率和振型。`22` 对应求解授权失败。工况允许独立模态复算时，应先重开验证原生网格、约束和材料，再把独立特征值及质量加权振型对应随网格证据交付。验封后使用[频率参考配对与超差诊断](gates.md#频率参考配对与超差诊断)。
+
+稳态初场和瞬态热研究的曲线持久化、原生温度结果与探针取值见[瞬态热研究的证据核对](transient-thermal.md)。
+
+## 非线性研究子类型与授权记录
+
+保留 `CreateNewStudy3` 的创建参数和返回码，保存、关闭模型后读回 `AnalysisType` 与 `NonlinearAnalysisSubType`。在 SOLIDWORKS 34.5.2、Simulation 891107 的实测中，分析类型 5 下，创建选项 1 保存为静力子类型 0，创建选项 0 保存为动力子类型 1。跨版本复验时以重开的枚举和目标工况配对。
+
+若非线性求解返回授权错误，执行 `sw-static.ps1 -Action verify-nonlinear-block -InputFile <请求.json> -OutputDirectory <新目录>`。请求写入 `model`、`model_sha256`、`cwr`、`cwr_sha256`、`study`、`configuration`、`expected_subtype`（`static` 或 `dynamic`）以及 `mesh_record`、`solver_record`。后两项各含记录的绝对 `path` 和 `sha256`。在划分网格后和调用 `RunAnalysis()` 后分别记录原始 `code` 和 `cwr` 数组，每个数组项含绝对 `path`、字节数 `size` 和 `sha256`。网格记录另存 `nodes` 与 `elements`。
+
+关闭目标零件再运行。核对通过时，`nonlinear-block.json` 记录重开的研究、子类型、配置、绑定的 CWR、正的网格计数和 `Results` 状态。标记 `authorization_blocked` 需要网格码 0、求解授权码 22、两个阶段的同一 CWR 与当前字节一致、重开网格计数一致且 `Results` 为空。记录不全、研究子类型不符或存在已有结果时，保留错误输出，另查原始求解历史。独立求解器产生的结果应单列来源。
 
 ## 导入 STEP
 
@@ -31,6 +41,12 @@ pwsh -File $tool -Action import-step -InputFile $step -OutputDirectory $newDirec
 
 原生命令共用 SOLIDWORKS 会话。已有算例占用时，可选 `-NativeWaitSeconds` 等待其释放，等待期间保留其他算例的求解。默认值为 0。结构化 `plan` 的模型来源是传入的 `inspection.json`，其工况描述中省略 `model`。直接传给 `solve` 的原生请求需要填写 `model`。
 
+### 修剪样条孔壁的绑定
+
+批准 STEP 的孔壁为修剪样条时，先从源件独立记录文件摘要、单位、轴线、实测半径、轴向范围和修剪面积。按源面保存远离裁边和接缝的内部锚点及定向内凹法向。名义尺寸与实测值有差异时一并记录，后续选面依据是批准几何上的实测孔壁。
+
+在原生工作件上按锚点到修剪面的距离、相对实测轴线的径向残差和有符号的径向法向判断归属。每个锚点须有唯一所有面。按组核对修剪面的轴向极值、覆盖区间及面积总和，记录窗口与实测残差。保存各面对应的源锚点和持久引用，确保固定与受载范围互斥。重开后用已绑定的实体和持久引用逐一核对保存的研究范围。定位、半径、法向及覆盖门槛按当前源件和建模核的精度选定并随件保存。
+
 ## 复算保存的研究
 
 对小位移、实体网格的静力零件，`rerun` 接受一份 UTF-8 JSON 请求。`model` 为 SLDPRT 绝对路径。`study` 和 `configuration` 按原名精确匹配，只有一个适用研究时可省略。可用 `model_sha256` 固定批准的 CAD 版本。`mesh_scale` 默认为 1，沿用原研究网格参数。正比例因子作用于全局长度及曲率网格的尺寸界限，已存的局部网格控制保留原定义。每档使用独立副本。
@@ -42,9 +58,23 @@ pwsh -File $tool -Action rerun -InputFile $request -OutputDirectory $newRun
 pwsh -File $tool -Action verify -InputFile "$newRun/rerun-manifest.json" -RunDirectory $newRun -InputsFile $request -ExpectedSha256 $recordedDigest
 ```
 
-执行器在副本上保留研究材料、载荷、夹具和求解选项。`definition.json` 记录配置、研究、实体材料、边界类型与原生状态码、所选面和可读取的方向。面力记录类型、单位、数值与分布标记，压力另记录反向标记。平面均布压力可用 Pa 设置并回读，再按外法向、面积和方向标记核算全局合力。弹性支承记录法向、剪切刚度及总刚度或分布刚度类型。标为 `native_definition_not_expanded` 的边界需要另行读回才能判断其物理含义。抑制状态有版本歧义时，用当次载荷和支承反力确认参与性。
+执行器在副本上保留研究材料、载荷、夹具和求解选项。`definition.json` 记录配置、研究、实体材料、边界类型与原生状态码、所选面和可读取的方向。面力记录类型、单位、数值与分布标记，压力另记录反向标记。平面均布压力可用 Pa 设置并回读，按保存的单位、压力幅值和面积核算合力量级。弹性支承记录法向、剪切刚度及总刚度或分布刚度类型。标为 `native_definition_not_expanded` 的边界需要另行读回才能判断其物理含义。抑制状态有版本歧义时，用当次载荷和支承反力确认参与性。
+
+### 已保存的压力
+
+重新枚举得到的 `ICWPressure` 可能返回空方程、默认坐标类型和方向。执行器先调用 `PressureBeginEdit()`，读完属性后在 `finally` 中调用 `PressureEndEdit()` 并核查返回码。这个读回过程不调用设置器。`definition.json` 中的 `unit_code`、`value` 是保存的压力单位与幅值。非均匀压力另存 `equation`、方程坐标类型、长度单位、适用时的角度单位，以及能读到的坐标系名称和原生变换。对参考几何方向还保存 `direction_type`。用实际坐标系将采样位置换算成方程单位，在载荷极值和区间内部计算“幅值 × 方程”。有方向分量时，同时核对参考几何的方向。
+
+将压力的面积积分与求解器输入中的节点力、支承反力对照。实测中，正值法向压力即使保存了反向标记，求解器仍可能沿实体外法向的反方向施力。`export-solid-mesh` 遇到该标记会退出并说明原因。确认受载侧时，可对当前研究导出求解器载荷向量，再核对作用点、合力和对同一原点的合矩。
+
+对于开口圆柱的纯径向内压，内壁与中面同角度、同轴向长度的面积比是 `r_i/r_m`。按径向虚功等效，中面压力取 `q_m=p_i r_i/r_m`，径向偏置与力共线，附加偶矩为零。若用全局分量表达，取 `q_m e_r` 在各轴的投影，并在多个方位核对符号。可用全周广义径向力 `∫p_i 2πr_i dz` 检查载荷量级。三维合力因环向对称而相消，无法单独检出反向压力。中面壳不提供厚向径向应力梯度。
+
+对题定仅限轴向的圆周简支，在中面边圈单列轴向平移，核对径向平移和边转动仍自由。全周三维模型还需消除余下的两个横向平移和一个绕轴刚体转动，例如在不同方位的三个点各限一个切向平移，并验证三个约束对刚体模态独立。核查约束方向、环节点的径向位移和每个规范方向反力。无扭转的轴对称实体可在子午截面的中圈点仅限轴向位移。
 
 求解器单因素对照可在 `rerun` 请求中指定 `equation_solver`，取值为 `ffeplus` 或 `intel_direct_sparse`。工具在实际求解副本上应用选择，网格完成后再次确认，并从当次 CWR 对应的 OUT 核实实际使用的 `FISOL`。求解器未按请求运行或无法确认时返回 2，并保留已产生的诊断记录。原生枚举码与 OUT 中的编号须分别记录。自动模式可能随网格改变实际求解器。量化网格单因素时，核对相邻档的实际 `FISOL`，有差异时用共同求解器补跑受影响的档位。
+
+标准高质量实体 Tet10 研究可在 `rerun` 请求中用 `curvature_fallback_min_ratio` 启用一次曲率回退，比例在 0 和 1 之间。适用条件为本次标准 `CreateMesh` 返回 `8`，网格标记失败、节点数和单元数均为零、无局部网格控制，且本次结果目录尚无 CWR。回退使用普通曲率型 Tet10，沿用本档全局最大尺寸，最小尺寸按该比例计算。其他返回状态沿用原有处理。`mesh-recovery.json` 记录原始网格器、质量、失败状态、返回码、适用性以及回退的实际尺寸和计数。`mesh.json` 记录本档最终建网结果。
+
+网格收敛比较使用同一网格器、阶次和尺寸比例。某档发生回退时，可用成功恢复并保存的研究作为后续各档的源模型，按该模型的实际网格尺寸计算 `mesh_scale`，补齐相同设置的比较档。依照工况核验选面、支承、载荷、结果重开、位移变化及合力和力矩闭合。网格比例按几何与网格读回确定。已实测的 101、108 两件分别采用 0.20 和 0.60。
 
 执行器在空结果目录重新划网格。部分版本在建网时已写入 CWR，`mesh.json` 会保存这个阶段的摘要。成功求解后的 CWR 须有新的内容。求解器可能在关模时清理文本日志，执行器先将当前目录内的 OUT、LOG 和 GSZ 保存至 `solver-logs`。手工查找日志时先验证目标文件实际存在，再把绝对文件名交给检索命令。
 
@@ -58,7 +88,9 @@ pwsh -File $tool -Action verify -InputFile "$newRun/rerun-manifest.json" -RunDir
 
 ### 单一分布式远程载荷的验封
 
-对已保存的小位移实体线性静力研究，从已求解副本独立提取远程点、坐标系、启用分量、带符号的力及力矩，并匹配固定面和受载面。保存远程连接类型和权重的设置依据。COM 仅提供写入属性时，保留实际设置和提交返回码，以及可重开读出的作用点、范围和载荷。单独核对参考求解器公开的参考点、独立和从属自由度、节点集与权重。比较两侧力矩时换算至同一点 \(M_Q=M_P+(P-Q)\times F\)。
+对已保存的小位移实体线性静力研究，重开后先将结果目录和适用静力选项读为独立值，再遍历面、材料及远程载荷对象。若读取阶段出现 RPC 断开或服务器故障，保留原日志及实际 HRESULT。可在新目录使用此读取顺序重试，按相同门槛复核原模型、CWR、作用点、夹具、载荷、位移和闭合，并记录重试构建的摘要。
+
+独立回读远程点、坐标系、启用分量、带符号的力及力矩，核对固定与受载范围。`AllowDistributedCoupling2` 表示分布式耦合可用。`ConnectionType`、`WeightingFactor` 等只有写入接口时，记录设置值、创建和提交返回码及工况分量的写入模式，将这些字段标为设置证据。同时保存可重开读出的作用点、坐标系标志、范围、启用轴和载荷。单独核对参考求解器公开的参考点、独立和从属自由度、节点集与权重。比较两侧力矩时换算至同一点 \(M_Q=M_P+(P-Q)\times F\)。逐节点等效须有可配对的实际耦合算子或节点传力证据。
 
 支承节点去重后，以作用点为矩心累加反力矩及力臂叉乘 \(M_R=\sum_i(M_i+(x_i-P)\times R_i)\)。固定节点位移、合力和合力矩独立检查。以下补充验封入口覆盖一个完全固定的面组、一个启用的原生直接远程力或力矩组、没有接触和附加载荷的单静力步研究。它通过已验散列绑定独立重开审计、原生清单内的模型和 CWR、网格、URES 峰值与支承重复读数。研究采用校核过的分布式耦合设置时，可据此解释远程耦合系统的报表计数。
 
@@ -69,6 +101,18 @@ pwsh -File $tool -Action verify -InputFile $manifest -RunDirectory $level -Input
 补充输入使用 `schema: static-remote-load-evidence/1`，`audit` 给出独立重开 JSON 的绝对 `path` 和审核时取得的 `sha256`。同时填写已批准的全局 `application_point_mm`、`force_N`、`moment_N_m` 三分量，以及 `balance_length_m` 和小数分率 `balance_relative_tolerance`。审计记录须提供模型及 CWR 哈希、静力步、网格与固定/受载节点数、固定节点最大位移、URES 峰值与节点、已回读的远程定义，以及关于该作用点的全局支承合力和力矩。工具交叉核对原始残差和门槛。审计格式采用 `model_sha256`、`cwr_sha256`、`step`、`nodes`、`elements`、`fixture_nodes`、`load_nodes`、`max_fixed_displacement_mm`、`max_displacement_mm` 和 `peak_node`。在 `definition` 保存 `support_name`、`remote_load_name`、`scope_readback`、`distributed_supported`、`load_type`、`point_mm`、`applied_force_N` 和 `applied_moment_N_m`。在审计顶层保存 `reaction_N`、`reaction_moment_at_remote_point_N_m`、两项绝对残差 `force_balance_residual_N`、`moment_balance_residual_N_m`、`relative_wrench_residual` 和 `force_moment_checks_passed`。按特征长度 \(L\) 将力和力矩分别归一化，尺度为 \(\max(\|F\|,\|M\|/L,1~\mathrm{N})\) 和 \(\max(\|M\|,\|F\|L,1~\mathrm{N\,m})\)。
 
 英文 SI 单工况 OUT 中，实体网格和求解系统可能分别计数。工具仅在明确通过补充验封时接受额外一个节点与一个单元，并报告 `mesh_count_basis: single_remote_load_solver_system`、两项计数差和峰值打印精度核对。常规验封仍要求两套计数一致。读回权重有限或局部分配证据不足时，工程比较可报告可证实的整体闭合与标量容差，并将逐节点等效性单独注明。
+
+### 环形端面的有符号弯矩
+
+一个全固定面组支承单实体，完整平面圆环端面承受线性法向压力时，可在 `read-solid-fields` 的模型、CWR 和研究请求中加入下项。向量采用全局坐标，以圆环面积质心为矩心。例中目标为绕 +Z 的 1000 N·m，容差按本次复核约定选取。
+
+```json
+{"annular_end_moment":{"expected_moment_Nm":[0,0,1000],"relative_tolerance":0.001}}
+```
+
+执行器用保存的压力读取流程取得 Pa 幅值、笛卡尔方程、长度单位和坐标变换。它支持 `k*"x"`、`k*"y"` 或 `k*"z"` 的单项有符号系数，方程长度可用 mm 或 m。根据实际修剪环的圆弧、周长和面积核对内外半径，再计算截面二次矩 `I = π(ro⁴ − ri⁴)/4`。令 n 为外法向、C 为面积质心、g 为转换成全局 Pa/m 的压力梯度，则按正压力向内的方程积分得 `F = −A p(C) n` 和 `M_C = I g × (−n)`。外法向为 +X、原点在截面中心时，所需的轴向牵引为 `q_X = (M_y z − M_z y)/I`。
+
+`annular-end-moment.json` 保存方程、几何积分、固定节点的 CWR 合力与关于 C 的支承矩。支承矩含力臂叉乘项。实体 OUT 的 Total React. 后三列给出节点固有反矩之和。若保存了反向标志，执行器把两种符号的合力和合矩分别与 CWR 核对，只有一种闭合时才确定实际方向。方向明确后，再独立检验零合力和题定弯矩。力、矩残差分别用 `|M目标|/ro` 和 `|M目标|` 归一化。方向无法确定或目标不符时保留结果并返回 2。创建载荷时也应核对重开的压力单位与幅值，单位写入未生效会改变实际力矩。
 
 ## 新建固定面与重力研究
 

@@ -47,7 +47,51 @@ public partial class StaticRunner {
         return acceleration;
     }
 
-    static object SavedBoundaryParameters(ICWLoadsAndRestraints item) {
+    sealed class SavedPressure {
+        public string kind = "pressure";
+        public int pressure_type_code, unit_code;
+        public string pressure_type, unit;
+        public double value;
+        public bool reverse_direction, nonuniform;
+        public int? direction_type, equation_coordinate_type, equation_linear_unit, equation_angular_unit;
+        public string equation, equation_frame_name;
+        public double[] equation_frame_transform;
+    }
+
+    static SavedPressure ReadSavedPressure(IModelDoc2 doc, ICWPressure pressure) {
+        // A newly enumerated COM pressure can expose default direction and equation data
+        // until the saved property set is loaded. Read without calling any setters.
+        pressure.PressureBeginEdit();
+        try {
+            int type = pressure.PressureType, unit = pressure.Unit;
+            var result = new SavedPressure {
+                pressure_type_code = type, pressure_type = ((swsPressureType_e)type).ToString(),
+                unit_code = unit, unit = ((swsStrengthUnit_e)unit).ToString(), value = pressure.Value,
+                reverse_direction = pressure.ReverseDirection2, nonuniform = pressure.IncludeNonUniformDistribution2
+            };
+            if (type == (int)swsPressureType_e.swsPressureTypeUseReferenceGeometry)
+                result.direction_type = pressure.DirectionType;
+            if (result.nonuniform) {
+                result.equation = pressure.Equation;
+                result.equation_coordinate_type = pressure.CoordSystemType;
+                result.equation_linear_unit = pressure.EquationLinearUnit;
+                if (result.equation_coordinate_type == (int)swsCoordinateType_e.swsCoordinateTypeSpherical ||
+                    result.equation_coordinate_type == (int)swsCoordinateType_e.swsCoordinateTypeCylindrical)
+                    result.equation_angular_unit = pressure.EquationAngularUnit;
+                var frame = pressure.GetCoordinateSystem() as IFeature;
+                if (frame != null) {
+                    result.equation_frame_name = frame.Name;
+                    var transform = doc.Extension.GetCoordinateSystemTransformByName(frame.Name);
+                    if (transform != null) result.equation_frame_transform = Numbers(transform.ArrayData);
+                }
+            }
+            return result;
+        } finally {
+            Check(pressure.PressureEndEdit(), "Close saved pressure readback");
+        }
+    }
+
+    static object SavedBoundaryParameters(IModelDoc2 doc, ICWLoadsAndRestraints item) {
         if (item.Type == 35) { // Elastic support, exposed through ICWElasticConnector.
             var s = (ICWElasticConnector)item;
             return new { kind = "elastic_support", unit = ((swsUnit_e)s.Unit).ToString(),
@@ -78,10 +122,7 @@ public partial class StaticRunner {
                 nonuniform = f.IncludeNonUniformDistribution2 };
         }
         if (item.Type == (int)swsLoadsAndRestraintsType_e.swsLoadsAndRestraintsTypePressure) {
-            var p = (ICWPressure)item;
-            return new { kind = "pressure", pressure_type = ((swsPressureType_e)p.PressureType).ToString(),
-                unit = ((swsStrengthUnit_e)p.Unit).ToString(), unit_code = p.Unit, value = p.Value,
-                reverse_direction = p.ReverseDirection2, nonuniform = p.IncludeNonUniformDistribution2 };
+            return ReadSavedPressure(doc, (ICWPressure)item);
         }
         if (item.Type == (int)swsLoadsAndRestraintsType_e.swsLoadsAndRestraintsTypeGravity) {
             var gravity = (ICWGravity)item;
@@ -114,6 +155,14 @@ public partial class StaticRunner {
     }
 
     static object SavedDefinition(IModelDoc2 doc, ICWStudy study) {
+        // Read static options before enumerating material and boundary COM objects.
+        var options = study.StaticStudyOptions;
+        var solverType = options.SolverType;
+        var largeDisplacement = options.LargeDisplacement2;
+        var softSprings = options.UseSoftSpring2;
+        var inertialRelief = options.UseInertialRelief2;
+        var thermalResults = options.ThermalResults;
+        var flowPressure = options.CheckFlowPressure;
         var components = study.SolidManager;
         int code;
         Require(components.ComponentCount == 1, "This adapter expects a part.");
@@ -145,12 +194,11 @@ public partial class StaticRunner {
             var direction = item.GetDirection() as Array;
             definitions.Add(new { name = item.Name, type_code = item.Type, state_raw = item.State, selected,
                 reference = reference == null ? null : DescribeSelection(doc, reference),
-                direction_raw = direction == null ? null : Numbers(direction), parameters = SavedBoundaryParameters(item) });
+                direction_raw = direction == null ? null : Numbers(direction), parameters = SavedBoundaryParameters(doc, item) });
         }
-        var opt = study.StaticStudyOptions;
         return new { study = study.Name, configuration = study.ConfigurationName, materials, boundaries = definitions,
-            solver_type = opt.SolverType, large_displacement = opt.LargeDisplacement2, soft_springs = opt.UseSoftSpring2,
-            inertial_relief = opt.UseInertialRelief2, thermal_results = opt.ThermalResults, flow_pressure = opt.CheckFlowPressure,
+            solver_type = solverType, large_displacement = largeDisplacement, soft_springs = softSprings,
+            inertial_relief = inertialRelief, thermal_results = thermalResults, flow_pressure = flowPressure,
             contact_sets = study.ContactManager.ContactSetCount, component_contacts = study.ContactManager.ContactComponentCount };
     }
 
@@ -240,11 +288,71 @@ public partial class StaticRunner {
         return null;
     }
 
+    sealed class SavedMeshAttempt {
+        public int code, mesher, quality, nodes, elements;
+        public double size_m, tolerance_m;
+        public double? curvature_min_m, curvature_max_m;
+        public bool failed;
+    }
+
+    static SavedMeshAttempt CreateSavedMesh(ICWStudy study, ICWMesh mesh, int metres, double size, double tolerance,
+                                           bool captureCurvatureLengths) {
+        int code = study.CreateMesh(metres, size, tolerance);
+        var result = new SavedMeshAttempt { code = code, mesher = mesh.MesherType, quality = mesh.Quality,
+            nodes = mesh.NodeCount, elements = mesh.ElementCount, size_m = size, tolerance_m = tolerance,
+            failed = mesh.IsMeshFailed2 };
+        if (captureCurvatureLengths && result.mesher != (int)swsMesherType_e.swsMesherTypeStandard) {
+            double minimum = mesh.MinElementSize, maximum = mesh.MaxElementSize;
+            result.curvature_min_m = Finite(minimum) ? (double?)minimum : null;
+            result.curvature_max_m = Finite(maximum) ? (double?)maximum : null;
+        }
+        return result;
+    }
+
+    static SavedMeshAttempt CreateRerunMesh(ICWStudy study, ICWMesh mesh, int metres, double size, double tolerance,
+                                            double? fallbackRatio, string directory) {
+        if (!fallbackRatio.HasValue) return CreateSavedMesh(study, mesh, metres, size, tolerance, false);
+
+        int originalMesher = mesh.MesherType, originalQuality = mesh.Quality, controls = mesh.MeshControlCount;
+        var first = CreateSavedMesh(study, mesh, metres, size, tolerance, true);
+
+        const int standard = (int)swsMesherType_e.swsMesherTypeStandard;
+        const int highQuality = (int)swsMeshQuality_e.swsMeshQualityHigh;
+        const int curvature = (int)swsMesherType_e.swsMesherTypeAlternate;
+        bool firstCreatedCwr = Directory.GetFiles(directory, "*.cwr").Length != 0;
+        // Code 8 is observed in this particular failed CreateMesh path. Other native stages have their own codes.
+        bool eligible = first.code == 8 && originalMesher == standard && first.mesher == standard &&
+            originalQuality == highQuality && first.quality == highQuality && controls == 0 &&
+            first.failed && first.nodes == 0 && first.elements == 0 && !firstCreatedCwr;
+        SavedMeshAttempt retry = null;
+        try {
+            if (!eligible) return first;
+            double minimum = size * fallbackRatio.Value;
+            Require(Finite(minimum) && minimum > 0 && minimum < size, "Invalid curvature fallback mesh lengths.");
+            mesh.MesherType = curvature;
+            mesh.Quality = highQuality;
+            mesh.MinElementSize = minimum;
+            mesh.MaxElementSize = size;
+            mesh.SaveSettingsWithoutMeshing2 = false;
+            retry = CreateSavedMesh(study, mesh, metres, size, minimum, true);
+            if (retry.code == 0)
+                Require(retry.mesher == curvature && retry.quality == highQuality &&
+                    retry.curvature_min_m.HasValue && Close(retry.curvature_min_m.Value, minimum) &&
+                    retry.curvature_max_m.HasValue && Close(retry.curvature_max_m.Value, size),
+                    "Curvature fallback mesher, quality, or size readback differs.");
+            return retry;
+        } finally {
+            Write(Path.Combine(directory, "mesh-recovery.json"), new { min_to_max_ratio = fallbackRatio.Value,
+                original_mesher = originalMesher, original_quality = originalQuality, mesh_controls = controls,
+                first_created_cwr = firstCreatedCwr, eligible, first, retry });
+        }
+    }
+
     static void RerunSavedStudy(string requestPath, string dir) {
         var frozen = Path.Combine(dir, "request.json");
         File.Copy(requestPath, frozen);
         var request = ReadObject(frozen);
-        Keys(request, "model", "configuration study model_sha256 mesh_scale equation_solver");
+        Keys(request, "model", "configuration study model_sha256 mesh_scale equation_solver curvature_fallback_min_ratio");
         int? requestedSolver = RequestedListingSolver(request);
         var model = TextField(request, "model");
         Require(Path.IsPathRooted(model) && string.Equals(Path.GetExtension(model), ".sldprt", StringComparison.OrdinalIgnoreCase), "Expected an absolute SLDPRT path.");
@@ -255,6 +363,12 @@ public partial class StaticRunner {
         var config = request.ContainsKey("configuration") ? TextField(request, "configuration") : null;
         var scale = request.ContainsKey("mesh_scale") ? Number(request["mesh_scale"], "mesh_scale") : 1.0;
         Require(scale > 0, "mesh_scale must be positive.");
+        double? fallbackRatio = null;
+        if (request.ContainsKey("curvature_fallback_min_ratio")) {
+            fallbackRatio = Number(request["curvature_fallback_min_ratio"], "curvature_fallback_min_ratio");
+            Require(fallbackRatio.Value > 0 && fallbackRatio.Value < 1,
+                "curvature_fallback_min_ratio must be between zero and one (exclusive).");
+        }
         var copy = Path.Combine(dir, "work_" + Guid.NewGuid().ToString("N").Substring(0, 12) + ".sldprt");
         File.Copy(model, copy);
         File.SetAttributes(copy, FileAttributes.Normal);
@@ -290,15 +404,15 @@ public partial class StaticRunner {
                 else { mesh.MaxElementSize = max; mesh.MinElementSize = min; }
             }
             Require(Directory.GetFiles(dir, "*.cwr").Length == 0, "A CWR existed before remeshing.");
-            int meshCode = s.CreateMesh(metres, size, tolerance);
+            var meshed = CreateRerunMesh(s, mesh, metres, size, tolerance, fallbackRatio, dir);
             var meshFiles = Directory.GetFiles(dir, "*.cwr");
             Require(meshFiles.Length <= 1, "Multiple CWR files after meshing.");
             meshOnlyHash = meshFiles.Length == 0 ? null : Hash(meshFiles[0]);
-            Write(Path.Combine(dir, "mesh.json"), new { code = meshCode, scale, size_m = size, tolerance_m = tolerance,
-                mesher = mesh.MesherType, quality = mesh.Quality, controls = mesh.MeshControlCount,
-                nodes = mesh.NodeCount, elements = mesh.ElementCount, failed = mesh.IsMeshFailed2, mesh_only_cwr_sha256 = meshOnlyHash });
-            Check(meshCode, "Create mesh");
-            Require(!mesh.IsMeshFailed2 && mesh.NodeCount > 0 && mesh.ElementCount > 0, "No valid mesh.");
+            Write(Path.Combine(dir, "mesh.json"), new { meshed.code, scale, meshed.size_m, meshed.tolerance_m,
+                meshed.mesher, meshed.quality, controls = mesh.MeshControlCount, meshed.nodes, meshed.elements, meshed.failed,
+                mesh_only_cwr_sha256 = meshOnlyHash });
+            Check(meshed.code, "Create mesh");
+            Require(!meshed.failed && meshed.nodes > 0 && meshed.elements > 0, "No valid mesh.");
             SelectEquationSolver(s,requestedSolver);
             int solverOption = s.StaticStudyOptions.SolverType;
             var started = DateTime.UtcNow;

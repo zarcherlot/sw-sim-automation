@@ -81,6 +81,36 @@ python -B "$skill/scripts/planar_displacement.py" $readbackDir --plane-axis z --
 
 `face-force-equilibrium.json` 从保存的研究读回逐面力和裁剪面的面积质心。以全局原点为力矩参考点，分别汇总各面 `r × F` 和固定节点反力矩。文件保存逐面记录、作用合力与力矩、固定面节点并集的反力，以及力与力矩的闭合残差向量和模量。按分析约定比较残差，合力接近零时采用有量纲阈值或预先约定的载荷尺度。可以同时启用 `check_nodal_displacements` 检查全模型 URES 和固定节点位移。[有效性门禁](gates.md#怎样判定数值可信)
 
+## 同一位移场的节点应力取值
+
+已取得单一均质、各向同性线弹性体的 Tet10 位移时，可固定网格、材料和位移，对比先平均应力张量再求 von Mises、先求 von Mises 再平均、未平均单元节点峰值和只取角点的全域峰值。工具读入毫米制 NPZ 的 `points`、`cells` 和 `displacement`。连通表依 meshio 的 Tet10 顺序使用零基点行号，位移三列依全局 XYZ 排列。
+
+```powershell
+python -B "$skill/scripts/tet10_stress_sampling.py" $fieldNpz --young-mpa $youngMPa --poisson $poisson --output $newAuditJson
+```
+
+工具在每个实际二次单元的十个节点用等参映射求位移梯度，并在这十点和重心检查 Jacobian 方向。报告保存源场摘要、每种峰值及坐标。结果可量化该离散场对平均先后和取点范围的敏感性。跨软件归因还需核对原生场恢复、网格和位置配对。[独立参考配对](gates.md#独立参考配对)
+
+### 原生 Tet10 的 Jacobian 复核
+
+当独立应力恢复因 Jacobian 停止时，对 `read-solid-fields` 导出的原始 `nodes.csv` 和 `tet10.csv` 执行下列命令。工具以弦中点的几何关系和全局边的唯一中节点映射核对连通顺序，再按角点自身的方向计算十个节点、重心和四点积分规则处的 Jacobian。坐标与以 m 表示的单精度网格一致时，报告半 ULP 记录误差对负值符号的上界。
+
+```powershell
+python -B "$skill/scripts/audit_tet10_jacobians.py" $readbackDir --output $newJacobianJson
+```
+
+退出码 3 表示至少一个所测点的 Jacobian 非正。按报告中的原生单元 ID 与质心坐标定位，核对采样点和该单元到控制点的距离。采样结果描述导出坐标的等参映射，SOLIDWORKS 求解时的积分与网格质量判据须从原生证据另行确认。
+
+### Gmsh 曲边实体网格复核
+
+用实际求解的毫米制 Tet10 MSH 复查应力峰相邻单元。工具从已写出的网格重读 Gmsh 的 `minSJ` 和 `minSICN`，并保存最差单元、指定节点的邻接单元、弦中点偏移和等参积分体积。用原始网格节点标签传入 `--node-tag`。网格正 Jacobian 和低形状质量可同时出现，先定位热点邻接单元，再结合峰值位置和细化结果判断。
+
+```powershell
+python -B "$skill/scripts/audit_gmsh_tet10.py" $meshMsh --step-mm $sourceStep --pair-surface load_bore=12,20 --node-tag $peakNode --output $newAuditJson
+```
+
+按已有几何配对提供同一坐标系的 STEP、物理表面名及其 OpenCASCADE 面标签。工具对照曲边 Tri6 积分面积与 CAD 裁剪面积，并给出单实体体积差。若工况已有 Gmsh scaled Jacobian 下限，可用 `--min-sj` 指定，违反时保留报告并返回 3。面积、体积与 Jacobian 诊断各用对应证据和工况限值裁决，峰值收敛仍按实测网格序列判断。
+
 ## 网格协议取证
 
 验封后，从生成参考值的工程或网格文件核对实际单元。对于 UNV 文件或包含 UNV 的工程归档，可检查节点数据集 2411 和单元数据集 2412。选择与求解或结果对应的网格成员。输出包括实际连接数的单元分布，以及按四节点／十节点区分的四面体阶次。坐标范围按文件所存数值输出，比较几何时按来源约定核对单位。

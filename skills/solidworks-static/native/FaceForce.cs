@@ -19,6 +19,10 @@ public partial class StaticRunner {
                 ReadSolidFields(path, dir);
                 handled = true;
                 return;
+            case "read-contact-pair":
+                ReadContactPair(path, dir);
+                handled = true;
+                return;
         }
     }
 

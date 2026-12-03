@@ -42,10 +42,23 @@ def load_mesh(path, expected):
     elements_path = path.with_name('tet10.csv')
     for file, field in [(nodes_path, 'nodes_sha256'), (elements_path, 'tet10_sha256')]:
         require(digest(file) == manifest[field], f'{file.name} SHA-256 differs')
-    nodes = np.loadtxt(nodes_path, delimiter=',', skiprows=1, ndmin=2)
-    elements = np.loadtxt(elements_path, delimiter=',', skiprows=1, dtype=np.int32, ndmin=2)
-    require(nodes.shape == (manifest['node_count'], 4) and elements.shape == (manifest['element_count'], 11),
+    ids, xyz, element_ids, tet, precision = read_tet10_tables(nodes_path, elements_path)
+    require(len(ids) == manifest['node_count'] and len(element_ids) == manifest['element_count'],
             'Mesh table counts differ')
+    manifest['coordinate_precision_audit'] = precision
+    return manifest, ids, xyz, tet
+
+
+def read_tet10_tables(nodes_path, elements_path):
+    """Read native IDs, mm coordinates and straight Tet10 connectivity in canonical edge order."""
+    nodes = np.loadtxt(nodes_path, delimiter=',', skiprows=1, ndmin=2)
+    raw_elements = np.loadtxt(elements_path, delimiter=',', skiprows=1, ndmin=2)
+    require(len(nodes) and len(raw_elements) and nodes.shape[1] == 4 and raw_elements.shape[1] == 11,
+            'Expected id,x_mm,y_mm,z_mm and id,n1,...,n10 tables')
+    require(np.isfinite(raw_elements).all() and (raw_elements >= 1).all()
+            and (raw_elements <= np.iinfo(np.int32).max).all()
+            and np.equal(raw_elements, np.trunc(raw_elements)).all(), 'Invalid native connectivity ID')
+    elements = raw_elements.astype(np.int32)
     require(np.isfinite(nodes).all(), 'Non-finite mesh coordinate')
     nodes = nodes[np.argsort(nodes[:, 0])]
     raw_ids, xyz = nodes[:, 0], nodes[:, 1:]
@@ -55,8 +68,7 @@ def load_mesh(path, expected):
     tet = locate_ids(ids, elements[:, 1:])
     require((np.diff(np.sort(tet, axis=1), axis=1) != 0).all(), 'A tetrahedron repeats a node')
     require(np.unique(tet).size == len(xyz), 'The mesh contains unused nodes')
-    manifest['coordinate_precision_audit'] = order_straight_tet10(xyz, tet)
-    return manifest, ids, xyz, tet
+    return ids, xyz, elements[:, 0], tet, order_straight_tet10(xyz, tet)
 
 
 def order_straight_tet10(xyz, tet):
