@@ -1,0 +1,279 @@
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+
+TOOL = Path(__file__).with_name("batch_state.py")
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def write(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value), encoding="utf-8")
+    return path
+
+
+class BatchStateTests(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory(prefix="sw-batch-test-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.ledger = self.root / "batch.json"
+        self.first = self.case("fixture-1")
+        self.second = self.case("fixture-2")
+
+    def case(self, name):
+        case = self.root / "cases" / name
+        inputs, attempt = case / "input", case / "attempt-01"
+        inputs.mkdir(parents=True)
+        attempt.mkdir()
+        source = inputs / "part.step"
+        source.write_bytes(b"approved candidate")
+        manifest = write(inputs / "input-manifest.json", {
+            "task_id": name,
+            "files": [{"path": source.name, "bytes": source.stat().st_size, "sha256": digest(source)}],
+        })
+        audit = write(attempt / "displacement-audit.json", {"verified": True})
+        write(attempt / "case-result.json", {
+            "schema_version": 1, "task_id": name, "status": "sealed",
+            "input_manifest_sha256": digest(manifest),
+            "levels": [{"audit": {"path": audit.name, "sha256": digest(audit)}}],
+        })
+        return {
+            "task_id": name, "stage": "prepared", "title": f"batch | {name} | 01", "attempt": 1,
+            "input_directory": str(inputs), "input_manifest_sha256": digest(manifest),
+            "attempt_directory": str(attempt),
+        }
+
+    def proof(self, case):
+        attempt = Path(case["attempt_directory"])
+        result = attempt / "case-result.json"
+        receipt = write(attempt.parent / "verification.json", {
+            "task_id": case["task_id"], "case_thread_id": "fixture-thread",
+            "inputs_verified": True, "native_reopen_verified": True,
+            "case_result": str(result), "case_result_sha256": digest(result),
+        })
+        return receipt
+
+    def score(self, case, receipt, **values):
+        return write(receipt.with_name("comparison.json"), {
+            "task_id": case["task_id"], "numerical_status": "met",
+            "independent_verification": str(receipt), "independent_verification_sha256": digest(receipt),
+            **values,
+        })
+
+    def scored_case(self):
+        receipt = self.proof(self.first)
+        score = self.score(self.first, receipt)
+        return dict(self.first, stage="scored", verification=str(receipt), verification_sha256=digest(receipt),
+                    comparison=str(score), comparison_sha256=digest(score), score="met")
+
+    def assessment(self, **changes):
+        return write(self.root / "assessment.json", {
+            "task_id": self.first["task_id"],
+            "code": {"decision": "no_change", "reason": "Existing verification handled the evidence."},
+            "skill": {"decision": "no_change", "reason": "Instructions resolved the handoff."},
+            **changes,
+        })
+
+    def setup_ledger(self, *cases, status="running"):
+        write(self.ledger, {"schema_version": 1, "status": status, "cases": cases})
+
+    def command(self, *args):
+        return [sys.executable, "-X", "utf8", "-B", str(TOOL), "--batch", str(self.ledger), *map(str, args)]
+
+    def run_cli(self, *args, code=0):
+        result = subprocess.run(self.command(*args), capture_output=True, encoding="utf-8", timeout=20)
+        self.assertEqual(result.returncode, code, result.stderr)
+        return json.loads(result.stdout) if code == 0 else result.stderr
+
+    def test_handoff_can_repeat_the_pinned_input_list(self):
+        self.setup_ledger(self.first)
+        result = Path(self.first["attempt_directory"]) / "case-result.json"
+        inputs = Path(self.first["input_directory"]) / "input-manifest.json"
+        handoff = json.loads(result.read_text(encoding="utf-8"))
+        for label in ("input_files", "approved_input_files"):
+            with self.subTest(label=label):
+                handoff[label] = json.loads(inputs.read_text(encoding="utf-8"))["files"]
+                write(result, handoff)
+                receipt = self.run_cli("check-handoff", self.first["task_id"], result, digest(result))
+                self.assertEqual(receipt["verified_files"], 1)
+                handoff[label][0]["path"] = "other.step"
+                write(result, handoff)
+                error = self.run_cli("check-handoff", self.first["task_id"], result, digest(result), code=2)
+                self.assertIn("input files differ", error)
+                del handoff[label]
+
+    def test_scored_case_blocks_second_dispatch_until_both_decisions(self):
+        self.setup_ledger(self.scored_case(), self.second)
+        self.assertEqual(self.run_cli("next")["action"], "consolidate")
+        old = self.ledger.read_bytes()
+        self.run_cli("begin-dispatch", "fixture-2", code=2)
+        self.run_cli("record-consolidation", "fixture-1", self.assessment(skill={}), code=2)
+        self.assertEqual(self.ledger.read_bytes(), old)
+        result = self.run_cli("record-consolidation", "fixture-1", self.assessment())
+        self.assertEqual((result["action"], result["task_id"]), ("dispatch", "fixture-2"))
+        self.assertEqual(self.run_cli("begin-dispatch", "fixture-2")["action"], "reconcile_dispatch")
+
+    def test_blind_solve_and_review_complete_before_new_case_session(self):
+        self.setup_ledger(dict(self.first, stage="running", thread_id="fixture-thread"), self.second)
+        receipt = self.proof(self.first)
+        first = ("fixture-1", "--thread-id", "fixture-thread")
+        self.run_cli("begin-review", *first, "--blind-turn-id", "blind-1", code=2)
+        self.assertEqual(self.run_cli("record-verification", "fixture-1", receipt)["action"], "dispatch_review")
+        self.assertEqual(self.run_cli("next")["action"], "dispatch_review")
+        self.run_cli("begin-review", "fixture-1", "--thread-id", "other-session", "--blind-turn-id", "blind-1", code=2)
+        intent = self.run_cli("begin-review", *first, "--blind-turn-id", "blind-1")
+        self.assertEqual(intent["action"], "reconcile_review")
+        self.assertEqual(self.run_cli("next"), intent)
+        key = intent["review"]["key"]
+        self.run_cli("begin-review", *first, "--blind-turn-id", "blind-1", code=2)
+        self.run_cli("record-review", *first, "--turn-id", "blind-1", code=2)
+        reviewing = self.run_cli("record-review", *first, "--turn-id", "review-1")
+        self.assertEqual((reviewing["action"], reviewing["thread_id"]), ("wait_review", "fixture-thread"))
+        score = self.score(self.first, receipt, review_key=key)
+        assessment = self.assessment(review_key=key)
+        self.run_cli("record-review-results", "fixture-1", score, assessment, code=2)
+        self.run_cli("finish-review", *first, "--turn-id", "unrelated-1", code=2)
+        self.run_cli("begin-dispatch", "fixture-2", code=2)
+        self.assertEqual(self.run_cli("finish-review", *first, "--turn-id", "review-1")["action"],
+                         "record_review_results")
+        other_score = self.score(self.first, receipt, review_key="unrelated-key")
+        self.run_cli("record-review-results", "fixture-1", other_score, assessment, code=2)
+        score = self.score(self.first, receipt, review_key=key)
+        self.run_cli("record-review-results", "fixture-1", score, self.assessment(review_key=key, skill={}), code=2)
+        self.assertEqual(self.run_cli("next")["action"], "record_review_results")
+        result = self.run_cli("record-review-results", "fixture-1", score, self.assessment(review_key=key))
+        self.assertEqual((result["action"], result["task_id"]), ("dispatch", "fixture-2"))
+        self.run_cli("begin-dispatch", "fixture-2")
+        self.run_cli("record-thread", "fixture-2", "--thread-id", "fixture-thread", "--host-id", "local", code=2)
+        second = self.run_cli("record-thread", "fixture-2", "--thread-id", "next-session", "--host-id", "local")
+        self.assertEqual(second["thread_id"], "next-session")
+
+    def test_review_retry_recovers_in_the_same_case_session(self):
+        self.setup_ledger(dict(self.first, stage="running", thread_id="fixture-thread"))
+        self.run_cli("record-verification", "fixture-1", self.proof(self.first))
+        first = ("fixture-1", "--thread-id", "fixture-thread")
+        old = self.run_cli("begin-review", *first, "--blind-turn-id", "blind-1")
+        self.run_cli("record-review", *first, "--turn-id", "review-1")
+        self.run_cli("retry-review", *first, "--turn-id", "wrong", "--reason", "review did not return", code=2)
+        retry = self.run_cli("retry-review", *first, "--turn-id", "review-1", "--reason", "missing report")
+        self.assertEqual(retry["action"], "dispatch_review")
+        new = self.run_cli("begin-review", *first, "--blind-turn-id", "blind-1")
+        self.assertNotEqual(new["review"]["key"], old["review"]["key"])
+        self.run_cli("record-review", *first, "--turn-id", "review-1", code=2)
+        current = self.run_cli("record-review", *first, "--turn-id", "review-2")
+        self.assertEqual(current["review"]["turn_id"], "review-2")
+
+    def test_legacy_batch_is_closed_only_after_post_score_decisions(self):
+        self.setup_ledger(self.scored_case(), status="completed")
+        self.assertEqual(self.run_cli("next")["action"], "consolidate")
+        self.assertEqual(self.run_cli("record-consolidation", "fixture-1", self.assessment())["action"], "complete")
+        ledger = json.loads(self.ledger.read_text(encoding="utf-8"))
+        self.assertEqual(ledger["status"], "completed")
+        self.assertEqual(ledger["cases"][0]["stage"], "consolidated")
+        self.assertIn("workflow_completed_utc", ledger)
+        self.assertEqual(self.run_cli("next")["action"], "complete")
+
+    def test_tracker_preserves_legacy_single_metric_reference(self):
+        from refresh_workbook import ledger_experiment
+
+        receipt = self.proof(self.first)
+        score = self.score(self.first, receipt, metric={"key": "max_displacement_mm", "unit": "mm"},
+                           native_max_displacement_mm=0.5, reference_mm=0.48, relative_tolerance=0.05)
+        case = dict(self.first, stage="scored", score="met", comparison=str(score),
+                    comparison_sha256=digest(score), verification=str(receipt), verification_sha256=digest(receipt))
+        result, = ledger_experiment({"batch_id": "fixture"}, self.ledger, case)["results"]
+        self.assertEqual((result["actual"], result["reference"], result["relativeTolerance"]), (0.5, 0.48, 0.05))
+
+    def test_retry_result_adopts_only_a_sealed_subdirectory_in_the_same_session(self):
+        current = dict(self.first, stage="running", thread_id="fixture-thread")
+        self.setup_ledger(current, self.second)
+        original = Path(current["attempt_directory"])
+        previous = original / "case-result.json"
+        retry = original / "retry"
+        field = write(retry / "displacement-audit.json", {"verified": True, "retry": True})
+        handoff = json.loads(previous.read_text(encoding="utf-8"))
+        handoff["levels"][0]["audit"]["sha256"] = digest(field)
+        result = write(retry / "case-result.json", handoff)
+        command = ("record-retry-result", "fixture-1", result, digest(result), "--reason", "STEP retry")
+        self.run_cli(*command, "--thread-id", "another-session", code=2)
+        outcome = self.run_cli(*command, "--thread-id", "fixture-thread")
+        self.assertEqual(Path(outcome["attempt_directory"]), retry)
+        self.assertTrue(previous.is_file())
+        self.assertEqual(self.run_cli("check-handoff", "fixture-1", result, digest(result))["verified_files"], 1)
+
+    def test_terminal_blind_retry_preserves_old_attempt_and_requires_a_new_session(self):
+        self.setup_ledger(self.first, self.second)
+        task = self.first["task_id"]
+        self.run_cli("begin-dispatch", task)
+        self.run_cli("record-thread", task, "--thread-id", "first-session", "--host-id", "local")
+        adapter = write(self.root / "recovery.json", {"fixture": "pinned adapter"})
+        arguments = ("--turn-id", "terminal-first", "--reason", "native coordinate precision")
+        self.run_cli("retry-blind", task, "--thread-id", "different-session", *arguments, code=2)
+        retry = self.run_cli("retry-blind", task, "--thread-id", "first-session", *arguments, "--adapter", adapter)
+        self.assertEqual((retry["action"], retry["attempt"]), ("dispatch", 2))
+        self.assertFalse(Path(retry["attempt_directory"]).exists())
+        self.assertEqual(retry["retry_adapter"]["sha256"], digest(adapter))
+        history = json.loads(self.ledger.read_text(encoding="utf-8"))["cases"][0]["blind_attempts"]
+        self.assertEqual(history[0]["thread_id"], "first-session")
+        self.assertEqual(history[0]["terminal_turn_id"], "terminal-first")
+        self.assertEqual(Path(history[0]["attempt_directory"]), Path(self.first["attempt_directory"]))
+        self.assertTrue((Path(history[0]["attempt_directory"]) / "case-result.json").is_file())
+        self.run_cli("begin-dispatch", task)
+        self.run_cli("record-thread", task, "--thread-id", "first-session", "--host-id", "local", code=2)
+        launched = self.run_cli("record-thread", task, "--thread-id", "second-session", "--host-id", "local")
+        self.assertEqual((launched["action"], launched["thread_id"]), ("wait_or_verify", "second-session"))
+
+    def test_nested_handoff_hashes_are_checked(self):
+        self.setup_ledger(self.first)
+        attempt = Path(self.first["attempt_directory"])
+        ready = attempt / "case-result.json"
+        approval = digest(ready)
+        self.assertEqual(self.run_cli("check-handoff", "fixture-1", ready, approval)["verified_files"], 1)
+        write(attempt / "displacement-audit.json", {"verified": False})
+        error = self.run_cli("check-handoff", "fixture-1", ready, approval, code=2)
+        self.assertIn("Handoff artifact differs", error)
+
+    def test_dispatch_intent_is_exclusive_and_recoverable(self):
+        self.setup_ledger(self.first)
+        command = self.command("begin-dispatch", "fixture-1")
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as first:
+            with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as second:
+                first.communicate(timeout=8)
+                second.communicate(timeout=8)
+                self.assertEqual(sorted((first.returncode, second.returncode)), [0, 2])
+        self.assertEqual(self.run_cli("next")["action"], "reconcile_dispatch")
+        result = self.run_cli("record-thread", "fixture-1", "--client-thread-id", "pending-fixture")
+        self.assertEqual(result["action"], "await_session")
+        result = self.run_cli("record-thread", "fixture-1", "--thread-id", "fixture-thread", "--host-id", "local")
+        self.assertEqual((result["action"], result["thread_id"]), ("wait_or_verify", "fixture-thread"))
+
+    def test_changed_input_blocks_dispatch(self):
+        self.setup_ledger(self.first)
+        (Path(self.first["input_directory"]) / "part.step").write_bytes(b"changed candidate")
+        self.assertIn("Approved input differs", self.run_cli("begin-dispatch", "fixture-1", code=2))
+        self.assertEqual(self.run_cli("next")["action"], "dispatch")
+
+    def test_applied_improvements_need_a_successful_check(self):
+        self.setup_ledger(self.scored_case())
+        changed = write(self.root / "changed.json", {"generic": True})
+        amended = {"decision": "applied", "reason": "Handle an interrupted handoff.", "files": [str(changed)]}
+        self.run_cli("record-consolidation", "fixture-1", self.assessment(code=amended), code=2)
+        self.run_cli("record-consolidation", "fixture-1", self.assessment(
+            code=amended, checks=[{"command": "fixture regression", "exit_code": 0}],
+        ))
+        ledger = json.loads(self.ledger.read_text(encoding="utf-8"))
+        saved = ledger["cases"][0]["consolidation"]["code"]["files"][0]
+        self.assertEqual(saved["sha256"], digest(changed))
+
+
+if __name__ == "__main__":
+    unittest.main()

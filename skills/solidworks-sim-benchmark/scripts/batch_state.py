@@ -1,0 +1,471 @@
+"""Advance a SOLIDWORKS benchmark ledger and verify its file handoffs."""
+
+import argparse
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from hashlib import file_digest, sha256 as hash_bytes
+import json
+import os
+from pathlib import Path
+import sys
+from tempfile import NamedTemporaryFile
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def timestamp():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def read_json(path):
+    return read_record(path)[0]
+
+
+def read_record(path, expected=None):
+    contents = path.read_bytes()
+    digest = hash_bytes(contents).hexdigest()
+    require(expected is None or digest == expected.lower(), f"SHA-256 mismatch: {path}")
+    value = json.loads(contents.decode("utf-8-sig"))
+    require(isinstance(value, dict), f"Expected a JSON object in {path}")
+    return value, digest
+
+
+def sha256(path):
+    with path.open("rb") as stream:
+        return file_digest(stream, "sha256").hexdigest()
+
+
+def local_path(root, path):
+    resolved = (root / path).resolve(strict=True)
+    require(resolved.is_relative_to(root), f"File is outside {root}: {path}")
+    return resolved
+
+
+def pinned_json(root, path, expected):
+    resolved = local_path(root, path)
+    return resolved, read_record(resolved, expected)[0]
+
+
+@contextmanager
+def file_lock(path):
+    with path.open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield
+
+
+@contextmanager
+def edit_ledger(path):
+    with file_lock(path.with_name(".batch.lock")):
+        ledger = read_json(path)
+        yield ledger
+        temp = None
+        try:
+            with NamedTemporaryFile(
+                mode="w", encoding="utf-8", newline="\n", dir=path.parent,
+                prefix=".batch-", suffix=".tmp", delete=False,
+            ) as stream:
+                temp = Path(stream.name)
+                json.dump(ledger, stream, ensure_ascii=False, indent=2, allow_nan=False)
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp, path)
+        finally:
+            if temp is not None:
+                temp.unlink(missing_ok=True)
+
+
+NEXT = {
+    "prepared": "dispatch",
+    "dispatching": "reconcile_dispatch",
+    "running": "wait_or_verify",
+    "verified": "dispatch_review",
+    "review_dispatching": "reconcile_review",
+    "reviewing": "wait_review",
+    "review_complete": "record_review_results",
+    "scored": "consolidate",
+    "blocked": "consolidate",
+}
+
+
+def next_action(ledger):
+    require(ledger.get("schema_version") == 1, "Unsupported batch.json schema version")
+    cases = ledger["cases"]
+    require(isinstance(cases, list) and cases, "Batch must contain at least one case")
+    require(len({case["task_id"] for case in cases}) == len(cases), "Duplicate task IDs in batch")
+    for case in cases:
+        stage = case["stage"]
+        if stage == "consolidated":
+            review = case.get("consolidation") or {}
+            require("code" in review and "skill" in review, "Consolidated case lacks both decisions")
+            continue
+        require(stage in NEXT, f"Unknown stage: {stage}")
+        action = "await_session" if stage == "dispatching" and case.get("client_thread_id") else NEXT[stage]
+        response = {"action": action, "task_id": case["task_id"], "stage": stage}
+        for key in ("attempt", "title", "thread_id", "host_id", "client_thread_id",
+                    "attempt_directory", "retry_adapter", "blind_turn_id", "review"):
+            if key in case:
+                response[key] = case[key]
+        return response
+    return {"action": "complete"}
+
+
+def find_case(ledger, task_id):
+    matches = [case for case in ledger["cases"] if case["task_id"] == task_id]
+    require(len(matches) == 1, f"Expected one case for {task_id}")
+    return matches[0]
+
+
+def walk_file_references(value):
+    if isinstance(value, list):
+        for item in value:
+            yield from walk_file_references(item)
+    elif isinstance(value, dict):
+        if "path" in value and "sha256" in value:
+            yield value
+        else:
+            for item in value.values():
+                yield from walk_file_references(item)
+
+
+def check_inputs(root, case):
+    inputs = local_path(root, case["input_directory"])
+    _, manifest = pinned_json(inputs, "input-manifest.json", case["input_manifest_sha256"])
+    require(manifest["task_id"] == case["task_id"] and manifest["files"], "Invalid input manifest")
+    for item in manifest["files"]:
+        path = local_path(inputs, item["path"])
+        require(path.stat().st_size == item["bytes"] and sha256(path) == item["sha256"].lower(),
+                f"Approved input differs: {path}")
+    return manifest["files"]
+
+
+def check_handoff(root, case, result_path, expected_sha256):
+    input_files = check_inputs(root, case)
+    attempt = local_path(root, case["attempt_directory"])
+    result, handoff = pinned_json(attempt, result_path, expected_sha256)
+    require(handoff.get("schema_version", 1) == 1, "Unsupported case-result.json schema version")
+    require(handoff["task_id"] == case["task_id"] and handoff["status"] == "sealed"
+            and handoff["input_manifest_sha256"].lower() == case["input_manifest_sha256"].lower(),
+            "Handoff does not bind the approved input or a sealed result")
+    input_lists = ("input_files", "approved_input_files")
+    for key in input_lists:
+        if key in handoff:
+            require(handoff[key] == input_files, "Handoff input files differ from the approved manifest")
+    artifacts = {key: value for key, value in handoff.items() if key not in input_lists}
+    refs = list(walk_file_references(artifacts))
+    require(refs, "Sealed handoff has no fingerprinted artifacts")
+    for item in refs:
+        path = local_path(attempt, item["path"])
+        require(sha256(path) == item["sha256"].lower(), f"Handoff artifact differs: {path}")
+    return {"path": result.as_posix(), "sha256": expected_sha256.lower(), "verified_files": len(refs)}
+
+
+def begin_dispatch(args, ledger, case, root):
+    require(case["stage"] == "prepared", "Case is already dispatched. Use next to recover it.")
+    require(case.get("title") and case.get("attempt"), "Record a unique title and attempt before dispatch")
+    require(all(row is case or row.get("title") != case["title"] for row in ledger["cases"]),
+            "Dispatch title is already assigned to another case")
+    check_inputs(root, case)
+    case.update(stage="dispatching", dispatch_recorded_utc=timestamp())
+
+
+def record_thread(args, ledger, case, root):
+    require(case["stage"] == "dispatching", "Case has no pending dispatch")
+    if args.client_thread_id:
+        require(not case.get("client_thread_id") or case["client_thread_id"] == args.client_thread_id,
+                "Different pending session already recorded")
+        case["client_thread_id"] = args.client_thread_id
+        return
+    require(args.host_id and args.thread_id, "Provide the ready session ID and host")
+    require(all(row.get("thread_id") != args.thread_id and all(
+                    prior.get("thread_id") != args.thread_id for prior in row.get("blind_attempts", ()))
+                for row in ledger["cases"]),
+            "Session is already assigned to this batch")
+    case.update(stage="running", thread_id=args.thread_id, host_id=args.host_id, launched_utc=timestamp())
+
+
+def retry_blind(args, ledger, case, root):
+    require(case["stage"] == "running" and case["thread_id"] == args.thread_id,
+            "A new blind attempt requires the current unverified case session")
+    require(args.turn_id.strip() and args.reason.strip(), "Record the terminal turn and observed reason")
+    check_inputs(root, case)
+    case_root = local_path(root, case["input_directory"]).parent
+    previous = local_path(case_root, case["attempt_directory"])
+    number = case["attempt"] + 1
+    attempt = case_root / f"attempt-{number:02d}"
+    require(not attempt.exists(), f"The new attempt directory is already in use: {attempt}")
+    history = case.setdefault("blind_attempts", [])
+    require(all(item["terminal_turn_id"] != args.turn_id for item in history),
+            "The terminal blind turn was already recorded")
+    recovery = None
+    if args.adapter:
+        path = local_path(root, args.adapter)
+        recovery = {"path": path.as_posix(), "sha256": sha256(path)}
+    fields = ("attempt", "title", "thread_id", "host_id", "client_thread_id", "attempt_directory",
+              "dispatch_recorded_utc", "launched_utc", "retry_adapter", "retry_results")
+    archived = {field: case.pop(field) for field in fields if field in case}
+    history.append(archived | {"attempt_directory": previous.as_posix(), "terminal_turn_id": args.turn_id,
+                               "reason": args.reason, "recorded_utc": timestamp()})
+    case.update(stage="prepared", attempt=number, attempt_directory=attempt.as_posix(),
+                title=f"{ledger.get('batch_id', 'batch')} | {case['task_id']} | {number:02d}")
+    if recovery:
+        case["retry_adapter"] = recovery
+
+
+def record_retry_result(args, ledger, case, root):
+    require(case["stage"] == "running", "A retry result requires a dispatched blind run")
+    require(args.thread_id == case["thread_id"] and args.reason.strip(),
+            "Record the retry in the case's session with an observed reason")
+    attempt = local_path(root, case["attempt_directory"])
+    result = local_path(attempt, args.result)
+    require(result.name == "case-result.json" and result.parent != attempt,
+            "A retry result must be in a fresh subdirectory of the current attempt")
+    recovered = case | {"attempt_directory": result.parent.as_posix()}
+    receipt = check_handoff(root, recovered, result, args.sha256)
+    case.setdefault("retry_results", []).append(receipt | {"previous_attempt_directory": attempt.as_posix(),
+                "reason": args.reason, "recorded_utc": timestamp()})
+    case["attempt_directory"] = recovered["attempt_directory"]
+
+
+def record_verification(args, ledger, case, root):
+    require(case["stage"] == "running", "Independent verification expects a dispatched case")
+    receipt_path = local_path(root, args.receipt)
+    receipt, digest = read_record(receipt_path)
+    require(receipt["task_id"] == case["task_id"] and receipt["case_thread_id"] == case["thread_id"]
+            and receipt["inputs_verified"] is True and receipt["native_reopen_verified"] is True,
+            "Independent verification lacks native or input proof for this case session")
+    handoff = check_handoff(root, case, receipt["case_result"], receipt["case_result_sha256"])
+    case.update(stage="verified", verified_utc=timestamp(), case_result=handoff["path"],
+                case_result_sha256=handoff["sha256"], verification=receipt_path.as_posix(),
+                verification_sha256=digest)
+
+
+def begin_review(args, ledger, case, root):
+    require(case["stage"] == "verified", "Review dispatch requires independent verification")
+    require(args.thread_id == case["thread_id"], "Send the review to this case's simulation session")
+    require(args.blind_turn_id and case.get("blind_turn_id", args.blind_turn_id) == args.blind_turn_id,
+            "Record the completed blind-solve turn")
+    require(case.get("title"), "The simulation session needs its recorded dispatch title")
+    pinned_json(root, case["verification"], case["verification_sha256"])
+    attempt = len(case.get("review_history", [])) + 1
+    review = {"attempt": attempt, "key": f"{case['title']} | review {attempt:02d}",
+              "dispatch_recorded_utc": timestamp()}
+    case.update(stage="review_dispatching", blind_turn_id=args.blind_turn_id, review=review)
+
+
+def record_review(args, ledger, case, root):
+    require(case["stage"] == "review_dispatching", "No pending review dispatch")
+    require(args.thread_id == case["thread_id"], "Review turn belongs to the wrong session")
+    previous = [row.get("turn_id") for row in case.get("review_history", [])]
+    require(args.turn_id and args.turn_id != case["blind_turn_id"] and args.turn_id not in previous,
+            "Review needs a fresh turn in the same simulation session")
+    case["review"].update(turn_id=args.turn_id, started_utc=timestamp())
+    case["stage"] = "reviewing"
+
+
+def finish_review(args, ledger, case, root):
+    require(case["stage"] == "reviewing", "No active review to finish")
+    require(args.thread_id == case["thread_id"] and args.turn_id == case["review"]["turn_id"],
+            "Completed review does not match the dispatched turn")
+    case["review"]["completed_utc"] = timestamp()
+    case["stage"] = "review_complete"
+
+
+def retry_review(args, ledger, case, root):
+    require(case["stage"] in ("review_dispatching", "reviewing", "review_complete"),
+            "No review to retry")
+    review = case["review"]
+    require(args.thread_id == case["thread_id"] and args.turn_id == review.get("turn_id") and args.reason.strip(),
+            "Record the observed terminal turn or failed delivery and retry reason")
+    case.setdefault("review_history", []).append(dict(review, retry_reason=args.reason, retired_utc=timestamp()))
+    del case["review"]
+    case["stage"] = "verified"
+
+
+def checked_score(root, case, comparison_path, expected=None):
+    verification, proof = pinned_json(root, case["verification"], case["verification_sha256"])
+    path = local_path(root, comparison_path)
+    score, digest = read_record(path, expected)
+    require(score["task_id"] == case["task_id"] and score["numerical_status"] in ("met", "unmet", "indeterminate")
+            and proof["task_id"] == case["task_id"] and proof["native_reopen_verified"] is True
+            and local_path(root, score["independent_verification"]) == verification
+            and score["independent_verification_sha256"].lower() == case["verification_sha256"].lower(),
+            "Score does not refer to this case's independent verification")
+    require(proof.get("physical_checks_passed") is not False or score["numerical_status"] == "indeterminate",
+            "Insufficient physical evidence requires an indeterminate score")
+    if case.get("review"):
+        require(score.get("review_key") == case["review"]["key"], "Score belongs to a different review")
+    return path, digest, score["numerical_status"]
+
+
+def record_score(args, ledger, case, root):
+    require(case["stage"] == "review_complete", "Score requires the completed review turn")
+    path, digest, status = checked_score(root, case, args.comparison)
+    case.update(stage="scored", scored_utc=timestamp(), score=status,
+                comparison=path.as_posix(), comparison_sha256=digest)
+
+
+def record_blocked(args, ledger, case, root):
+    require(case["stage"] in ("prepared", "dispatching", "running", "verified",
+                              "review_dispatching", "reviewing", "review_complete"),
+            "Blocking reason must apply to an unfinished case")
+    require(args.reason.strip(), "Provide a concrete blocking reason")
+    case.update(stage="blocked", blocked_utc=timestamp(), blocked_reason=args.reason)
+
+
+def read_decision(assessment, name):
+    item = assessment[name]
+    require(isinstance(item, dict) and item.get("decision") in ("applied", "no_change")
+            and isinstance(item.get("reason"), str) and item["reason"].strip(),
+            f"Record a decision and supported reason for {name}")
+    decision = {"decision": item["decision"], "reason": item["reason"]}
+    if item["decision"] == "applied":
+        paths = item.get("files")
+        require(isinstance(paths, list) and paths, f"Record the changed files for {name}")
+        files = []
+        for file in paths:
+            path = Path(file)
+            require(path.is_absolute() and path.is_file(), f"Expected an absolute path to a changed file: {file}")
+            files.append({"path": path.resolve().as_posix(), "sha256": sha256(path)})
+        decision["files"] = files
+    return decision
+
+
+def record_consolidation(args, ledger, case, root):
+    require(case["stage"] in ("scored", "blocked"), "Consolidation follows a score or recorded blocker")
+    assessment = read_json(args.assessment)
+    require(assessment["task_id"] == case["task_id"], "Assessment belongs to a different case")
+    if case.get("review"):
+        require(assessment.get("review_key") == case["review"]["key"],
+                "Assessment belongs to a different review")
+    code = read_decision(assessment, "code")
+    skill = read_decision(assessment, "skill")
+    checks = assessment.get("checks", [])
+    require(isinstance(checks, list) and all(
+        isinstance(check, dict) and bool(check.get("command")) and
+        type(check.get("exit_code")) is int and check["exit_code"] == 0 for check in checks
+    ), "Record successful verification commands and their exit codes")
+    require(checks or all(item["decision"] == "no_change" for item in (code, skill)),
+            "Applied improvements require a successful verification command")
+    review = {"schema_version": 1, "code": code, "skill": skill, "checks": checks}
+    if case["stage"] == "scored":
+        _, receipt_sha256, score = checked_score(root, case, case["comparison"], case["comparison_sha256"])
+        require(score == case["score"], "Scoring status differs from the ledger")
+        review["comparison_sha256"] = receipt_sha256
+    else:
+        review["blocked_reason"] = case["blocked_reason"]
+    case.update(stage="consolidated", consolidation=review, consolidated_utc=timestamp())
+
+
+def record_review_results(args, ledger, case, root):
+    record_score(args, ledger, case, root)
+    record_consolidation(args, ledger, case, root)
+
+
+def update_experiment_tracker(batch):
+    config = batch.parent.parent / "experiment-tracker.json"
+    if not config.is_file():
+        return None
+    from refresh_workbook import refresh
+
+    try:
+        return refresh(config)
+    except (KeyError, OSError, TypeError, ValueError, RuntimeError) as error:
+        return {"status": "pending", "reason": str(error)}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--batch", required=True, type=Path)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("next")
+    operations = {
+        "begin-dispatch": begin_dispatch,
+        "record-thread": record_thread,
+        "retry-blind": retry_blind,
+        "record-retry-result": record_retry_result,
+        "record-verification": record_verification,
+        "begin-review": begin_review,
+        "record-review": record_review,
+        "finish-review": finish_review,
+        "retry-review": retry_review,
+        "record-review-results": record_review_results,
+        "record-score": record_score,
+        "record-blocked": record_blocked,
+        "record-consolidation": record_consolidation,
+    }
+    parsers = {}
+    for action in (*operations, "check-handoff"):
+        parsers[action] = commands.add_parser(action)
+        parsers[action].add_argument("task_id")
+    thread = parsers["record-thread"]
+    identity = thread.add_mutually_exclusive_group(required=True)
+    identity.add_argument("--thread-id")
+    identity.add_argument("--client-thread-id")
+    thread.add_argument("--host-id")
+    blind_retry = parsers["retry-blind"]
+    blind_retry.add_argument("--thread-id", required=True)
+    blind_retry.add_argument("--turn-id", required=True)
+    blind_retry.add_argument("--reason", required=True)
+    blind_retry.add_argument("--adapter", type=Path)
+    retry = parsers["record-retry-result"]
+    retry.add_argument("result", type=Path)
+    retry.add_argument("sha256")
+    retry.add_argument("--thread-id", required=True)
+    retry.add_argument("--reason", required=True)
+    for action in ("begin-review", "record-review", "finish-review", "retry-review"):
+        parsers[action].add_argument("--thread-id", required=True)
+    parsers["begin-review"].add_argument("--blind-turn-id", required=True)
+    parsers["record-review"].add_argument("--turn-id", required=True)
+    parsers["finish-review"].add_argument("--turn-id", required=True)
+    parsers["retry-review"].add_argument("--turn-id")
+    parsers["retry-review"].add_argument("--reason", required=True)
+    parsers["check-handoff"].add_argument("result", type=Path)
+    parsers["check-handoff"].add_argument("sha256")
+    parsers["record-verification"].add_argument("receipt", type=Path)
+    parsers["record-score"].add_argument("comparison", type=Path)
+    parsers["record-review-results"].add_argument("comparison", type=Path)
+    parsers["record-review-results"].add_argument("assessment", type=Path)
+    parsers["record-blocked"].add_argument("reason")
+    parsers["record-consolidation"].add_argument("assessment", type=Path)
+    args = parser.parse_args()
+    path = args.batch.resolve(strict=True)
+    if args.command == "next":
+        output = next_action(read_json(path))
+    elif args.command == "check-handoff":
+        case = find_case(read_json(path), args.task_id)
+        output = check_handoff(path.parent, case, args.result, args.sha256)
+    else:
+        with edit_ledger(path) as ledger:
+            require(next_action(ledger).get("task_id") == args.task_id,
+                    "Finish the previous case before advancing this case")
+            case = find_case(ledger, args.task_id)
+            operations[args.command](args, ledger, case, path.parent)
+            output = next_action(ledger)
+            ledger["status"] = "completed" if output["action"] == "complete" else "running"
+            if output["action"] == "complete":
+                ledger["workflow_completed_utc"] = timestamp()
+    if args.command != "check-handoff":
+        tracker = update_experiment_tracker(path)
+        if tracker:
+            output["excel_refresh"] = tracker
+    print(json.dumps(output, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        print(f"Batch state error: {exc}", file=sys.stderr)
+        sys.exit(2)
