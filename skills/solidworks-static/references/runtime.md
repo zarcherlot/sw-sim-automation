@@ -31,6 +31,8 @@ pwsh -File $tool -Action import-step -InputFile $step -OutputDirectory $newDirec
 
 `import-step` 使用已打开的 SOLIDWORKS，导入 .step 或 .stp，另存 SLDPRT 并重新打开，核实实体、曲面体和线体的数量。原 STEP 的摘要、工作零件路径、摘要及状态码写入 `import.json`。同名标题已在会话中打开时，执行器选用可用的 `imported-2.SLDPRT` 等名称。后续操作以 `model` 和 `model_sha256` 定位重开验证过的零件。保留原 STEP 以便 3D Interconnect 外部链接解析。导入为装配体时记录文档类型。启用原生实体静力学之前，另核对材料、工况和几何与原 STEP 的一致性。
 
+交付要求为可单独迁移的零件时，重开后用 `IModelDocExtension.GetDependencies` 包含失效引用和导入路径，并读取 `ListExternalFileReferencesCount`。若唯一来源为已核实的 3D Interconnect 导入特征，在另一份同指纹副本对该特征执行 `IFeature.BreakLink`，记录操作状态及保存前后指纹。关闭重开这份副本，核实依赖为空、体数和关键几何读数，再登记为独立件。
+
 源 STEP 被默认映射为装配体，且工况所需的实体应在同一个零件文档中时，可用 `-ImportAsMultibodyPart` 在新目录重试。执行器在原生会话锁内暂时采用多实体零件映射，成功或失败时恢复原设置，并将前值、有效值和恢复值写入 `import-options.json`。根据 `import.json` 和后续 `inspect` 核对重开后的实体数、范围、体积与受力和支承区域。
 
 ```powershell

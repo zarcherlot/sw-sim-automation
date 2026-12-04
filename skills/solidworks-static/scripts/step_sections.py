@@ -16,6 +16,7 @@ from OCP.BRepBndLib import BRepBndLib
 from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
 from OCP.BRepGProp import BRepGProp
 from OCP.GCPnts import GCPnts_QuasiUniformDeflection
+from OCP.GeomAbs import GeomAbs_Circle
 from OCP.GProp import GProp_GProps
 from OCP.gp import gp_Dir, gp_Pln, gp_Pnt
 from OCP.IFSelect import IFSelect_RetDone
@@ -84,12 +85,16 @@ def section_curves(section, station, deflection):
         line_properties = GProp_GProps()
         BRepGProp.LinearProperties_s(edge, line_properties)
         sampled = [list(points.Value(i).Coord()) for i in range(1, points.NbPoints() + 1)]
-        curves.append({
-            "type": curve.GetType().name,
+        curve_type = curve.GetType()
+        record = {
+            "type": curve_type.name,
             "length_mm": line_properties.Mass(),
             "chord_mm": math.dist(sampled[0], sampled[-1]),
             "points_mm": sampled,
-        })
+        }
+        if curve_type == GeomAbs_Circle:
+            record["radius_mm"] = curve.Circle().Radius()
+        curves.append(record)
     return curves
 
 

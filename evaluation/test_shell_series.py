@@ -12,13 +12,13 @@ import shell_series
 
 
 class ShellSeriesGates(unittest.TestCase):
-    def evaluate(self, stresses, stress_tol=None):
+    def evaluate(self, stresses, stress_tol=None, thicknesses=(1, 0.5), tip_positions=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             model = root / "source.sldprt"
             model.write_bytes(b"neutral shell-series control")
             spec = {"model":str(model),"model_sha256":hashlib.sha256(model.read_bytes()).hexdigest(),
-                    "mesh_mm":[8,5,3],"thickness_mm":[1,0.5],"mesh_rel_tol":0.03,"balance_rel_tol":0.005}
+                    "mesh_mm":[8,5,3],"thickness_mm":list(thicknesses),"mesh_rel_tol":0.03,"balance_rel_tol":0.005}
             if stress_tol is not None:
                 spec["stress_rel_tol"] = stress_tol
             source = root / "spec.json"
@@ -26,6 +26,8 @@ class ShellSeriesGates(unittest.TestCase):
             def level(tool, folder, base, thickness, size, index, wait_seconds):
                 slot = spec["mesh_mm"].index(size)
                 return {"mesh_mm":size,"thickness_mm":thickness,"nodes":(slot+1)*20,"elements":(slot+1)*10,
+                        "evidence":f"level-{index:02d}/shell-result.json",
+                        "tip_xyz_m":tip_positions[index-1] if tip_positions else None,
                         "tip_along_gravity_mm":1+0.001*slot,"top_von_MPa":stresses[slot],
                         "bottom_von_MPa":stresses[slot],"force_residual_ratio":0.001}
             with patch.object(shell_series,"run_level",side_effect=level):
@@ -38,6 +40,17 @@ class ShellSeriesGates(unittest.TestCase):
         self.assertEqual(code,0)
         self.assertEqual([row["mesh_mm"] for row in data["levels"]],[8,5,5])
         self.assertIsNone(data["primary_stress_change_passed"])
+        self.assertIsNone(data["levels"][-1]["tip_peak_shift_from_primary_mm"])
+
+    def test_sensitivity_peak_distance_uses_final_primary_level_and_millimetres(self):
+        positions = [[.5, .09, 0], [.5, 0, 0], [.5, .003, .004], [.5, 0, .012]]
+        code, data = self.evaluate([10, 8, 7.9], thicknesses=(1, .5, .25), tip_positions=positions)
+        self.assertEqual(code, 0)
+        primary, first, second = data["levels"][1:]
+        for row in (first, second):
+            self.assertEqual(row["primary_level_evidence"], primary["evidence"])
+        self.assertAlmostEqual(first["tip_peak_shift_from_primary_mm"], 5)
+        self.assertAlmostEqual(second["tip_peak_shift_from_primary_mm"], 12)
 
     def test_requested_stress_refines_then_uses_common_alt_mesh(self):
         code, data = self.evaluate([10,8,7.9],0.05)

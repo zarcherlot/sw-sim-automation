@@ -1,12 +1,19 @@
 import math
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills/solidworks-static/scripts"))
 try:
-    from check_shell_ends import compare, match_terminals
+    from check_shell_ends import compare, match_terminals, source_ends
     from check_longitudinal_edges import compare_boundaries
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeWire, BRepBuilderAPI_Sewing
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakePrism
+    from OCP.GC import GC_MakeArcOfCircle
+    from OCP.gp import gp_Pnt, gp_Vec
+    from OCP.IFSelect import IFSelect_RetDone
+    from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
 except ModuleNotFoundError as error:
     if error.name and (error.name == "OCP" or error.name.startswith("OCP.")):
         raise unittest.SkipTest("The optional Open CASCADE Python binding is unavailable")
@@ -21,11 +28,83 @@ def chain(points):
 
 
 class EndBoundaryChecks(unittest.TestCase):
+    def test_shared_end_trim_extends_envelope_without_becoming_a_free_edge(self):
+        join, crown, tip = [gp_Pnt(0, y, z) for y, z in [(-1, 0), (0, 1), (1, 0)]]
+        shared = BRepBuilderAPI_MakeEdge(GC_MakeArcOfCircle(join, crown, tip).Value()).Edge()
+        single = BRepBuilderAPI_MakeEdge(gp_Pnt(0, -3, 0), join).Edge()
+        sew = BRepBuilderAPI_Sewing()
+        for edge, direction in [(shared, gp_Vec(10, 0, 0)), (shared, gp_Vec(10, 0, 1)),
+                                (single, gp_Vec(10, 0, 0))]:
+            sew.Add(BRepPrimAPI_MakePrism(edge, direction).Shape())
+        sew.Perform()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "shared-arc.step"
+            writer = STEPControl_Writer()
+            self.assertEqual(writer.Transfer(sew.SewedShape(), STEPControl_AsIs), IFSelect_RetDone)
+            self.assertEqual(writer.Write(str(path)), IFSelect_RetDone)
+            low, high = source_ends(path, "X", (0, 10), 0.001)
+        boundary = compare(low, chain([-3, -1]), 1e-5, 1e-5)
+        self.assertTrue(boundary["measured_boundaries_match"])
+        self.assertEqual(boundary["step"]["edge_count"], 1)
+        self.assertAlmostEqual(boundary["step"]["trimmed_curve_bounds_mm"][5], 0, places=6)
+        all_trims = boundary["step"]["all_trim_curves"]
+        self.assertEqual((all_trims["edge_count"], all_trims["shared_or_seam_edge_count"]), (2, 1))
+        self.assertAlmostEqual(all_trims["shared_or_seam_length_mm"], math.pi, places=6)
+        self.assertAlmostEqual(all_trims["length_mm"], 2 + math.pi, places=6)
+        self.assertAlmostEqual(all_trims["bounding_box_mm"][5], 1, places=6)
+        self.assertEqual(high["all_trim_curves"]["shared_or_seam_edge_count"], 0)
+        self.assertNotIn("all_trim_curves", boundary["native"])
+
+    def test_trimmed_end_envelope_includes_arc_bulge_between_vertices(self):
+        start, join, crown, tip = [gp_Pnt(0, y, z) for y, z in [(-3, 0), (-1, 0), (0, 1), (1, 0)]]
+        straight = BRepBuilderAPI_MakeEdge(start, join).Edge()
+        bend = BRepBuilderAPI_MakeEdge(GC_MakeArcOfCircle(join, crown, tip).Value()).Edge()
+        wire = BRepBuilderAPI_MakeWire(straight, bend).Wire()
+        sheet = BRepPrimAPI_MakePrism(wire, gp_Vec(10, 0, 0)).Shape()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "curved-end.step"
+            writer = STEPControl_Writer()
+            self.assertEqual(writer.Transfer(sheet, STEPControl_AsIs), IFSelect_RetDone)
+            self.assertEqual(writer.Write(str(path)), IFSelect_RetDone)
+            ends = source_ends(path, "X", (0, 10), 0.001)
+        for end in ends:
+            self.assertEqual(len(end["edges"]), 2)
+            self.assertAlmostEqual(max(p[2] for edge in end["edges"] for p in edge["points_mm"]), 0)
+            native = {"station_mm": end["station_mm"], "edges": [
+                {key: edge[key] for key in ("ids", "points_mm", "length_mm")} for edge in end["edges"]
+            ]}
+            pair = compare(end, native, 0.01, 0.001)
+            x = end["station_mm"]
+            for actual, expected in zip(pair["step"]["trimmed_curve_bounds_mm"], [x, -3, 0, x, 1, 1]):
+                self.assertAlmostEqual(actual, expected, places=6)
+            self.assertNotIn("trimmed_curve_bounds_mm", pair["native"])
+
     def test_subdivision_preserves_chain(self):
         result=compare(chain([0,2]),chain([0,1,2]),1e-6,1e-6)
         self.assertTrue(result["measured_boundaries_match"])
         self.assertEqual(result["step"]["edge_count"],1)
         self.assertEqual(result["native"]["edge_count"],2)
+        diagnostic = result["edge_length_diagnostics"]
+        self.assertEqual(diagnostic["pairs"], [])
+        self.assertEqual(diagnostic["unpaired_step_edges"], [1])
+        self.assertEqual(diagnostic["unpaired_native_edges"], [1, 2])
+
+    def test_individual_arc_differences_survive_reversal_and_cancellation(self):
+        source, native = chain([0, 1, 2]), chain([2, 1, 0])
+        native["edges"][0]["length_mm"] += 0.25
+        native["edges"][1]["length_mm"] -= 0.25
+        result = compare(source, native, 0.01, 0.001)
+        self.assertTrue(result["measured_boundaries_match"])
+        pairs = result["edge_length_diagnostics"]["pairs"]
+        self.assertEqual([(p["step_edge"], p["native_edge"], p["length_difference_mm"]) for p in pairs],
+                         [(1, 2, -0.25), (2, 1, 0.25)])
+
+    def test_edges_with_indistinguishable_endpoints_remain_unpaired(self):
+        for a, b in [(chain([0, 1, 0]), chain([0, 1])), (chain([0, 1]), chain([0, 1, 0]))]:
+            diagnostic = compare(a, b, 1e-6, 1e-6)["edge_length_diagnostics"]
+            self.assertEqual(diagnostic["pairs"], [])
+            self.assertEqual(len(diagnostic["unpaired_step_edges"]), len(a["edges"]))
+            self.assertEqual(len(diagnostic["unpaired_native_edges"]), len(b["edges"]))
 
     def test_missing_trace_or_extra_connection_is_detected(self):
         reference=chain([0,1,2,3])

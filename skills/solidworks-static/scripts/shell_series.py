@@ -60,9 +60,15 @@ def run_level(tool, root, base, thickness, size, index, wait_seconds):
                              stderr=subprocess.STDOUT, check=False)
     if run.returncode:
         raise RuntimeError(f"{label} exited {run.returncode}. Inspect {log.name} and its native output directory.")
+    return read_level(directory, request, base["model_sha256"], thickness, size)
+
+
+def read_level(directory, request, model_sha256, thickness, size):
+    """Summarize a native archive after checking its request, model and result database."""
+    label = directory.name
     document = directory / "shell-result.json"
     result = json.loads(document.read_text(encoding="utf-8-sig"))
-    if result["input_model_sha256"].lower() != base["model_sha256"].lower() or result["request_sha256"] != fingerprint(request):
+    if result["input_model_sha256"].lower() != model_sha256.lower() or result["request_sha256"] != fingerprint(request):
         raise ValueError(f"{label} result does not match its request or approved model")
     if result["thickness_mm"] != thickness or result["mesh_mm"] != size:
         raise ValueError(f"{label} result has different thickness or mesh size")
@@ -75,6 +81,7 @@ def run_level(tool, root, base, thickness, size, index, wait_seconds):
         "evidence": f"{label}/shell-result.json", "evidence_sha256": fingerprint(document),
         "mesh_mm": size, "thickness_mm": thickness, "nodes": result["nodes"], "elements": result["elements"],
         "tip_along_gravity_mm": measurement["tip_along_gravity_mm"],
+        "tip_node": measurement.get("tip_node"), "tip_xyz_m": measurement.get("tip_xyz_m"),
         "reaction_N": measurement["reaction_N"], "force_residual_ratio": result["force_residual_ratio"],
         "actual_solver": actual_solver(directory/"solver-logs"),
         "top_peak_xyz_m": measurement["top_von_MPa"]["xyz_m"] if result["top_stress_reopened"] else None,
@@ -142,10 +149,17 @@ def execute(spec_path, root, tool, wait_seconds):
             write_json(root / "summary.json", summary)
             if summary["primary_requested_metrics_passed"]:
                 break
-        common_size = levels[-1]["mesh_mm"]
+        primary_level = levels[-1]
+        common_size = primary_level["mesh_mm"]
         for thickness in thicknesses[1:]:
             row = run_level(tool, root, base, thickness, common_size, len(levels)+1, wait_seconds)
             row["mesh_evidence"] = "common mesh setting, single level for this thickness"
+            row["primary_level_evidence"] = primary_level["evidence"]
+            primary_xyz = primary_level.get("tip_xyz_m")
+            current_xyz = row.get("tip_xyz_m")
+            row["tip_peak_shift_from_primary_mm"] = None
+            if primary_xyz is not None and current_xyz is not None:
+                row["tip_peak_shift_from_primary_mm"] = 1000 * math.dist(primary_xyz, current_xyz)
             levels.append(row)
             write_json(root / "summary.json", summary)
         good = summary["primary_requested_metrics_passed"] and all(row["force_residual_ratio"] <= balance_tol for row in levels)

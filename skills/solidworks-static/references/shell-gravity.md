@@ -14,6 +14,8 @@ python ./scripts/check_shell_ends.py source.step imported.sldprt new-check --mod
 python ./scripts/rebuild_prism.py source.step new-copy --stations-mm <负端> <正端> --tol-mm <剖面对照容差> --join-mm <原截线连接容差> --band-mm <端带> --length-tol-mm <端边总长容差> --wait-seconds 120
 ```
 
+曲线端轮廓的局部形状还可用源 STEP 和重开零件的修剪曲线双向抽样核对。遇到小圆角处距离超差时，保持几何容差和原模型，分别加密曲线采样再复查，并保留两档实测。端点、连通关系、总弧长和轮廓采样距离各自登记。截面沿程变化时，真实纵向切边可随梁轴发生横向偏移。
+
 以下字段随网格请求保存。
 
 | 字段 | 定义 |
@@ -40,5 +42,7 @@ pwsh -File $tool -Action shell-gravity -InputFile $request -OutputDirectory $new
 ```powershell
 python ./scripts/shell_series.py series-request.json new-series --wait-seconds 120
 ```
+
+厚度敏感性采用相同的目标网格尺寸时，控制节点仍可能从折回处移至材料切边。序列摘要保留各档自由端最大沿重力位移的节点号和未变形全局坐标 `tip_xyz_m`（m）。附加厚度档的 `tip_peak_shift_from_primary_mm` 是其控制点到主厚度末档控制点的空间距离（mm）。若有并列极值，该距离只对应各档返回的节点。要比较同一物理测点的响应，可在两份 `profile.json` 内分别按同一个 CAD 坐标取值并登记选点距离。
 
 首个厚度在连续两档网格数增长、位移差达标、两档反力平衡且满足所选应力门槛时停止。其余厚度采用首个厚度的末档尺寸，保留各自的反力与单档标记。应力变化在各壳面单列，位移门禁只对位移有效。若需分别验证每个厚度的收敛性，为每个厚度独立运行网格序列。对照外部弯曲云图时，分别核对模型长度、固定或加载端、力或位移历程、结果步、壳面和节点平均方式。图上有峰值标注时记录该值与单位；步号本身不能确定分析类型或载荷水平。 `summary.json` 和各档请求、日志、模型、CWR 可用于追溯中途失败和已完成的档位。

@@ -12,12 +12,18 @@ from step_sections import measure
 
 
 def station_maps(long_range, short_range, fractions):
+    short_stations, candidates, _ = _station_maps_with_ends(long_range, short_range, fractions)
+    return short_stations, candidates
+
+
+def _station_maps_with_ends(long_range, short_range, fractions):
     lo, hi = long_range
     a, b = short_range
     short_span = b - a
     long_span = hi - lo
     short_stations = [a + f * short_span for f in fractions]
     candidates = {}
+    mapped_ends = {}
     for reverse in (False, True):
         values = [1 - f for f in fractions] if reverse else fractions
         suffix = "_reversed" if reverse else ""
@@ -31,8 +37,12 @@ def station_maps(long_range, short_range, fractions):
             alignments["same_coordinates"] = (a, short_span)
         for name, (origin, span) in alignments.items():
             stations = tuple(round(origin + f * span, 9) for f in values)
-            candidates.setdefault(stations, []).append(name + suffix)
-    return short_stations, candidates
+            key = name + suffix
+            candidates.setdefault(stations, []).append(key)
+            # Keep the analytical transform even when rounding merges sampled station sequences.
+            ends = [origin, origin + span]
+            mapped_ends[key] = ends[::-1] if reverse else ends
+    return short_stations, candidates, mapped_ends
 
 
 class Trace:
@@ -90,7 +100,7 @@ def compare(long, short, axis, long_range, short_range, fractions, tolerance, sp
         raise ValueError("Ranges must be ascending and the short span must fit inside the long span")
     if len(set(fractions)) != len(fractions) or len(fractions) < 2 or not all(0 < f < 1 for f in fractions):
         raise ValueError("Specify at least two distinct interior station fractions")
-    short_stations, candidates = station_maps(long_range, short_range, sorted(fractions))
+    short_stations, candidates, mapped_ends = _station_maps_with_ends(long_range, short_range, sorted(fractions))
     long_stations = sorted({v for stations in candidates for v in stations})
     source_hashes = [fingerprint(path) for path in (long, short)]
     dim = "XYZ".index(axis)
@@ -120,6 +130,7 @@ def compare(long, short, axis, long_range, short_range, fractions, tolerance, sp
         if passed:
             compatible.append(names[0])
         results.append(dict(name=names[0], equivalent_maps=names[1:], by_station=by_station,
+                            mapped_short_ends_in_long_mm={name: mapped_ends[name] for name in names},
                             median_mm=float(np.median(values)), p95_mm=float(np.quantile(values, .95)),
                             max_mm=float(values.max()), within_tolerance=bool(passed)))
     status = "no_match" if not compatible else "unique" if len(compatible) == 1 else "ambiguous"

@@ -7,8 +7,8 @@ from pathlib import Path
 try:
     from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakePolygon, BRepBuilderAPI_Transform
-    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakePrism
-    from OCP.gp import gp_Ax1, gp_Dir, gp_Pln, gp_Pnt, gp_Trsf, gp_Vec
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder, BRepPrimAPI_MakePrism
+    from OCP.gp import gp_Ax1, gp_Ax2, gp_Dir, gp_Pln, gp_Pnt, gp_Trsf, gp_Vec
     from OCP.IFSelect import IFSelect_RetDone
     from OCP.Interface import Interface_Static
     from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
@@ -56,6 +56,19 @@ class SectionMeasurements(unittest.TestCase):
         self.assertAlmostEqual(props["area_mm2"], 10, places=6)
         self.assertAlmostEqual(props["centroidal_inertia_tensor_mm4"][1][1], 9 - 2/12, places=6)
 
+    def test_trimmed_circle_radius_in_whole_and_per_face_sections(self):
+        axis = gp_Ax2(gp_Pnt(10, 20, 30), gp_Dir(1, 0, 0))
+        half_cylinder = BRepPrimAPI_MakeCylinder(axis, 3.25, 10, math.pi).Shape()
+        section = self.transfer(half_cylinder, per_face=True)["sections"][0]
+        by_face = [curve for face in section["per_face_sections"] for curve in face["curves"]]
+        for curves in (section["curves"], by_face):
+            self.assertEqual({c["type"] for c in curves}, {"GeomAbs_Circle", "GeomAbs_Line"})
+            for curve in curves:
+                if curve["type"] == "GeomAbs_Circle":
+                    self.assertAlmostEqual(curve["radius_mm"], 3.25, places=7)
+                else:
+                    self.assertNotIn("radius_mm", curve)
+
     def test_inch_source_transfers_in_millimetres(self):
         writer = STEPControl_Writer()
         prior = Interface_Static.CVal_s("write.step.unit")
@@ -95,7 +108,7 @@ class SectionMeasurements(unittest.TestCase):
 
 
 class StationComparison(unittest.TestCase):
-    def compare_beams(self, slope, offset=0):
+    def compare_beams(self, slope, offset=0, short_range=(3, 7), fractions=(.2, .5, .8)):
         try:
             from compare_step_sections import compare
         except ImportError:
@@ -114,8 +127,8 @@ class StationComparison(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             long, short = (Path(directory) / name for name in ("long.step", "short.step"))
             export(long, 0, 10, 0)
-            export(short, 3, 7, offset)
-            return compare(long, short, "X", [0, 10], [3, 7], [.2, .5, .8], .0001, .25, .001, per_face=True)
+            export(short, *short_range, offset)
+            return compare(long, short, "X", [0, 10], short_range, fractions, .0001, .25, .001, per_face=True)
 
     def test_taper_recovers_unique_physical_stations(self):
         result = self.compare_beams(slope=.2)
@@ -123,12 +136,21 @@ class StationComparison(unittest.TestCase):
         self.assertEqual(result["compatible_maps"], ["aligned_centers"])
         center = next(row for row in result["candidates"] if row["name"] == "aligned_centers")
         self.assertEqual(center["equivalent_maps"], ["same_coordinates"])
+        self.assertEqual(center["mapped_short_ends_in_long_mm"], {"aligned_centers": [3, 7], "same_coordinates": [3, 7]})
         self.assertLess(center["max_mm"], 1e-9)
+
+    def test_matching_interior_stations_can_leave_an_end_outside_long_span(self):
+        result = self.compare_beams(slope=.2, short_range=(-1, 4), fractions=(.3, .5, .8))
+        self.assertEqual(result["compatible_maps"], ["same_coordinates"])
+        candidate = next(row for row in result["candidates"] if row["name"] == "same_coordinates")
+        self.assertEqual(candidate["mapped_short_ends_in_long_mm"]["same_coordinates"], [-1, 4])
 
     def test_prismatic_sections_preserve_ambiguity(self):
         result = self.compare_beams(slope=0)
         self.assertEqual(result["status"], "ambiguous")
         self.assertGreater(len(result["compatible_maps"]), 1)
+        reverse = next(row for row in result["candidates"] if row["name"] == "normalized_span_reversed")
+        self.assertEqual(reverse["mapped_short_ends_in_long_mm"]["normalized_span_reversed"], [10, 0])
         self.assertEqual(self.compare_beams(slope=0, offset=.2)["status"], "no_match")
 
 

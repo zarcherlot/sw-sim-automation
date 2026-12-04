@@ -34,26 +34,53 @@ def read_sheet(step):
     return shape
 
 
-def free_edges(shape):
+def sheet_trim_edges(shape, *, free_only):
     adjacency=TopTools_IndexedDataMapOfShapeListOfShape()
     TopExp.MapShapesAndAncestors_s(shape,TopAbs_EDGE,TopAbs_FACE,adjacency)
-    vertices=TopTools_IndexedMapOfShape()
-    TopExp.MapShapes_s(shape,TopAbs_VERTEX,vertices)
     for i in range(1,adjacency.Extent()+1):
-        if adjacency.FindFromIndex(i).Extent()!=1:
+        uses = adjacency.FindFromIndex(i).Extent()
+        if uses == 0 or (free_only and uses != 1):
             continue
         edge=TopoDS.Edge_s(adjacency.FindKey(i))
         box=bounds(edge)
-        if box is None:
-            continue
-        first,last=TopExp.FirstVertex_s(edge),TopExp.LastVertex_s(edge)
-        if first.IsNull() or last.IsNull():
-            raise ValueError("Missing STEP vertex on a free edge")
-        properties=GProp_GProps()
-        BRepGProp.LinearProperties_s(edge,properties)
-        yield {"ids":[vertices.FindIndex(first),vertices.FindIndex(last)],
-               "points_mm":[list(BRep_Tool.Pnt_s(first).Coord()),list(BRep_Tool.Pnt_s(last).Coord())],
-               "length_mm":properties.Mass(), "bounding_box_mm":box}
+        if box is not None:
+            yield {"edge": edge, "face_uses": uses, "bounding_box_mm": box}
+
+
+def vertex_map(shape):
+    vertices = TopTools_IndexedMapOfShape()
+    TopExp.MapShapes_s(shape, TopAbs_VERTEX, vertices)
+    return vertices
+
+
+def arc_length(edge):
+    properties = GProp_GProps()
+    BRepGProp.LinearProperties_s(edge, properties)
+    return properties.Mass()
+
+
+def free_edge_measurement(trim, vertices):
+    edge = trim["edge"]
+    first, last = TopExp.FirstVertex_s(edge), TopExp.LastVertex_s(edge)
+    if first.IsNull() or last.IsNull():
+        raise ValueError("Missing STEP vertex on a free edge")
+    return {"ids": [vertices.FindIndex(first), vertices.FindIndex(last)],
+            "points_mm": [list(BRep_Tool.Pnt_s(first).Coord()), list(BRep_Tool.Pnt_s(last).Coord())],
+            "length_mm": arc_length(edge), "bounding_box_mm": trim["bounding_box_mm"]}
+
+
+def free_edges(shape):
+    vertices = vertex_map(shape)
+    for trim in sheet_trim_edges(shape, free_only=True):
+        yield free_edge_measurement(trim, vertices)
+
+
+def curve_bounds(edges):
+    boxes = [edge.get("bounding_box_mm") for edge in edges]
+    if boxes and all(box is not None for box in boxes):
+        return ([min(box[i] for box in boxes) for i in range(3)]
+                + [max(box[i] for box in boxes) for i in range(3, 6)])
+    return None
 
 
 def split_boundaries(edges,axis,stations,band):
@@ -73,12 +100,24 @@ def split_boundaries(edges,axis,stations,band):
 
 
 def source_ends(step,axis,stations,band):
-    ends,_=split_boundaries(free_edges(read_sheet(step)),axis,stations,band)
-    if any(not e["edges"] for e in ends):
-        raise ValueError("One or both STEP stations have no free edges within the given band")
+    shape = read_sheet(step)
+    vertices = vertex_map(shape)
+    ends, _ = split_boundaries(sheet_trim_edges(shape, free_only=False), axis, stations, band)
     for end in ends:
-        for edge in end["edges"]:
-            edge.pop("bounding_box_mm")
+        trims = end["edges"]
+        free = [free_edge_measurement(t, vertices) for t in trims if t["face_uses"] == 1]
+        if not free:
+            raise ValueError("One or both STEP stations have no free edges within the given band")
+        shared = [t for t in trims if t["face_uses"] > 1]
+        shared_length = sum(arc_length(t["edge"]) for t in shared)
+        # Use each topological trim once, including shared edges and periodic seams.
+        end["all_trim_curves"] = {
+            "edge_count": len(trims), "shared_or_seam_edge_count": len(shared),
+            "shared_or_seam_length_mm": shared_length,
+            "length_mm": sum(e["length_mm"] for e in free) + shared_length,
+            "bounding_box_mm": curve_bounds(trims),
+        }
+        end["edges"] = free
     return ends
 
 
@@ -104,8 +143,14 @@ def describe(end):
                     stack.append(neighbor)
     ends=[positions[node] for node in graph if len(graph[node])==1]
     branches=Counter(len(adjacent) for adjacent in graph.values() if len(adjacent)>2)
-    return {"edge_count":len(end["edges"]),"length_mm":total,"components":components,
-            "terminal_xyz_mm":ends,"branch_degrees":dict(sorted(branches.items()))}
+    result = {"edge_count":len(end["edges"]),"length_mm":total,"components":components,
+              "terminal_xyz_mm":ends,"branch_degrees":dict(sorted(branches.items()))}
+    box = curve_bounds(end["edges"])
+    if box is not None:
+        result["trimmed_curve_bounds_mm"] = box
+    if "all_trim_curves" in end:
+        result["all_trim_curves"] = end["all_trim_curves"]
+    return result
 
 
 def match_terminals(source,native,tolerance):
@@ -125,6 +170,37 @@ def match_terminals(source,native,tolerance):
     return all(assign(i,set()) for i in range(len(source)))
 
 
+def edge_length_diagnostics(source, native, point_tol):
+    """Compare arcs whose endpoints identify one edge in both inventories."""
+    candidates = defaultdict(list)
+    native_uses = Counter()
+    for i, edge in enumerate(source, 1):
+        start, end = edge["points_mm"]
+        for j, other in enumerate(native, 1):
+            a, b = other["points_mm"]
+            gap = min(max(math.dist(start, a), math.dist(end, b)),
+                      max(math.dist(start, b), math.dist(end, a)))
+            if gap <= point_tol:
+                candidates[i].append((j, gap))
+                native_uses[j] += 1
+
+    pairs = []
+    for i, matches in candidates.items():
+        if len(matches) == 1:
+            j, gap = matches[0]
+            if native_uses[j] == 1:
+                step_length = source[i - 1]["length_mm"]
+                native_length = native[j - 1]["length_mm"]
+                pairs.append(dict(step_edge=i, native_edge=j, max_endpoint_gap_mm=gap,
+                                  step_length_mm=step_length, native_length_mm=native_length,
+                                  length_difference_mm=native_length - step_length))
+    paired_step = {p["step_edge"] for p in pairs}
+    paired_native = {p["native_edge"] for p in pairs}
+    return dict(pairs=sorted(pairs, key=lambda p: -abs(p["length_difference_mm"])),
+                unpaired_step_edges=sorted(set(range(1, len(source) + 1)) - paired_step),
+                unpaired_native_edges=sorted(set(range(1, len(native) + 1)) - paired_native))
+
+
 def compare(source,native,length_tol,point_tol):
     a,b=describe(source),describe(native)
     residual=b["length_mm"]-a["length_mm"]
@@ -132,6 +208,7 @@ def compare(source,native,length_tol,point_tol):
     consistent=(a["components"]==b["components"] and a["branch_degrees"]==b["branch_degrees"]
                 and terminals and abs(residual)<=length_tol)
     return {"station_mm":source["station_mm"],"step":a,"native":b,"length_difference_mm":residual,
+            "edge_length_diagnostics":edge_length_diagnostics(source["edges"],native["edges"],point_tol),
             "terminal_correspondence":terminals,"measured_boundaries_match":consistent}
 
 
