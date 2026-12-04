@@ -75,9 +75,18 @@ def free_edges(shape):
         yield free_edge_measurement(trim, vertices)
 
 
-def curve_bounds(edges):
-    boxes = [edge.get("bounding_box_mm") for edge in edges]
-    if boxes and all(box is not None for box in boxes):
+def curve_bounds(edges, *, allow_straight_chords=False):
+    boxes = []
+    for edge in edges:
+        box = edge.get("bounding_box_mm")
+        if box is None:
+            if not allow_straight_chords or edge["length_mm"] != math.dist(*edge["points_mm"]):
+                return None
+            # Older inventories recorded only endpoints and arc length.
+            axes = list(zip(*edge["points_mm"]))
+            box = [min(axis) for axis in axes] + [max(axis) for axis in axes]
+        boxes.append(box)
+    if boxes:
         return ([min(box[i] for box in boxes) for i in range(3)]
                 + [max(box[i] for box in boxes) for i in range(3, 6)])
     return None
@@ -124,27 +133,41 @@ def source_ends(step,axis,stations,band):
 def describe(end):
     graph,positions=defaultdict(list),{}
     total=0.0
-    for edge in end["edges"]:
+    for i, edge in enumerate(end["edges"]):
         a,b=edge["ids"]
-        graph[a].append(b)
-        graph[b].append(a)
+        graph[a].append((b, i))
+        graph[b].append((a, i))
         positions[a],positions[b]=edge["points_mm"]
         total+=edge["length_mm"]
-    pending=set(graph)
+    visited=set()
+    closed=[]
     components=0
-    while pending:
+    for first in graph:
+        if first in visited:
+            continue
         components+=1
-        stack=[pending.pop()]
+        visited.add(first)
+        stack=[first]
+        indices=set()
+        has_terminal=False
         while stack:
             node=stack.pop()
-            for neighbor in graph[node]:
-                if neighbor in pending:
-                    pending.remove(neighbor)
+            if len(graph[node])==1:
+                has_terminal=True
+            for neighbor, i in graph[node]:
+                indices.add(i)
+                if neighbor not in visited:
+                    visited.add(neighbor)
                     stack.append(neighbor)
+        if not has_terminal:
+            edges = [end["edges"][i] for i in indices]
+            closed.append({"bounding_box_mm": curve_bounds(edges, allow_straight_chords=True),
+                           "bounds_error_mm": max(edge.get("bounds_error_mm", 0.0) for edge in edges),
+                           "length_mm": math.fsum(edge["length_mm"] for edge in edges)})
     ends=[positions[node] for node in graph if len(graph[node])==1]
     branches=Counter(len(adjacent) for adjacent in graph.values() if len(adjacent)>2)
     result = {"edge_count":len(end["edges"]),"length_mm":total,"components":components,
-              "terminal_xyz_mm":ends,"branch_degrees":dict(sorted(branches.items()))}
+              "terminal_xyz_mm":ends,"branch_degrees":dict(sorted(branches.items())),"closed_components":closed}
     box = curve_bounds(end["edges"])
     if box is not None:
         result["trimmed_curve_bounds_mm"] = box
@@ -153,10 +176,10 @@ def describe(end):
     return result
 
 
-def match_terminals(source,native,tolerance):
+def match_one_to_one(source,native,correspond):
     if len(source)!=len(native):
         return False
-    candidates=[[j for j,q in enumerate(native) if math.dist(p,q)<=tolerance] for p in source]
+    candidates=[[j for j,q in enumerate(native) if correspond(p,q)] for p in source]
     matched={}
     def assign(i,seen):
         for j in candidates[i]:
@@ -168,6 +191,10 @@ def match_terminals(source,native,tolerance):
                 return True
         return False
     return all(assign(i,set()) for i in range(len(source)))
+
+
+def match_terminals(source,native,tolerance):
+    return match_one_to_one(source,native,lambda p,q: math.dist(p,q)<=tolerance)
 
 
 def edge_length_diagnostics(source, native, point_tol):
@@ -205,11 +232,19 @@ def compare(source,native,length_tol,point_tol):
     a,b=describe(source),describe(native)
     residual=b["length_mm"]-a["length_mm"]
     terminals=match_terminals(a["terminal_xyz_mm"],b["terminal_xyz_mm"],point_tol)
+
+    def same_closed_component(left, right):
+        p, q = left["bounding_box_mm"], right["bounding_box_mm"]
+        uncertainty = left["bounds_error_mm"] + right["bounds_error_mm"]
+        return (p is not None and q is not None and abs(left["length_mm"] - right["length_mm"]) <= length_tol
+                and all(abs(x - y) + uncertainty <= point_tol for x, y in zip(p, q)))
+
+    closed=match_one_to_one(a["closed_components"],b["closed_components"],same_closed_component)
     consistent=(a["components"]==b["components"] and a["branch_degrees"]==b["branch_degrees"]
-                and terminals and abs(residual)<=length_tol)
+                and terminals and closed and abs(residual)<=length_tol)
     return {"station_mm":source["station_mm"],"step":a,"native":b,"length_difference_mm":residual,
             "edge_length_diagnostics":edge_length_diagnostics(source["edges"],native["edges"],point_tol),
-            "terminal_correspondence":terminals,"measured_boundaries_match":consistent}
+            "terminal_correspondence":terminals,"closed_component_correspondence":closed,"measured_boundaries_match":consistent}
 
 
 def run(args):
@@ -226,7 +261,8 @@ def run(args):
     write(args.output/"step-ends.json",{"step_sha256":step_hash,"ends":ends})
     request=args.output/"request.json"
     write(request,{"model":str(args.model.resolve()),"model_sha256":model_hash,"axis":args.axis,
-        "fixed_mm":args.stations_mm[0],"free_mm":args.stations_mm[1],"end_band_mm":args.band_mm})
+        "fixed_mm":args.stations_mm[0],"free_mm":args.stations_mm[1],"end_band_mm":args.band_mm,
+        "bounds_tolerance_mm":args.point_tol_mm/8})
     native=args.output/"native"
     with (args.output/"native.log").open("wb") as log:
         code=subprocess.run(["pwsh","-NoProfile","-File",str(args.tool),"-Action","shell-ends",

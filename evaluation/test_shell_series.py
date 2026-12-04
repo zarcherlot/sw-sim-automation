@@ -12,7 +12,7 @@ import shell_series
 
 
 class ShellSeriesGates(unittest.TestCase):
-    def evaluate(self, stresses, stress_tol=None, thicknesses=(1, 0.5), tip_positions=None):
+    def evaluate(self, stresses, stress_tol=None, thicknesses=(1, 0.5), tip_positions=None, residuals=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             model = root / "source.sldprt"
@@ -29,7 +29,7 @@ class ShellSeriesGates(unittest.TestCase):
                         "evidence":f"level-{index:02d}/shell-result.json",
                         "tip_xyz_m":tip_positions[index-1] if tip_positions else None,
                         "tip_along_gravity_mm":1+0.001*slot,"top_von_MPa":stresses[slot],
-                        "bottom_von_MPa":stresses[slot],"force_residual_ratio":0.001}
+                        "bottom_von_MPa":stresses[slot],"force_residual_ratio":residuals[index-1] if residuals else .001}
             with patch.object(shell_series,"run_level",side_effect=level):
                 status = shell_series.execute(source,root/"series",root/"unused",0)
             summary = json.loads((root/"series/summary.json").read_text(encoding="utf-8"))
@@ -41,6 +41,16 @@ class ShellSeriesGates(unittest.TestCase):
         self.assertEqual([row["mesh_mm"] for row in data["levels"]],[8,5,5])
         self.assertIsNone(data["primary_stress_change_passed"])
         self.assertIsNone(data["levels"][-1]["tip_peak_shift_from_primary_mm"])
+
+    def test_accepted_refinement_pair_supersedes_unbalanced_coarse_mesh(self):
+        code, data = self.evaluate([10, 9, 8], residuals=[.02, .001, .001, .001])
+        self.assertEqual((code, data["status"]), (0, "complete"))
+        self.assertEqual([row["mesh_mm"] for row in data["levels"]], [8, 5, 3, 3])
+
+    def test_each_sensitivity_thickness_must_balance(self):
+        code, data = self.evaluate([10, 9, 8], thicknesses=(1, .5, .25), residuals=[.001, .001, .02, .001])
+        self.assertTrue(data["primary_requested_metrics_passed"])
+        self.assertEqual((code, data["status"]), (3, "numerical_evidence_incomplete"))
 
     def test_sensitivity_peak_distance_uses_final_primary_level_and_millimetres(self):
         positions = [[.5, .09, 0], [.5, 0, 0], [.5, .003, .004], [.5, 0, .012]]

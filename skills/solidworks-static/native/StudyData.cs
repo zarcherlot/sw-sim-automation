@@ -104,6 +104,19 @@ public partial class StaticRunner {
     static bool SameDigest(string a,string b) {
         return a!=null && b!=null && a.Length==64 && a.All(Uri.IsHexDigit) && string.Equals(a,b,StringComparison.OrdinalIgnoreCase);
     }
+    static string BoundStudyCwr(string resultFolder, string model, string studyName, string archive) {
+        Require(!string.IsNullOrWhiteSpace(resultFolder) && Path.IsPathRooted(resultFolder),
+                "The reopened study has no absolute result folder.");
+        string name = Path.GetFileNameWithoutExtension(model) + "-" + studyName + ".CWR";
+        Require(string.Equals(Path.GetFileName(archive), name, StringComparison.OrdinalIgnoreCase),
+                "The recorded CWR does not belong to the reopened model and study. Expected " + name);
+        return Path.GetFullPath(Path.Combine(resultFolder, name));
+    }
+    static void VerifyStudyCwr(string active, string archive, string digest) {
+        Require(SameDigest(Hash(active), digest), "The reopened study points to a different result database.");
+        if (!string.Equals(active, Path.GetFullPath(archive), StringComparison.OrdinalIgnoreCase))
+            Require(SameDigest(Hash(archive), digest), "The archived result database differs from the reopened study.");
+    }
     static Dictionary<string,object> ReadPinned(string path,string expected) {
         using (var f=File.OpenRead(path))
         using (var h=SHA256.Create()) {

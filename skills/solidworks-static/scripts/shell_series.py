@@ -151,8 +151,10 @@ def execute(spec_path, root, tool, wait_seconds):
                 break
         primary_level = levels[-1]
         common_size = primary_level["mesh_mm"]
+        good = summary["primary_requested_metrics_passed"]
         for thickness in thicknesses[1:]:
             row = run_level(tool, root, base, thickness, common_size, len(levels)+1, wait_seconds)
+            good = good and row["force_residual_ratio"] <= balance_tol
             row["mesh_evidence"] = "common mesh setting, single level for this thickness"
             row["primary_level_evidence"] = primary_level["evidence"]
             primary_xyz = primary_level.get("tip_xyz_m")
@@ -162,7 +164,6 @@ def execute(spec_path, root, tool, wait_seconds):
                 row["tip_peak_shift_from_primary_mm"] = 1000 * math.dist(primary_xyz, current_xyz)
             levels.append(row)
             write_json(root / "summary.json", summary)
-        good = summary["primary_requested_metrics_passed"] and all(row["force_residual_ratio"] <= balance_tol for row in levels)
         summary["status"] = "complete" if good else "numerical_evidence_incomplete"
         return 0 if good else 3
     except Exception as error:

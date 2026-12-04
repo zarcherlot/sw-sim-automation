@@ -266,14 +266,16 @@ public partial class StaticRunner {
             var study=manager.GetStudy(0);
             Require(study.Mesh.NodeCount==level.nodes && study.Mesh.ElementCount==level.elements && study.Mesh.Quality==level.mesh_quality,
                     "Reopened shell mesh differs.");
-            string activeCwr=Path.Combine(study.StaticStudyOptions.ResultFolder,Path.GetFileName(level.cwr));
-            Require(SameDigest(Hash(activeCwr),level.cwr_sha256),"Reopened shell study selects a different CWR.");
+            string activeCwr=BoundStudyCwr(study.StaticStudyOptions.ResultFolder,level.model,study.Name,level.cwr);
+            VerifyStudyCwr(activeCwr,level.cwr,level.cwr_sha256);
             var body=OneSheet(doc);
             var bindings=ResolveBendingBindings(body,request);
             var definition=ReadBendingDefinition(study,GlobalXY(doc),body,request,bindings,directory);
             var previous=ReadPinned(Path.Combine(directory,"definition.json"),level.definition_sha256);
             Require(SameJson(Json.DeserializeObject(Json.Serialize(definition)),previous),"Shell definition or geometry differs on reopen.");
-            return ReadBendingFields(study,body,request,bindings);
+            var fields=ReadBendingFields(study,body,request,bindings);
+            VerifyStudyCwr(activeCwr,level.cwr,level.cwr_sha256);
+            return fields;
         } finally {if(owned) sw.CloseDoc(doc.GetTitle());}
     }
 

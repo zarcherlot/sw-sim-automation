@@ -92,6 +92,9 @@ def point_comparison(observation, reference):
         issue("observation.value", "numerical_evidence_insufficient")
     if not specified_text(reference.get("source")):
         issue("reference.source", "missing_reference_source")
+    value_kind = reference.get("value_kind", "point")
+    if value_kind != "point":
+        issue("reference.value_kind", "not_point_reference", expected=value_kind)
     if not finite(reference.get("value")):
         issue("reference.value", "missing_or_invalid_target", expected=reference.get("value"))
 

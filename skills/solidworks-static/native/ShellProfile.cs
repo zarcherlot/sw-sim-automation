@@ -37,8 +37,8 @@ public partial class StaticRunner {
         string requestPath = Path.Combine(directory, "request.json");
         string model = Path.Combine(directory, Path.GetFileName(key.model));
         string cwr = Path.Combine(directory, Path.GetFileName(key.cwr));
-        Require(SameDigest(Hash(requestPath), key.request_sha256) && SameDigest(Hash(model), key.model_sha256)
-                && SameDigest(Hash(cwr), key.cwr_sha256), "Shell request, model or CWR fingerprint differs.");
+        Require(SameDigest(Hash(requestPath), key.request_sha256) && SameDigest(Hash(model), key.model_sha256),
+                "Shell request or model fingerprint differs.");
         var request = Json.Deserialize<ShellRequest>(File.ReadAllText(requestPath));
         int axis = Axis(request.axis);
         double g = Norm(request.gravity_m_s2);
@@ -63,11 +63,8 @@ public partial class StaticRunner {
                     && study.ConfigurationName == doc.ConfigurationManager.ActiveConfiguration.Name
                     && study.Mesh.NodeCount == key.nodes && study.Mesh.ElementCount == key.elements,
                     "Reopened shell study, configuration or mesh differs.");
-            string folder = study.StaticStudyOptions.ResultFolder;
-            Require(!string.IsNullOrWhiteSpace(folder), "The reopened study has no result folder.");
-            string activeCwr = Path.Combine(folder, Path.GetFileName(cwr));
-            Require(File.Exists(activeCwr) && SameDigest(Hash(activeCwr), key.cwr_sha256),
-                    "Reopened shell study selects a different CWR.");
+            string activeCwr = BoundStudyCwr(study.StaticStudyOptions.ResultFolder, model, study.Name, cwr);
+            VerifyStudyCwr(activeCwr, cwr, key.cwr_sha256);
             var body=OneSheet(doc);
             var edges=EndEdges(body,axis,request.free_mm,request.end_band_mm);
             bool plane=PrismaticAxis(body,axis) && IsPlanarFreeEnd(body,axis,request.free_mm,request.end_band_mm);
@@ -107,9 +104,9 @@ public partial class StaticRunner {
                     "Free-end displacement differs from the archived solve.");
             double x,y,z;
             Check(study.Mesh.GetNodeLocation(peakNode,out x,out y,out z), "Locate global URES peak");
+            VerifyStudyCwr(activeCwr, cwr, key.cwr_sha256);
             Require(SameDigest(Hash(requestPath), key.request_sha256) && SameDigest(Hash(path), recordHash)
-                    && SameDigest(Hash(model), key.model_sha256) && SameDigest(Hash(cwr), key.cwr_sha256),
-                    "The archived shell evidence changed during readback.");
+                    && SameDigest(Hash(model), key.model_sha256), "The archived shell evidence changed during readback.");
             var globalPeak=new SavedMaximum {node=peakNode,value=peak,xyz_m=new[]{x,y,z}};
             var summary = new {record_sha256=recordHash, cwr_sha256=key.cwr_sha256, model_sha256=key.model_sha256,
                 study=study.Name, configuration=study.ConfigurationName, static_step=1,

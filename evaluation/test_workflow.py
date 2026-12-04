@@ -552,5 +552,164 @@ class Workflow(unittest.TestCase):
         self.assertEqual([issue["reason"] for issue in decision["issues"]], ["numerical_evidence_insufficient"])
 
 
+    def write_saved_manifest(self):
+        files = [dict(path=file.relative_to(self.run).as_posix(), length=file.stat().st_size, sha256=sha(file))
+                 for file in sorted(self.run.rglob("*")) if file.is_file()]
+        write(self.seal, dict(schema="saved-static-study/1", files=files))
+
+    def saved_submission(self):
+        self.run = self.run / "saved study"
+        self.run.mkdir()
+        identity = dict(configuration="Profile", study="组合载荷")
+        request = self.work / "saved-request.json"
+        write(request, dict(model=str(self.model), model_sha256=sha(self.model), mesh_scale=.8, **identity))
+        shutil.copyfile(request, self.run / "request.json")
+        inputs = self.inputs | {"request": dict(path=str(request), sha256=sha(request))}
+        write(self.case, dict(schema_version=1, inputs=inputs, expected=dict(metric="ures_max_mm")))
+        peak = dict(node=11, value=.375, xyz_m=[0, .2, .1])
+        measured = dict(nodes=27, elements=8, ures_max_mm=peak,
+                        von_nodal_max_MPa=dict(node=9, value=3.25, xyz_m=[0, .1, .2]))
+        for name in ("live.json", "reopened.json"):
+            write(self.run / name, measured)
+        write(self.run / "mesh.json", dict(code=0, nodes=27, elements=8, scale=.8, failed=False))
+        write(self.run / "solver.json", dict(code=0))
+        (self.run / "work.sldprt").write_bytes(b"synthetic working part")
+        (self.run / "work.CWR").write_bytes(b"synthetic solved results")
+        write(self.run / "rerun.json", dict(**identity, source_sha256=sha(self.model), model="work.sldprt",
+                                           cwr="work.CWR", step=1, component_frame="model_global", reopen_matched=True,
+                                           reopened=measured, mesh_convergence="not_assessed_by_single_run"))
+        model_type = "swsMaterialModelTypeLinearElasticIsotropic"
+        material = dict(body="Body", model_type=model_type, young_pa=2e9, poisson=.25, density_kg_m3=1100)
+        native_material = dict(body="Body", model_type=model_type,
+                               properties_SI={key: dict(value=value, temperature_curve=False) for key, value in
+                                              (("EX", 2e9), ("NUXY", .25), ("DENS", 1100))})
+        options = dict(soft_springs=False, inertial_relief=False, thermal_results=0, flow_pressure=0)
+        load_face = dict(kind="face", feature="Loaded wall", surface="plane", area_m2=.02,
+                         box_m=[0, 0, .2, .1, .2, .2], normal=[0, 0, 1])
+        support_face = dict(kind="face", feature="Base", surface="cylinder", area_m2=.01,
+                            box_m=[0, 0, 0, .1, .1, .02])
+        force = dict(force_type="swsForceTypeNormal", unit="swsForceUnitNOrNm", normal_force_or_torque=240,
+                     components_enabled=[False]*3, components=[0]*3, moments_enabled=[False]*3, moments=[0]*3,
+                     nonuniform=False)
+        spring = dict(unit="swsUnitSI", stiffness_type="swsStiffnessTypeTotal",
+                      normal_stiffness=18000, shear_stiffness=24000)
+        direction = [0, 0, -1]
+        write(self.run / "definition.json", dict(
+            **identity, **options, large_displacement=False, contact_sets=0, component_contacts=0,
+            materials=[native_material], boundaries=[
+                dict(name="Loading", state_raw=0, direction_raw=direction, reference=None,
+                     selected=[dict(load_face, persist_ref=[11, 24])], parameters=dict(kind="force", **force)),
+                dict(name="Support", state_raw=0, direction_raw=None, reference=None,
+                     selected=[dict(support_face, normal=None, persist_ref=[12, 24])],
+                     parameters=dict(kind="elastic_support", **spring)),
+            ],
+        ))
+        self.write_saved_manifest()
+        return dict(
+            schema_version=1,
+            model=dict(sha256=sha(self.model), representation="solid", **identity),
+            load_case=dict(
+                analysis_type="linear_static", result_step=1, material=[material], connections=[], options=options,
+                loads=[dict(kind="force", state_raw=0, direction_raw=direction, selected=[load_face], parameters=force)],
+                restraints=[dict(kind="elastic_support", state_raw=0, selected=[support_face], parameters=spring)],
+            ),
+            metric=dict(quantity="displacement", component="URES", aggregation="max", sampling="nodal",
+                        unit="m", frame="model_global", region=dict(kind="whole_model"),
+                        surface="not_applicable", value_mode="magnitude"),
+            value=.000375, source="Independent synthetic results",
+            tolerance=dict(unit="m", absolute=.00005, relative=0, source="Approved software replay tolerance"),
+        )
+
+    def test_saved_study_grades_verified_displacement_and_stress(self):
+        reference = self.saved_submission()
+        result = self.score_reference(reference)
+        self.assertEqual((result["native_replay"], result["compliance"]), ("passed", "met"))
+        self.assertEqual(result["numerical_scope"], "native_replay")
+        self.assertEqual(result["measurement"], dict(field="ures_max_mm", node=11, xyz_m=[0, .2, .1]))
+        self.assertEqual(result["comparison"]["value"], reference["value"])
+        self.assertEqual(result["evidence_refs"]["cwr"]["sha256"], sha(self.run / "work.CWR"))
+        self.assertEqual(self.grade()["compliance"], "not_requested")
+        unmet = self.score_reference(dict(reference, value=.0006), code=3)
+        self.assertEqual((unmet["native_replay"], unmet["compliance"]), ("passed", "unmet"))
+
+        case = read(self.case)
+        case["expected"]["metric"] = "von_nodal_max_MPa"
+        write(self.case, case)
+        reference.update(
+            metric=dict(reference["metric"], quantity="stress", component="VON", unit="Pa",
+                        extraction="ICWResults.GetMinMaxStress"),
+            value=3_250_000,
+            tolerance=dict(reference["tolerance"], unit="Pa", absolute=100),
+        )
+        stress = self.score_reference(reference)
+        self.assertEqual((stress["measurement"]["node"], stress["observation"]["metric"]["unit"]), (9, "MPa"))
+        self.assertEqual(stress["comparison"]["value"], 3_250_000)
+
+    def test_saved_study_reference_requires_complete_matching_scope_and_point(self):
+        reference = self.saved_submission()
+        mismatched = copy.deepcopy(reference)
+        mismatched["load_case"]["restraints"][0]["parameters"]["normal_stiffness"] *= 2
+        decision = self.score_reference(mismatched, code=4)
+        self.assertEqual((decision["native_replay"], decision["comparison"]), ("passed", None))
+        self.assertEqual([(i["field"], i["reason"]) for i in decision["issues"]], [
+            ("load_case.restraints[0].parameters.normal_stiffness", "scope_mismatch"),
+        ])
+
+        # Even a numeric endpoint with a matching scope does not become a point result.
+        decision = self.score_reference(dict(reference, value_kind="display_range"), code=4)
+        self.assertIsNone(decision["comparison"])
+        self.assertEqual([i["reason"] for i in decision["issues"]], ["not_point_reference"])
+
+        definition_path = self.run / "definition.json"
+        definition = read(definition_path)
+        definition["boundaries"][0]["parameters"].pop("components")
+        definition["boundaries"].append(dict(type_code=32, parameters=dict(kind="native_definition_not_expanded")))
+        write(definition_path, definition)
+        self.write_saved_manifest()
+        decision = self.score_reference(reference, code=4)
+        self.assertEqual((decision["native_replay"], decision["comparison"]), ("passed", None))
+        self.assertEqual({(i["field"], i["reason"]) for i in decision["issues"]}, {
+            ("load_case.loads[0].parameters.components", "missing_observation"),
+            ("load_case.unexpanded_boundaries", "missing_reference"),
+        })
+        self.assertIsNone(decision["observation"]["load_case"]["loads"][0]["parameters"]["components"])
+
+    def test_saved_study_checks_current_cwr_before_opening_reference(self):
+        self.saved_submission()
+        reference_path = self.work / "unavailable-reference.json"
+        extra = ["--reference", reference_path, "--reference-sha256", "8"*64]
+        cwr = self.run / "work.CWR"
+        mesh = self.run / "mesh.json"
+        write(mesh, dict(read(mesh), mesh_only_cwr_sha256=sha(cwr)))
+        self.write_saved_manifest()
+        stale = self.grade(code=2, extra=extra)
+        self.assertIn("CWR did not change after meshing", stale["error"])
+        self.assertNotIn(reference_path.name, stale["error"])
+        cwr.write_bytes(b"post-seal modification")
+        failed = self.grade(code=2, extra=extra)
+        self.assertFalse(failed["ok"])
+        self.assertIn(cwr.name, failed["error"])
+        self.assertNotIn(reference_path.name, failed["error"])
+
+    def test_saved_grade_binds_approved_inputs_and_case_type(self):
+        reference = self.saved_submission()
+        case = read(self.case)
+        case["kind"] = "shell_bending"
+        write(self.case, case)
+        self.assertIn("shell bending seal", self.score_reference(reference, code=2)["error"])
+
+        del case["kind"]
+        case["inputs"]["model"]["sha256"] = "8" * 64
+        write(self.case, case)
+        self.assertIn("approved model digest", self.grade(code=2)["error"])
+
+        case["inputs"]["model"]["sha256"] = sha(self.model)
+        original = Path(case["inputs"]["request"]["path"])
+        write(original, dict(read(original), mesh_scale=.5))
+        case["inputs"]["request"]["sha256"] = sha(original)
+        write(self.case, case)
+        self.assertIn("Approved rerun request differs", self.grade(code=2)["error"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

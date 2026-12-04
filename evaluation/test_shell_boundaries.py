@@ -28,6 +28,45 @@ def chain(points):
 
 
 class EndBoundaryChecks(unittest.TestCase):
+    def test_closed_component_keeps_location_across_reversal_and_subdivision(self):
+        def polygon(points):
+            edges = []
+            for a, b in zip(points, points[1:] + points[:1]):
+                p, q = [0, *a], [0, *b]
+                edges.append(dict(ids=[a, b], points_mm=[p, q], length_mm=math.dist(p, q)))
+            return dict(station_mm=0, edges=edges)
+
+        square = polygon([(0, 0), (1, 0), (1, 1), (0, 1)])
+        split = polygon([(1, 1), (1, 0), (.5, 0), (0, 0), (0, 1)])
+        moved = polygon([(100, 0), (101, 0), (101, 1), (100, 1)])
+        self.assertTrue(compare(square, split, .001, .001)["measured_boundaries_match"])
+        for end in (square, moved):
+            end["edges"].extend(chain([5, 6])["edges"])
+        result = compare(square, moved, .001, .001)
+        self.assertTrue(result["terminal_correspondence"])
+        self.assertEqual(result["length_difference_mm"], 0)
+        self.assertFalse(result["closed_component_correspondence"])
+        self.assertFalse(result["measured_boundaries_match"])
+
+    def test_periodic_edges_match_by_trimmed_extents_and_require_distinct_partners(self):
+        def rings(centers, *, angle=0):
+            edges = []
+            for i, y in enumerate(centers):
+                seam = [0, y + math.cos(angle), math.sin(angle)]
+                edges.append(dict(ids=[i, i], points_mm=[seam, seam], length_mm=2*math.pi,
+                                  bounding_box_mm=[0, y-1, -1, 0, y+1, 1]))
+            return dict(station_mm=0, edges=edges)
+
+        source = rings([0, 3, 9])
+        native = rings([9, 0, 3], angle=math.pi/2)
+        self.assertTrue(compare(source, native, .001, .001)["measured_boundaries_match"])
+        self.assertFalse(compare(source, rings([0, 0, 9]), .001, .001)["measured_boundaries_match"])
+        native["edges"][0]["bounds_error_mm"] = .002
+        self.assertFalse(compare(source, native, .001, .001)["measured_boundaries_match"])
+        native["edges"][0]["bounds_error_mm"] = 0
+        del native["edges"][0]["bounding_box_mm"]
+        self.assertFalse(compare(source, native, .001, .001)["measured_boundaries_match"])
+
     def test_shared_end_trim_extends_envelope_without_becoming_a_free_edge(self):
         join, crown, tip = [gp_Pnt(0, y, z) for y, z in [(-1, 0), (0, 1), (1, 0)]]
         shared = BRepBuilderAPI_MakeEdge(GC_MakeArcOfCircle(join, crown, tip).Value()).Edge()

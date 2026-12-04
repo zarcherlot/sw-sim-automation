@@ -114,8 +114,7 @@ public partial class StaticRunner {
         string folder = Path.GetDirectoryName(recordPath);
         string model = Path.Combine(folder, Path.GetFileName(record.model));
         string cwr = Path.Combine(folder, Path.GetFileName(record.cwr));
-        Require(File.Exists(model) && File.Exists(cwr) && SameDigest(Hash(model), record.model_sha256)
-                && SameDigest(Hash(cwr), record.cwr_sha256), "Level model or CWR differs from the recorded fingerprint.");
+        Require(SameDigest(Hash(model), record.model_sha256), "Level model differs from the recorded fingerprint.");
         Require(sw.GetOpenDocumentByName(model) == null, "The level model is already open. Close its work copy before readback.");
         string previousTitle = sw.IActiveDoc2 == null ? null : sw.IActiveDoc2.GetTitle();
         bool owned;
@@ -123,15 +122,13 @@ public partial class StaticRunner {
         try {
             Require(owned, "A saved, unopened level model is required for independent readback.");
             var study = SelectSavedStudy(doc, record.study, null);
-            string resultFolder = study.StaticStudyOptions.ResultFolder;
-            Require(!string.IsNullOrWhiteSpace(resultFolder), "The reopened study has no bound result folder.");
-            string loadedCwr = Path.Combine(resultFolder, Path.GetFileName(cwr));
-            Require(File.Exists(loadedCwr) && SameDigest(Hash(loadedCwr), record.cwr_sha256),
-                    "The reopened study points to a different result database.");
+            string loadedCwr = BoundStudyCwr(study.StaticStudyOptions.ResultFolder, model, study.Name, cwr);
+            VerifyStudyCwr(loadedCwr, cwr, record.cwr_sha256);
             var reading = ReadSavedResults(study);
             Require(reading.nodes == record.nodes && reading.elements == record.elements, "Reopened mesh counts differ from the level.");
-            Require(SameDigest(Hash(recordPath), levelHash) && SameDigest(Hash(model), record.model_sha256)
-                    && SameDigest(Hash(cwr), record.cwr_sha256), "Source files changed during level readback.");
+            VerifyStudyCwr(loadedCwr, cwr, record.cwr_sha256);
+            Require(SameDigest(Hash(recordPath), levelHash) && SameDigest(Hash(model), record.model_sha256),
+                    "Source files changed during level readback.");
             var result = new {
                 level_sha256 = levelHash, model_sha256 = record.model_sha256, cwr_sha256 = record.cwr_sha256,
                 model = model, cwr = cwr, active_result_cwr = loadedCwr, study = study.Name,

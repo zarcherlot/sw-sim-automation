@@ -23,6 +23,7 @@ public partial class StaticRunner {
         int errors=0, warnings=0;
         var doc=(IModelDoc2)sw.GetOpenDocumentByName(path);
         owned = doc == null;
+        Require(owned || !readOnly, "Readback requires an unopened saved part. Close the document before retrying: " + path);
         if (owned) doc=sw.OpenDoc6(path,1,readOnly ? 3 : 1,"",ref errors,ref warnings);
         Require(doc!=null, "Open part failed " + errors);
         string openedPath=doc.GetPathName();
@@ -244,10 +245,11 @@ public partial class StaticRunner {
     }
 
     static void Inspect(string file,string directory) {
+        string digest=Hash(file);
         bool owned; var doc=OpenPart(file,true,out owned);
         try {
             var bodies=Bodies(doc); var sm=sim.ActiveDoc.StudyManager;
-            var result=new {model=Path.GetFullPath(file),sha256=Hash(file),configuration=doc.ConfigurationManager.ActiveConfiguration.Name,
+            var result=new {model=Path.GetFullPath(file),sha256=digest,configuration=doc.ConfigurationManager.ActiveConfiguration.Name,
                 configurations=((Array)doc.GetConfigurationNames()).Cast<string>().ToArray(),
                 studies=Enumerable.Range(0,sm.StudyCount).Select(i=>sm.GetStudy(i).Name).ToArray(),
                 study_inventory=Enumerable.Range(0,sm.StudyCount).Select(i=>{
@@ -257,6 +259,7 @@ public partial class StaticRunner {
                 bodies=bodies.Select(b=>new{volume_m3=Numbers(b.GetMassProperties(1))[3],box_m=Numbers(b.GetBodyBox()),
                     extents_m=Enumerable.Range(0,6).Select(i=>ExtremeCoordinate(b,i%3,i<3?-1:1)).ToArray(),
                     faces=Faces(b).Select(InspectFace).ToArray()}).ToArray()};
+            Require(SameDigest(Hash(file),digest),"The saved part changed during inspection.");
             Write(Path.Combine(directory,"inspection.json"),result); Console.WriteLine(Json.Serialize(result));
         } finally { if(owned) sw.CloseDoc(doc.GetTitle()); }
     }

@@ -5,6 +5,7 @@ import json
 import math
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 
@@ -12,6 +13,20 @@ if __package__:
     from .reference_comparison import point_comparison
 else:
     from reference_comparison import point_comparison
+
+
+SAVED_STUDY_SCHEMA = "saved-static-study/1"
+SAVED_METRICS = {
+    "ures_max_mm": ("displacement", "URES", "mm"),
+    "von_nodal_max_MPa": ("stress", "VON", "MPa"),
+}
+SAVED_BOUNDARY_PARAMETERS = {
+    "force": ("force_type", "unit", "normal_force_or_torque", "components_enabled", "components",
+              "moments_enabled", "moments", "nonuniform"),
+    "restraint": ("restraint_type", "unit_code", "coordinate_type", "translation_enabled", "translation",
+                  "rotation_enabled", "rotation"),
+    "elastic_support": ("unit", "stiffness_type", "normal_stiffness", "shear_stiffness"),
+}
 
 
 class EvidenceError(ValueError):
@@ -259,8 +274,9 @@ def check_submission(seal, legacy, exp, last, change, passed):
     return value
 
 
-def verify_submission(args, case):
-    seal = read_json(args.seal, args.seal_sha256)
+def verify_submission(args, case, *, seal=None):
+    if seal is None:
+        seal = read_json(args.seal, args.seal_sha256)
     require(case["schema_version"] == 1, "Unsupported grading case")
     exp = case["expected"]
     inputs = case["inputs"]
@@ -342,6 +358,140 @@ def verified_observation(case, verified):
                     surface="not_applicable", value_mode=exp["value_mode"], unit=exp["unit"]),
         numerically_valid=verified["numerically_valid"], value=verified["value_mm"],
     )
+
+
+def saved_face(selection):
+    if not isinstance(selection, dict) or selection.get("kind") != "face":
+        return None
+    face = {key: selection.get(key) for key in ("kind", "feature", "surface", "area_m2", "box_m")}
+    if face["surface"] == "plane":
+        face["normal"] = selection.get("normal")
+    return face
+
+
+def saved_material(body):
+    if not isinstance(body, dict) or body.get("model_type") != "swsMaterialModelTypeLinearElasticIsotropic":
+        return None
+    material = dict(body=body.get("body"), model_type=body["model_type"])
+    properties = body.get("properties_SI") or {}
+    for field, key in (("young_pa", "EX"), ("poisson", "NUXY"), ("density_kg_m3", "DENS")):
+        prop = properties.get(key) or {}
+        material[field] = prop.get("value") if prop.get("temperature_curve") is False else None
+    return material
+
+
+def saved_load_case(definition, step):
+    materials = definition.get("materials") or []
+    boundaries = definition.get("boundaries")
+    contact_counts = tuple(definition.get(key) for key in ("contact_sets", "component_contacts"))
+    options = {key: definition.get(key) for key in ("soft_springs", "inertial_relief")}
+    # The readback has option codes for imported loads. A nonzero code needs the underlying field.
+    for key in ("thermal_results", "flow_pressure"):
+        options[key] = 0 if definition.get(key) == 0 else None
+    scope = dict(analysis_type="linear_static" if definition.get("large_displacement") is False else None,
+                 result_step=step, material=[saved_material(body) for body in materials] or None,
+                 connections=[] if contact_counts == (0, 0) else None, options=options,
+                 loads=None, restraints=None)
+    if boundaries is None:
+        return scope
+
+    scope.update(loads=[], restraints=[])
+    unexpanded = []
+    for item in boundaries:
+        raw = item.get("parameters") or {}
+        kind = raw.get("kind")
+        if kind not in SAVED_BOUNDARY_PARAMETERS:
+            unexpanded.append(dict(native_type=item.get("type_code"), definition=None))
+            continue
+        parameters = {key: raw.get(key) for key in SAVED_BOUNDARY_PARAMETERS[kind]}
+        boundary = dict(kind=kind, state_raw=item.get("state_raw"), parameters=parameters,
+                        selected=[saved_face(face) for face in item.get("selected") or []] or None)
+        if "reference" not in item or item["reference"] is not None:
+            boundary["reference"] = saved_face(item.get("reference"))
+        if kind == "force" or "direction_raw" not in item or item["direction_raw"] is not None:
+            boundary["direction_raw"] = item.get("direction_raw")
+        if kind == "force" and parameters["nonuniform"] is not False:
+            boundary["distribution"] = None
+        scope["loads" if kind == "force" else "restraints"].append(boundary)
+    if unexpanded:
+        scope["unexpanded_boundaries"] = unexpanded
+    return scope
+
+
+def verify_saved_submission(args, seal, case):
+    require(type(case["schema_version"]) is int and case["schema_version"] == 1, "Unsupported saved-study grading case")
+    require(case.get("criterion") is None and not getattr(args, "criterion", None),
+            "Use --reference for saved-study grading")
+    metric_key = case["expected"]["metric"]
+    require(metric_key in SAVED_METRICS, f"Unsupported saved-study metric: {metric_key}")
+    inputs = case["inputs"]
+    require(set(inputs) == {"model", "request"}, "Approve the saved study's source model and original request")
+    model = Path(inputs["model"]["path"]).resolve()
+    model_hash = inputs["model"]["sha256"].lower()
+    request_path = Path(inputs["request"]["path"]).resolve()
+    request = read_json(request_path, inputs["request"]["sha256"])
+    require(Path(request["model"]).resolve() == model, "Saved-study request uses a different source model")
+
+    root = args.run_dir.resolve()
+    runner = Path(__file__).resolve().parents[1] / "skills/solidworks-static/scripts/sw-static.ps1"
+    verified = subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(runner), "-Action", "verify",
+         "-InputFile", str(args.seal.resolve()), "-RunDirectory", str(root), "-InputsFile", str(request_path),
+         "-ExpectedSha256", args.seal_sha256],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    require(verified.returncode == 0,
+            verified.stderr.strip() or verified.stdout.strip() or "Saved-study verification failed")
+    verification = json.loads(verified.stdout)
+    require(verification["ok"] is True and verification["source_sha256"].lower() == model_hash,
+            "Saved-study verification or approved model digest differs")
+
+    files = {row["path"]: row for row in seal["files"]}
+    require(files["request.json"]["sha256"].lower() == inputs["request"]["sha256"].lower(),
+            "Sealed request differs from the approved inputs")
+
+    def record(name):
+        return read_json(local(root, name), files[name]["sha256"])
+
+    summary, definition, reopened, mesh = (record(name) for name in
+                                          ("rerun.json", "definition.json", "reopened.json", "mesh.json"))
+    cwr = files[summary["cwr"]]
+    require(cwr["length"] > 0 and files[summary["model"]]["length"] > 0 and mesh.get("failed") is not True,
+            "Empty native artifact or failed mesh")
+    step, frame = summary.get("step"), summary.get("component_frame")
+    require(step is None or type(step) is int and step == 1, "Unsupported saved-study result step")
+    require(frame in (None, "model_global"), "Unsupported saved-study result frame")
+    if mesh.get("mesh_only_cwr_sha256") is not None:
+        require(mesh["mesh_only_cwr_sha256"].lower() != cwr["sha256"].lower(), "CWR did not change after meshing")
+    if mesh.get("scale") is not None:
+        close(mesh["scale"], request.get("mesh_scale", 1), "saved mesh scale")
+
+    peak = reopened[metric_key]
+    value = number(peak["value"], metric_key)
+    require(value >= 0 and type(peak["node"]) is int and peak["node"] > 0, "Invalid saved maximum")
+    quantity, component, unit = SAVED_METRICS[metric_key]
+    metric = dict(quantity=quantity, component=component, unit=unit, frame=frame,
+                  aggregation="max", sampling="nodal", region=dict(kind="whole_model"),
+                  surface="not_applicable", value_mode="magnitude")
+    if quantity == "stress":
+        metric["extraction"] = "ICWResults.GetMinMaxStress"
+    observation = dict(
+        model=dict(sha256=model_hash, configuration=summary["configuration"], study=summary["study"],
+                   representation="solid"),
+        load_case=saved_load_case(definition, step), metric=metric,
+        numerically_valid=True, value=value,
+    )
+    result = dict(
+        ok=True, evidence_verified=True, native_replay="passed", numerically_valid=True, numerical_scope="native_replay",
+        mesh_convergence=summary.get("mesh_convergence"), engineering_requirement="not_specified",
+        measurement=dict(field=metric_key, node=peak["node"], xyz_m=peak["xyz_m"]),
+        solver_listing=verification["solver_listing"], support_reopen_matched=verification["support_reopen_matched"],
+        evidence_refs=dict(request=files["request.json"], definition=files["definition.json"],
+                           reopened=files["reopened.json"], summary=files["rerun.json"],
+                           mesh=files["mesh.json"], cwr=cwr),
+        seal_sha256=args.seal_sha256.lower(), case_sha256=args.case_sha256.lower(),
+    )
+    return result, observation
 
 
 def shell_region(actual, rule, *, straight=False):
@@ -530,10 +680,15 @@ def grade(args):
                 "The independent reference cannot be an approved solve input")
     if case.get("kind") == "shell_bending":
         require(reference, "Shell bending grading requires an independent --reference")
-        seal = read_json(args.seal, args.seal_sha256)
+    seal = read_json(args.seal, args.seal_sha256)
+    saved_study = seal.get("schema") == SAVED_STUDY_SCHEMA
+    if saved_study:
+        require(case.get("kind") != "shell_bending", "A shell bending case requires a shell bending seal")
+        out, observation = verify_saved_submission(args, seal, case)
+    elif case.get("kind") == "shell_bending":
         out, observation = verify_shell_submission(args, seal, case)
     else:
-        out = verify_submission(args, case)
+        out = verify_submission(args, case, seal=seal)
         if reference:
             observation = verified_observation(case, out)
     if reference:
@@ -542,6 +697,9 @@ def grade(args):
                 "Unsupported independent reference version")
         return dict(out, evidence_verified=True, reference_sha256=args.reference_sha256.lower(),
                     **point_comparison(observation, frozen))
+
+    if saved_study:
+        return dict(out, compliance="not_requested", within_reference=None, observation=observation)
 
     require(out["numerically_valid"], "Independent numerical gates did not pass")
     exp, inputs = case["expected"], case["inputs"]
