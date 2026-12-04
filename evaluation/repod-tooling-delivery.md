@@ -54,4 +54,4 @@ python -B -m unittest discover -s evaluation -v
 ## 仍待验证的边界
 
 - RepOD 原图中的步号、应力和挠度可作为待配对读数保留。原图的模型长短版本、加载与支承、壁厚、折返层连接、应力平均口径和精度容差仍有缺项。三件扫描几何与四件自重工况的历史结果各有其适用口径。理想全长梁导入误连造成 26.39% 位移差，说明核对模型拓扑是使用求解结果的前提。四件 1.0 mm 假定壳厚的自重位移网格与反力证据有效，热点应力和 0.5 mm 厚度仍需各自的收敛证据。全套七件在本次仓库版本上的统一重算尚待单独验证。[原工况对照及导入诊断](../../repod-thin-walled-beams/精度评估与工具架构简报.md)
-- `grade.py --reference` 的原生记录适配范围是单实体固定面重力工况的位移测量。壳、多载荷步或应力真值评分还需能绑定相应定义和数值门禁的封存记录。OUT/CWR 核验覆盖英文 SI 单静力工况，壳面应力采用 CWR 的分侧字段。截面几何配对限于已对齐的横向坐标和抽样站位。等截面曲面重建限定于关于全局 XY 平面对称、沿 Z 拉伸且截线仅含直线和圆弧的工件。[壳建模条件](../skills/solidworks-static/references/shell-gravity.md) · [几何适用范围](../skills/solidworks-static/references/step-sections.md)
+- `grade.py --reference` 支持单实体固定面重力工况的位移测量，以及已保存实体静力研究的全模型最大合位移和最大节点 von Mises 应力。参考点值须与封存模型、工况和取值口径配对。其他载荷步、测区或应力口径需要绑定相应定义与数值门禁的封存记录。OUT/CWR 核验覆盖英文 SI 单静力工况，壳面应力采用 CWR 的分侧字段。截面几何配对限于已对齐的横向坐标和抽样站位。等截面曲面重建限定于关于全局 XY 平面对称、沿 Z 拉伸且截线仅含直线和圆弧的工件。[壳建模条件](../skills/solidworks-static/references/shell-gravity.md) · [几何适用范围](../skills/solidworks-static/references/step-sections.md)
