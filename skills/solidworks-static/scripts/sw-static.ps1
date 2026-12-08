@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('inspect','solve','rerun','prepare-face-force','read-solid-fields','read-contact-pair','export-solid-mesh','import-step','read-level','verify-nonlinear-block','shell-gravity','shell-bending','shell-ends','rebuild-prism','plan','check','seal','verify')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('inspect','solve','rerun','rerun-shell','prepare-face-force','read-solid-fields','read-contact-pair','export-solid-mesh','import-step','read-level','verify-nonlinear-block','probe-advanced','inventory-advanced','export-modal-mesh','modal-assembly','shell-gravity','shell-bending','shell-ends','rebuild-prism','plan','check','seal','verify','export-shell-buckling-mesh','reopen-shell-buckling-mesh','read-thermal-shell')][string]$Action,
     [Parameter(Mandatory)][string]$InputFile,
     [string]$OutputDirectory,
     [string]$OutputFile,
@@ -25,7 +25,7 @@ function FullPath([string]$PathValue) {
 }
 $inputPath = (Resolve-Path -LiteralPath $InputFile).ProviderPath
 $outputPath = '-'
-if ($Action -in 'inspect','solve','rerun','prepare-face-force','read-solid-fields','read-contact-pair','export-solid-mesh','import-step','read-level','verify-nonlinear-block','shell-gravity','shell-bending','shell-ends','rebuild-prism','plan') {
+if ($Action -in 'inspect','solve','rerun','rerun-shell','prepare-face-force','read-solid-fields','read-contact-pair','export-solid-mesh','import-step','read-level','verify-nonlinear-block','probe-advanced','inventory-advanced','export-modal-mesh','modal-assembly','shell-gravity','shell-bending','shell-ends','rebuild-prism','plan','export-shell-buckling-mesh','reopen-shell-buckling-mesh','read-thermal-shell') {
     if (!$OutputDirectory) { throw "$Action requires -OutputDirectory" }
     $outputPath = FullPath $OutputDirectory
 } elseif ($Action -eq 'seal') {
@@ -33,7 +33,7 @@ if ($Action -in 'inspect','solve','rerun','prepare-face-force','read-solid-field
     $outputPath = FullPath $OutputFile
 }
 if ($outputPath -ne '-' -and (Test-Path -LiteralPath $outputPath)) { throw "Choose a new output path: $outputPath" }
-$online = $Action -in 'inspect','solve','rerun','prepare-face-force','read-solid-fields','read-contact-pair','export-solid-mesh','import-step','read-level','verify-nonlinear-block','shell-gravity','shell-bending','shell-ends','rebuild-prism'
+$online = $Action -in 'inspect','solve','rerun','rerun-shell','prepare-face-force','read-solid-fields','read-contact-pair','export-solid-mesh','import-step','read-level','verify-nonlinear-block','probe-advanced','inventory-advanced','export-modal-mesh','modal-assembly','shell-gravity','shell-bending','shell-ends','rebuild-prism','export-shell-buckling-mesh','reopen-shell-buckling-mesh','read-thermal-shell'
 if ($Action -in 'verify','seal' -and !$InputsFile) { throw "$Action requires -InputsFile with the approved inputs" }
 if ($Action -eq 'verify' -and (!$RunDirectory -or !$ExpectedSha256)) { throw 'verify requires -RunDirectory and -ExpectedSha256' }
 if ($Action -eq 'plan' -and !$InspectionFile) { throw 'plan requires -InspectionFile' }
@@ -70,6 +70,11 @@ try {
         }
         $sources += Join-Path $native 'StaticRunner.cs'
         $sources += Join-Path $native 'SavedStudy.cs'
+        $sources += Join-Path $native 'SavedShell.cs'
+        $sources += Join-Path $native 'SavedThermalShell.cs'
+        $sources += Join-Path $native 'SavedShellBuckling.cs'
+        $sources += Join-Path $native 'AdvancedProbe.cs'
+        $sources += Join-Path $native 'ModalAssembly.cs'
         $sources += Join-Path $native 'FaceForce.cs'
         $sources += Join-Path $native 'SolidFields.cs'
         $sources += Join-Path $native 'SolidContact.cs'

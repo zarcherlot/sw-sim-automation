@@ -12,8 +12,11 @@ SCOPE = {
 # Scale to SI. A unit is only meaningful for its own physical quantity.
 UNITS = {
     "displacement": {"m": "1", "mm": "0.001", "in": "0.0254"},
-    "stress": {"Pa": "1", "kPa": "1000", "MPa": "1000000", "N/mm^2": "1000000"},
-    "force": {"N": "1", "kN": "1000"},
+    "stress": {"Pa": "1", "kPa": "1000", "MPa": "1000000", "N/mm^2": "1000000",
+               "psi": "6894.757293168361336722673445"},
+    "force": {"N": "1", "kN": "1000", "lbf": "4.4482216152605"},
+    "moment": {"N·m": "1", "N m": "1", "N*m": "1", "N*mm": "0.001",
+               "lbf·in": "0.1129848290276167"},
 }
 
 
@@ -26,6 +29,36 @@ def finite(value):
 
 def specified_text(value):
     return isinstance(value, str) and bool(value.strip())
+
+
+def _point_values_si(value, unit_scale, reference_value, reference_scale):
+    observed = Decimal(str(value)) * Decimal(unit_scale)
+    target = Decimal(str(reference_value)) * Decimal(reference_scale)
+    delta = observed - target
+    relative_error = abs(delta / target) if target else None
+    return observed, delta, relative_error
+
+
+def point_difference(quantity, value, unit, reference_value, reference_unit):
+    """Compute a descriptive difference for points already paired by the caller."""
+    units = UNITS.get(quantity, {}) if isinstance(quantity, str) else {}
+    if not all(isinstance(label, str) and label in units for label in (unit, reference_unit)):
+        raise ValueError("Incompatible or missing point units.")
+    if not finite(value) or not finite(reference_value):
+        raise ValueError("Point values must be finite.")
+
+    with localcontext() as context:
+        context.prec = 50
+        scale = Decimal(units[reference_unit])
+        observed, delta, relative = _point_values_si(value, units[unit], reference_value, scale)
+        converted, difference, absolute = (float(item) for item in (observed / scale, delta / scale, abs(delta) / scale))
+    relative_error = float(relative) if relative is not None else None
+    if not all(finite(item) for item in (converted, difference, absolute)) or (
+        relative_error is not None and not finite(relative_error)
+    ):
+        raise ValueError("Point difference is outside the numerical range.")
+    return dict(value=converted, reference_value=reference_value, unit=reference_unit,
+                delta=difference, absolute_delta=absolute, relative_error_ratio=relative_error)
 
 
 def pair_field(actual, reference, field, issue):
@@ -120,12 +153,10 @@ def point_comparison(observation, reference):
         context.prec = 50
         target = Decimal(str(reference["value"]))
         target_scale = Decimal(units[reference_unit])
-        observed_si = Decimal(str(observation["value"])) * Decimal(units[actual_unit])
-        target_si = target * target_scale
+        observed_si, delta_si, error = _point_values_si(
+            observation["value"], units[actual_unit], target, target_scale)
         allowed = max(Decimal(str(tolerance["absolute"])), Decimal(str(tolerance["relative"])) * abs(target))
-        delta_si = observed_si - target_si
         margin_si = allowed * target_scale - abs(delta_si)
-        error = abs(delta_si / target_si) if target else None
         values = [float(x) for x in (observed_si / target_scale, delta_si / target_scale, allowed, margin_si / target_scale)]
     relative_error = float(error) if error is not None else None
     if not all(math.isfinite(x) for x in values) or relative_error is not None and not math.isfinite(relative_error):

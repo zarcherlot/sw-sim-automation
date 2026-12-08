@@ -84,7 +84,7 @@ function formatValues(sheet, columns, first, last, format) {
 
 const overviewHeader = 11;
 const overviewEnd = overviewHeader + data.overview.length;
-const overview = prepareSheet("算例总览", "SOLIDWORKS 仿真实验台账", [31, 13, 21, 13, 25, 12, 39, 22, 29],
+const overview = prepareSheet("算例总览", "SOLIDWORKS 仿真实验台账", [31, 13, 21, 13, 25, 12, 39, 34, 29],
   overviewHeader, overviewEnd);
 overview.getRange("B5").values = [[`${data.dataset} 发布目录`]];
 formatFont(overview.getRange("B5"), { color: blue, underline: "single" });
@@ -135,9 +135,12 @@ writeTable(results, "ExperimentResults", resultHeader, ["算例 ID", "工况", "
 if (data.results.length) {
   const errors = results.getRange(`H${resultStart}:H${resultEnd}`);
   errors.formulas = data.results.map((row, index) => {
+    if (row.skipRelativeComparison || row.actual == null || row.reference == null) return [null];
     const cell = resultStart + index;
-    const denominator = row.errorDenominator ?? `G${cell}`;
-    return [row.actual != null && row.reference != null ? `=IFERROR(ABS((F${cell}-G${cell})/(${denominator})),"n.a.")` : null];
+    const actual = row.compareMagnitudes ? `ABS(F${cell})` : `F${cell}`;
+    const reference = row.compareMagnitudes ? `ABS(G${cell})` : `G${cell}`;
+    const denominator = row.errorDenominator ?? reference;
+    return [`=IFERROR(ABS((${actual}-${reference})/(${denominator})),"n.a.")`];
   });
   formatValues(results, ["F", "G", "J", "N"], resultStart, resultEnd, numberFormat);
   formatValues(results, ["H", "I", "M"], resultStart, resultEnd, percentFormat);
@@ -152,16 +155,14 @@ if (data.results.length) {
 results.freezePanes.freezeRows(resultHeader);
 results.freezePanes.freezeColumns(2);
 
-let sourceSheet;
-if (data.source_records?.length) {
-  overview.getRange("B9").values = [["已完成按验封、评测和沉淀均结案统计。"]];
-  overview.getRange("H9").values = [["试件配对依据与缺项见「发布证据」。"]];
-  const textColumns = [["C", "study", 29], ["D", "metric", 43], ["T", "note", 67]];
+const hasSourceRecords = Boolean(data.source_records?.length);
+if (data.results.length) {
+  const textColumns = hasSourceRecords
+    ? [["C", "study", 29], ["D", "metric", 43], ["T", "note", 67]]
+    : [["T", "note", 58]];
   for (const [column, , width] of textColumns) {
     results.getRange(`${column}6:${column}${resultEnd}`).format.columnWidth = width;
-    if (data.results.length) {
-      results.getRange(`${column}${resultStart}:${column}${resultEnd}`).format.wrapText = true;
-    }
+    results.getRange(`${column}${resultStart}:${column}${resultEnd}`).format.wrapText = true;
   }
   for (const [index, record] of data.results.entries()) {
     // Column widths are expressed in Latin glyphs. CJK annotations commonly
@@ -172,8 +173,17 @@ if (data.source_records?.length) {
         return total + Math.max(1, Math.ceil(glyphs / (width - 2)));
       }, 0));
     const row = resultStart + index;
-    results.getRange(`B${row}:U${row}`).format.rowHeight = Math.max(...lines) * 15;
+    const lineCount = Math.max(...lines);
+    if (lineCount > 1 || hasSourceRecords) {
+      results.getRange(`B${row}:U${row}`).format.rowHeight = lineCount * 15;
+    }
   }
+}
+
+let sourceSheet;
+if (hasSourceRecords) {
+  overview.getRange("B9").values = [["已完成按验封、评测和沉淀均结案统计。"]];
+  overview.getRange("H9").values = [["试件配对依据与缺项见「发布证据」。"]];
   const records = data.source_records;
   const lastRow = 6 + records.length;
   sourceSheet = prepareSheet("发布证据", "原始文件与试件配对", [41, 23, 18, 30, 14, 14, 18, 70], 6, lastRow);

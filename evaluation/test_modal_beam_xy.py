@@ -1,0 +1,148 @@
+import copy
+import csv
+import math
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+try:
+    import numpy as np
+    import scipy
+except ImportError:
+    raise unittest.SkipTest("Plane-frame modal regressions require NumPy and SciPy.")
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills/solidworks-static/scripts"))
+from modal_beam import fixed_degrees, native_line_data, solve_beam, xy_subspace_alignment
+from modal_benchmark import measured, solve_level
+from modal_ccx import digest, read, write
+
+
+AXES = ((1, 0), (0, 1), (-1, 0), (0, -1))
+Z = 0.2
+WIDTH = 0.02
+E = 2e11
+DENSITY = 8000.0
+REFERENCE_TYPE = "swsRestraintTypeReferenceGeometry"
+
+
+def settings():
+    points = [[x, y, Z] for x, y in AXES]
+    return {"mode_family": "xy", "mode_count": 12, "section_width_m": WIDTH, "rigid_modes": 0,
+            "supports": {"Pins": {"kind": REFERENCE_TYPE, "points_m": points, "joint_valence": 1, "dofs": [0, 1, 2, 3, 4]},
+                         "Center": {"kind": REFERENCE_TYPE, "points_m": [[0, 0, Z]], "joint_valence": 4, "dofs": [2, 3, 4]}},
+            "shape_points_m": [[x*s, y*s, Z] for x, y in AXES for s in (0.11, 0.23, 0.44, 0.68, 0.86)],
+            "xy_subspace_mac_min": 0.99}
+
+
+def make_native(folder, segments, config):
+    mesh = folder / "mesh-reopened"
+    mesh.mkdir(parents=True)
+    points = [[1, 0, 0, Z]]
+    lines = []
+    for x, y in AXES:
+        previous = 1
+        for step in range(1, segments+1):
+            node = len(points) + 1
+            points.append([node, step*x/segments, step*y/segments, Z])
+            lines.append([len(lines)+1, previous, node])
+            previous = node
+    physical_count = len(points)
+    points.append([physical_count+1, 0, 0.015, Z])
+    for row in lines:
+        row.append(physical_count+1)
+    for path, header, rows in ((mesh/"nodes.csv", ["id", "x_m", "y_m", "z_m"], points),
+                               (mesh/"elements.csv", ["id", "a", "b", "orientation"], lines)):
+        with path.open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(header)
+            writer.writerows(rows)
+    for name in ("fixture.sldprt", "fixture.cwr"):
+        (folder/name).write_bytes(name.encode("ascii"))
+    write(folder/"modal-run.json", {"model": "fixture.sldprt", "model_sha256": digest(folder/"fixture.sldprt"),
+                                   "cwr": "fixture.cwr", "cwr_sha256": digest(folder/"fixture.cwr"),
+                                   "reopened": {"nodes": len(points), "elements": len(lines),
+                                                "nodes_sha256": digest(mesh/"nodes.csv"), "elements_sha256": digest(mesh/"elements.csv")}})
+    write(folder/"mesh.json", {"size_m": 1/segments})
+    fixtures = []
+    for name, item in config["supports"].items():
+        mask = [dof in item["dofs"] for dof in range(6)]
+        fixtures.append({"Name": name, "State": 0, "Type": 2, "selected": [{"nodes": None}],
+                         "reference": {"plane_transform": np.eye(3).ravel().tolist() + [0, 0, 0, 1]},
+                         "parameters": {"kind": "restraint", "restraint_type": REFERENCE_TYPE, "coordinate_type": 1,
+                                        "translation_enabled": mask[:3], "rotation_enabled": mask[3:],
+                                        "translation": [0, 0, 0], "rotation": [0, 0, 0]}})
+    material = {"model_type": 0, "properties_SI": {key: {"value": value, "temperature_curve": False}
+                for key, value in (("EX", E), ("NUXY", 0.3), ("DENS", DENSITY))}}
+    write(folder/"definition.json", {"mesh_type": 4, "solid_geometry": [{"volume_m3": 4*WIDTH**2}],
+                                    "materials": [{"BeamType": 0, "BeamEnd1ConnectionType": 0, "BeamEnd2ConnectionType": 0,
+                                                   "material": material}], "boundaries": fixtures})
+
+
+class PlaneBeamModesTests(unittest.TestCase):
+    def test_benchmark_keeps_full_order_and_cross_mesh_subspaces(self):
+        config = settings()
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            runs = []
+            for scale, count in ((1.0, 6), (0.75, 9)):
+                name = f"level-{count}"
+                make_native(root/name/"native", count, config)
+                solve_level(root/name, config, "beam")
+                runs.append({"series": name, "study_id": "frequency", "engine": "beam", "scale": scale})
+            full = read(root/"level-9/beam/spectrum.json")
+            self.assertEqual(full["node_count"], 37)
+            self.assertEqual(full["constraints"]["1"], [2, 3, 4])
+            self.assertEqual([row["family"] for row in full["modes"]], ["xy"]*4 + ["normal"]*4 + ["xy"]*4)
+            first = math.pi/2 * math.sqrt(E*WIDTH**2/(12*DENSITY))
+            self.assertAlmostEqual(full["modes"][0]["hz"]/first, 1.0, places=4)
+            legacy = dict(config)
+            del legacy["mode_family"]
+            old_modes, _ = solve_beam(root/"level-9/native", root/"legacy", legacy)
+            self.assertNotIn("family", old_modes[0])
+            np.testing.assert_allclose([row["hz"] for row in old_modes],
+                                       [row["hz"] for row in full["modes"]], rtol=1e-7)
+            card = {"studies": [{"name": "frequency", "calculation": config}],
+                    "metrics": [{"key": "two", "study_id": "frequency", "modes": [10, 11]}],
+                    "frequency_mesh_relative": 0.02, "translation_constraint_relative": 1e-8}
+            result, = measured(card, runs, root)
+            self.assertEqual(result["levels"][-1]["xy_orders"], [6, 7])
+            self.assertEqual(len(result["levels"][-1]["individual_frequencies"]), 2)
+            self.assertTrue(result["mesh_gate"])
+            self.assertTrue(result["xy_subspace_gate"])
+            self.assertGreater(min(result["xy_subspace"]["mac"]), 0.999)
+            card["metrics"][0]["modes"] = [5]
+            with self.assertRaisesRegex(ValueError, "outside the XY family"):
+                measured(card, runs, root)
+
+    def test_shared_joint_requires_explicit_valence_and_aligned_axes(self):
+        config = settings()
+        with TemporaryDirectory() as temp:
+            native = Path(temp)
+            make_native(native, 2, config)
+            definition, points, rows, *_ = native_line_data(native, config)
+            incomplete = copy.deepcopy(config)
+            del incomplete["supports"]["Center"]["joint_valence"]
+            with self.assertRaisesRegex(ValueError, "multi-member support"):
+                fixed_degrees(definition, points, rows, incomplete)
+            incomplete["supports"]["Center"]["joint_valence"] = 3
+            with self.assertRaisesRegex(ValueError, "4 incident elements, expected 3"):
+                fixed_degrees(definition, points, rows, incomplete)
+            definition["boundaries"][0]["reference"]["plane_transform"][:9] = [0, 1, 0, 1, 0, 0, 0, 0, 1]
+            with self.assertRaisesRegex(ValueError, "aligned with global axes"):
+                fixed_degrees(definition, points, rows, config)
+
+    def test_degenerate_subspace_is_independent_of_basis(self):
+        points = [[0, 0, 0], [1, 0, 0]]
+        original = {"points_m": points, "translations": {"7": [[1, 0], [0, 0]], "8": [[0, 1], [0, 0]]}}
+        rotated = {"points_m": points, "translations": {"7": [[1, 1], [0, 0]], "8": [[1, -1], [0, 0]]}}
+        np.testing.assert_allclose(xy_subspace_alignment(original, rotated, [7, 8])["mac"], [1, 1], atol=1e-12)
+        rotated["translations"]["8"] = [[0, 0], [1, 0]]
+        np.testing.assert_allclose(xy_subspace_alignment(original, rotated, [7, 8])["mac"], [1, 0], atol=1e-12)
+        rotated["translations"]["8"] = rotated["translations"]["7"]
+        with self.assertRaisesRegex(ValueError, "does not span"):
+            xy_subspace_alignment(original, rotated, [7, 8])
+
+
+if __name__ == "__main__":
+    unittest.main()

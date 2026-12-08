@@ -76,6 +76,24 @@ public partial class StaticRunner {
             a.force_N.Zip(b.force_N, Close).All(equal => equal)).All(equal => equal);
     }
 
+    static string RequestedDisplacementComponent(Dictionary<string,object> request) {
+        if (!request.ContainsKey("displacement_component")) return null;
+        var component = TextField(request, "displacement_component");
+        Require(component == "UX" || component == "UY" || component == "UZ",
+                "Unsupported displacement_component. Use UX, UY, or UZ.");
+        return component;
+    }
+
+    static double? RequestedUnmeshedGlobalSize(Dictionary<string,object> request) {
+        const string field = "unmeshed_global_size_mm";
+        if (!request.ContainsKey(field)) return null;
+        double size = Number(request[field], field);
+        Require(size > 0, field + " must be positive.");
+        Require(!request.ContainsKey("curvature_fallback_min_ratio"),
+            field + " is for an existing curvature mesher, whereas curvature_fallback_min_ratio retries a failed standard mesher.");
+        return size;
+    }
+
     static int? RequestedListingSolver(Dictionary<string,object> request) {
         if (!request.ContainsKey("equation_solver")) return null;
         switch (TextField(request,"equation_solver")) {
@@ -90,7 +108,7 @@ public partial class StaticRunner {
             return BitConverter.ToString(h.ComputeHash(f)).Replace("-", "").ToLowerInvariant();
     }
     static void Write(string path, object data) {
-        var stage = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        var stage = Path.Combine(Path.GetDirectoryName(path) ?? "", Guid.NewGuid().ToString("N") + ".tmp");
         try {
             File.WriteAllText(stage, Json.Serialize(data), new UTF8Encoding(false));
             File.Move(stage, path);
@@ -103,6 +121,12 @@ public partial class StaticRunner {
     }
     static bool SameDigest(string a,string b) {
         return a!=null && b!=null && a.Length==64 && a.All(Uri.IsHexDigit) && string.Equals(a,b,StringComparison.OrdinalIgnoreCase);
+    }
+    static string[] IdenticalSignedShellStressComponents(IEnumerable<string> components,
+                                                         Func<string,string> tableDigest) {
+        return components.Where(component => component != "VON" &&
+            SameDigest(tableDigest("stress-top-" + component + ".csv"),
+                       tableDigest("stress-bottom-" + component + ".csv"))).ToArray();
     }
     static string BoundStudyCwr(string resultFolder, string model, string studyName, string archive) {
         Require(!string.IsNullOrWhiteSpace(resultFolder) && Path.IsPathRooted(resultFolder),

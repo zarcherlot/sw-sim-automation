@@ -51,6 +51,36 @@ public partial class StaticRunner {
         }
     }
 
+    static string ExportTet10NodalField(string path, string header, Dictionary<int, double[]> positions,
+                                        double[] data, int stride, params int[] components) {
+        Require(data.Length == stride * positions.Count && data.All(Finite), "Incomplete whole-mesh field: " + header);
+        var seen = new HashSet<int>();
+        using (var file = new StreamWriter(path, false, new UTF8Encoding(false))) {
+            file.WriteLine(header);
+            for (int offset = 0; offset < data.Length; offset += stride) {
+                int id = PositiveMeshIndex(data[offset]);
+                Require(positions.ContainsKey(id) && seen.Add(id), "Unknown or duplicate node in field: " + header);
+                file.Write(id.ToString(CultureInfo.InvariantCulture));
+                foreach (int component in components) {
+                    file.Write(',');
+                    file.Write(data[offset + component].ToString("R", CultureInfo.InvariantCulture));
+                }
+                file.WriteLine();
+            }
+        }
+        return Hash(path);
+    }
+
+    static object ExportTet10NodalFields(ICWStudy study, string directory,
+                                          Dictionary<int, double[]> positions, double[] reactions) {
+        var displacements = ReadSolidNodalDisplacementData(study);
+        var displacementsHash = ExportTet10NodalField(Path.Combine(directory, "native-displacements.csv"),
+            "id,ux_mm,uy_mm,uz_mm", positions, displacements, 5, 1, 2, 3);
+        var reactionsHash = ExportTet10NodalField(Path.Combine(directory, "native-reactions.csv"),
+            "id,fx_N,fy_N,fz_N,mx_N_m,my_N_m,mz_N_m", positions, reactions, 9, 1, 2, 3, 5, 6, 7);
+        return new { displacements_sha256 = displacementsHash, reactions_sha256 = reactionsHash };
+    }
+
     static double[] PlaneNormal(IFace2 face) {
         Require(face != null && face.IGetSurface().IsPlane(),"Mesh export requires planar face selections.");
         var normal = Numbers(face.Normal);
@@ -76,12 +106,88 @@ public partial class StaticRunner {
             acceleration_m_s2 = acceleration, density_force_N_mm3 = densityForce };
     }
 
+    sealed class SavedAffineFaceForce {
+        public IFace2 face;
+        public double[] force_N;
+        public object weight;
+    }
+
+    static SavedAffineFaceForce ReadSavedAffineFaceForce(IModelDoc2 doc, ICWLoadsAndRestraints item, IFeature basis) {
+        var force = (ICWForce)item;
+        // A legacy directional load can expose default parameters until its saved property set is read.
+        force.ForceBeginEdit();
+        try {
+            if (!force.IncludeNonUniformDistribution2) return null;
+            int selectionType;
+            var reference = item.GetReferenceGeometry(out selectionType);
+            Require(force.ForceType == (int)swsForceType_e.swsForceTypeForceOrMoment &&
+                reference != null && sw.IsSame(reference, basis) == 1,
+                "Expected a nonuniform directional force in the global XY plane basis on " + item.Name);
+            bool fx, fy, fz, mx, my, mz;
+            double x, y, z, rx, ry, rz;
+            force.GetForceComponentValues2(out fx, out fy, out fz, out x, out y, out z);
+            force.GetMomentComponentValues2(out mx, out my, out mz, out rx, out ry, out rz);
+            Require(!mx && !my && !mz, "Expected a force without applied moments on " + item.Name);
+            var unit = (swsForceUnit_e)force.Unit;
+            Require(unit == swsForceUnit_e.swsForceUnitNOrNm || unit == swsForceUnit_e.swsForceUnitlbOrlbin,
+                "Unsupported units of nonuniform force on " + item.Name);
+            double forceScale = unit == swsForceUnit_e.swsForceUnitNOrNm ? 1.0 : 4.4482216152605;
+            var result = new[] {fx ? x : 0, fy ? y : 0, fz ? z : 0}.Select(value => value * forceScale).ToArray();
+            Require(result.All(Finite) && Finite(Norm(result)) && Norm(result) > 0, "Invalid total force on " + item.Name);
+
+            int coordinateType = force.EquationCoordinateSystemType;
+            // Legacy x/y coefficient data can have an unset equation-coordinate type (0).
+            Require((coordinateType == 0 || coordinateType == (int)swsCoordinateType_e.swsCoordinateTypeCartesian) &&
+                string.IsNullOrWhiteSpace(force.Equation),
+                "Expected the legacy Cartesian coefficient representation on " + item.Name);
+            var frame = force.GetCoordinateSystem() as IFeature;
+            Require(frame != null && frame.GetTypeName2() == "CoordSys", "Saved force needs a CAD coordinate system.");
+            // The same equation frame can occupy a separate native selection slot.
+            var selected = SavedBoundarySelections(item, reference);
+            var faces = selected.OfType<IFace2>().ToArray();
+            Require(faces.Length == 1 && selected.All(entity => entity is IFace2 ||
+                sw.IsSame(entity, reference) == 1 || sw.IsSame(entity, frame) == 1),
+                "Expected one force face and only its two reference geometries on " + item.Name);
+            var face = faces[0];
+            PlaneNormal(face);
+            var matrix = doc.Extension.GetCoordinateSystemTransformByName(frame.Name);
+            var transform = matrix == null ? null : Numbers(matrix.ArrayData);
+            Require(transform != null && transform.Length >= 13 && transform.All(Finite) && Math.Abs(transform[12]-1) < 1e-9,
+                "Missing or scaled force equation coordinate system.");
+            double c, cx, cy, cxy, cx2, cy2;
+            force.GetNonUniformData(out c, out cx, out cy, out cxy, out cx2, out cy2);
+            Require(new[] {c, cx, cy}.All(Finite) && cxy == 0 && cx2 == 0 && cy2 == 0,
+                "Expected an affine force weighting on " + item.Name);
+
+            var coordinateUnit = (swsLinearUnit_e)force.EquationLinearUnit;
+            double coordinateMm;
+            switch (coordinateUnit) {
+                case swsLinearUnit_e.swsLinearUnitMillimeters: coordinateMm = 1; break;
+                case swsLinearUnit_e.swsLinearUnitCentimeters: coordinateMm = 10; break;
+                case swsLinearUnit_e.swsLinearUnitMeters: coordinateMm = 1000; break;
+                case swsLinearUnit_e.swsLinearUnitInches: coordinateMm = 25.4; break;
+                case swsLinearUnit_e.swsLinearUnitFeet: coordinateMm = 304.8; break;
+                default: throw new InvalidDataException("Unsupported force equation linear unit on " + item.Name);
+            }
+            return new SavedAffineFaceForce { face=face, force_N=result, weight=new {
+                coordinate_system=frame.Name, coordinate_type_raw=coordinateType, coordinate_unit=coordinateUnit.ToString(),
+                millimetres_per_coordinate_unit=coordinateMm,
+                origin_global_mm=transform.Skip(9).Take(3).Select(value => 1000*value).ToArray(),
+                x_axis_global=transform.Take(3).ToArray(),
+                y_axis_global=transform.Skip(3).Take(3).ToArray(),
+                coefficients_constant_x_y=new[] {c, cx, cy}
+            }};
+        } finally {
+            Check(force.ForceEndEdit(), "Close saved force readback");
+        }
+    }
+
     static object[] SolidMeshBoundaries(IModelDoc2 doc, ICWStudy study, CWMaterial material, HashSet<int> supportNodes) {
         var manager = study.LoadsAndRestraintsManager;
         var boundaries = new List<object>();
         IFeature basis = null;
         for (int i=0;i<manager.Count;i++) {
-            int error, selection;
+            int error;
             var item = manager.GetLoadsAndRestraints(i,out error);
             Check(error,"Read solid mesh boundary");
             Require(item.State == 0, "Expected an active boundary on " + item.Name);
@@ -91,8 +197,19 @@ public partial class StaticRunner {
             }
             Require(item.EntityCount > 0,"Empty boundary selection.");
             if (item.Type == (int)swsLoadsAndRestraintsType_e.swsLoadsAndRestraintsTypeForce) {
-                if (basis == null && ((ICWForce)item).ForceType == (int)swsForceType_e.swsForceTypeForceOrMoment)
-                    basis = GlobalXY(doc);
+                var force = (ICWForce)item;
+                if (force.ForceType == (int)swsForceType_e.swsForceTypeForceOrMoment || force.IncludeNonUniformDistribution2) {
+                    if (basis == null) basis = GlobalXY(doc);
+                    var affine = ReadSavedAffineFaceForce(doc, item, basis);
+                    if (affine != null) {
+                        var affineArea = 1e6*affine.face.GetArea();
+                        Require(Finite(affineArea) && affineArea > 0, "Invalid loaded face area on " + item.Name);
+                        boundaries.Add(new { kind="nonuniform_face_force", native_kind="directional total force on a plane",
+                            name=item.Name, state_raw=item.State, nodes=Nodes(study.Mesh,affine.face).Keys.OrderBy(id=>id).ToArray(),
+                            area_mm2=affineArea, applied_force_N=affine.force_N, weight=affine.weight });
+                        continue;
+                    }
+                }
                 var observed = ReadUniformFaceForce(item, basis);
                 PlaneNormal(observed.face);
                 double area = 1e6 * observed.face.GetArea();
@@ -117,8 +234,8 @@ public partial class StaticRunner {
                     pressure.unit_code == (int)swsStrengthUnit_e.swsStrengthUnitNewtonPerSquareMillimeter,"Unsupported pressure units.");
                 Require(Finite(pressure.value) && pressure.value > 0,"Expected a positive pressure magnitude.");
             }
-            for (int j=0;j<item.EntityCount;j++) {
-                var face = item.GetEntityAt(j,out selection) as IFace2;
+            foreach (var entity in SavedBoundarySelections(item, null)) {
+                var face = entity as IFace2;
                 var normal = PlaneNormal(face);
                 var nodeIds = Nodes(study.Mesh,face).Keys.OrderBy(id=>id).ToArray();
                 if (item.Type == (int)swsLoadsAndRestraintsType_e.swsLoadsAndRestraintsTypeRestraint) {
@@ -137,7 +254,7 @@ public partial class StaticRunner {
                     boundaries.Add(new { kind="restraint", name=item.Name, state_raw=item.State, nodes=nodeIds, components });
                 } else {
                     Require(pressure != null,
-                        "Mesh export supports uniform normal pressure, uniform planar force and whole-solid gravity.");
+                        "Mesh export supports uniform normal pressure, planar force and whole-solid gravity.");
                     double mpa = pressure.unit_code == (int)swsStrengthUnit_e.swsStrengthUnitPascal ? pressure.value/1e6 : pressure.value;
                     var traction = normal.Select(n=>-n*mpa).ToArray();
                     boundaries.Add(new { kind="pressure", name=item.Name, state_raw=item.State, nodes=nodeIds,
@@ -152,7 +269,8 @@ public partial class StaticRunner {
         var frozen = Path.Combine(directory,"request.json");
         File.Copy(requestPath,frozen);
         var request = ReadObject(frozen);
-        Keys(request,"model model_sha256 cwr cwr_sha256","configuration study");
+        Keys(request,"model model_sha256 cwr cwr_sha256","configuration study export_nodal_fields");
+        bool exportFields = SolidFieldsFlag(request, "export_nodal_fields");
         string model=TextField(request,"model"), cwr=TextField(request,"cwr");
         string modelHash=TextField(request,"model_sha256"), cwrHash=TextField(request,"cwr_sha256");
         Require(Path.IsPathRooted(model) && string.Equals(Path.GetExtension(model),".sldprt",StringComparison.OrdinalIgnoreCase) &&
@@ -203,14 +321,16 @@ public partial class StaticRunner {
             var positions = new Dictionary<int, double[]>();
             for (int i = 0; i < coordinates.Length; i += 4)
                 positions.Add(PositiveMeshIndex(coordinates[i]), new[] {coordinates[i + 1], coordinates[i + 2], coordinates[i + 3]});
-            var wrench = ReadSolidNodalWrench(study, positions, supportNodes, false);
+            var reactionData = ReadSolidNodalReactionData(study);
+            var wrench = SumSolidNodalWrench(reactionData, positions, supportNodes, false);
             ExportTet10Tables(mesh, coordinates, nodePath, elementPath);
+            var nodalFields = exportFields ? ExportTet10NodalFields(study, directory, positions, reactionData) : null;
             manifest = new { schema="solid-static-tet10/1", model, model_sha256=modelHash, cwr, cwr_sha256=cwrHash,
                 study=study.Name, configuration=study.ConfigurationName, step=1, node_count=mesh.NodeCount, element_count=mesh.ElementCount,
                 volume_mm3=1e9*Numbers(bodies[0].GetMassProperties(1))[3], young_MPa=young, poisson,
                 boundaries, native_ures_max_mm=peak.value, native_peak_node=peak.node,
                 native_reaction_force_N=wrench.force_N, native_reaction_moment_about_origin_N_m=wrench.moment_about_global_origin_Nm,
-                nodes_sha256=Hash(nodePath), tet10_sha256=Hash(elementPath) };
+                nodes_sha256=Hash(nodePath), tet10_sha256=Hash(elementPath), native_nodal_fields=nodalFields };
         } finally {
             if (owned) sw.CloseDoc(doc.GetTitle());
         }

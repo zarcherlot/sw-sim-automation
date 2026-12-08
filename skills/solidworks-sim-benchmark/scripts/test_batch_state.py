@@ -99,7 +99,7 @@ class BatchStateTests(unittest.TestCase):
         result = Path(self.first["attempt_directory"]) / "case-result.json"
         inputs = Path(self.first["input_directory"]) / "input-manifest.json"
         handoff = json.loads(result.read_text(encoding="utf-8"))
-        for label in ("input_files", "approved_input_files"):
+        for label in ("input_files", "approved_input_files", "input_snapshot_files"):
             with self.subTest(label=label):
                 handoff[label] = json.loads(inputs.read_text(encoding="utf-8"))["files"]
                 write(result, handoff)
@@ -110,6 +110,60 @@ class BatchStateTests(unittest.TestCase):
                 error = self.run_cli("check-handoff", self.first["task_id"], result, digest(result), code=2)
                 self.assertIn("input files differ", error)
                 del handoff[label]
+
+    def test_sibling_manifest_resolves_only_to_approved_input(self):
+        self.setup_ledger(self.first)
+        attempt = Path(self.first["attempt_directory"])
+        result = attempt / "case-result.json"
+        data = json.loads(result.read_text(encoding="utf-8"))
+        data["input_manifest"] = {"path": "../input/input-manifest.json",
+                                  "sha256": self.first["input_manifest_sha256"]}
+        write(result, data)
+        self.assertEqual(self.run_cli("check-handoff", "fixture-1", result, digest(result))["verified_files"], 2)
+        wrong = attempt.parent / "unapproved.json"
+        wrong.write_bytes((attempt.parent / "input/input-manifest.json").read_bytes())
+        data["input_manifest"]["path"] = "../unapproved.json"
+        write(result, data)
+        error = self.run_cli("check-handoff", "fixture-1", result, digest(result), code=2)
+        self.assertIn("File is outside", error)
+
+    def test_handoff_verifies_only_pinned_runtime_dependencies(self):
+        frozen = self.root / "runtime" / "skill"
+        frozen.mkdir(parents=True)
+        skill = frozen / "SKILL.md"
+        skill.write_bytes(b"frozen skill")
+        manifest = write(self.root / "runtime" / "manifest.json", {"files": [
+            {"path": skill.name, "bytes": skill.stat().st_size, "sha256": digest(skill)},
+        ]})
+        tools = self.root / "shared-tool"
+        tools.mkdir()
+        binary = tools / "pinned.exe"
+        binary.write_bytes(b"pinned dependency")
+        other = tools / "unapproved.exe"
+        other.write_bytes(binary.read_bytes())
+        self.first["approved_dependency_roots"] = {
+            "native_adapter": {"directory": str(tools), "files": {binary.name: digest(binary)}}
+        }
+        self.setup_ledger(self.first)
+        ledger = json.loads(self.ledger.read_text(encoding="utf-8"))
+        ledger["skill_versions"] = {"static_frozen_path": str(frozen), "static_manifest_path": str(manifest),
+                                    "static_manifest_sha256": digest(manifest)}
+        write(self.ledger, ledger)
+        result = Path(self.first["attempt_directory"]) / "case-result.json"
+        handoff = json.loads(result.read_text(encoding="utf-8"))
+        handoff["dependencies"] = [
+            {"root": "frozen_skill", "path": skill.name, "sha256": digest(skill)},
+            {"root": "native_adapter", "path": binary.name, "sha256": digest(binary)},
+        ]
+        write(result, handoff)
+        self.assertEqual(self.run_cli("check-handoff", "fixture-1", result, digest(result))["verified_files"], 3)
+        handoff["dependencies"][0]["bytes"] = skill.stat().st_size + 1
+        write(result, handoff)
+        self.assertIn("frozen skill manifest", self.run_cli("check-handoff", "fixture-1", result, digest(result), code=2))
+        del handoff["dependencies"][0]["bytes"]
+        handoff["dependencies"][1]["path"] = other.name
+        write(result, handoff)
+        self.assertIn("not pinned for this case", self.run_cli("check-handoff", "fixture-1", result, digest(result), code=2))
 
     def test_scored_case_blocks_second_dispatch_until_both_decisions(self):
         self.setup_ledger(self.scored_case(), self.second)
@@ -240,6 +294,32 @@ class BatchStateTests(unittest.TestCase):
         self.assertEqual(self.run_cli("check-handoff", "fixture-1", ready, approval)["verified_files"], 1)
         write(attempt / "displacement-audit.json", {"verified": False})
         error = self.run_cli("check-handoff", "fixture-1", ready, approval, code=2)
+        self.assertIn("Handoff artifact differs", error)
+
+    def test_handoff_checks_registered_input_and_runtime_roots(self):
+        self.setup_ledger(self.first)
+        source = Path(self.first["input_directory"]) / "part.step"
+        frozen = self.root / "runtime/static"
+        skill = write(frozen / "sample-skill.json", {"frozen": True})
+        tool = write(self.root / "approved-inspector.json", {"verified": True})
+        skill_record = {"path": skill.name, "sha256": digest(skill), "bytes": skill.stat().st_size}
+        manifest = write(frozen.parent / "manifest.json", {"files": [skill_record]})
+        ledger = json.loads(self.ledger.read_text(encoding="utf-8"))
+        ledger["skill_versions"] = {"static_frozen_path": str(frozen), "static_manifest_path": str(manifest),
+                                    "static_manifest_sha256": digest(manifest),
+                                    "approved_inspector": {"path": str(tool), "sha256": digest(tool)}}
+        write(self.ledger, ledger)
+        result = Path(self.first["attempt_directory"]) / "case-result.json"
+        handoff = json.loads(result.read_text(encoding="utf-8"))
+        handoff["request"] = {"root": "approved_input", "path": source.name, "sha256": digest(source)}
+        handoff["toolchain"] = {"frozen_skill": [skill_record],
+                                "frozen_manifest": {"path": manifest.name, "sha256": digest(manifest)},
+                                "approved_inspector": {"path": tool.name, "sha256": digest(tool)}}
+        write(result, handoff)
+        receipt = self.run_cli("check-handoff", "fixture-1", result, digest(result))
+        self.assertEqual(receipt["verified_files"], 5)
+        write(skill, {"frozen": False})
+        error = self.run_cli("check-handoff", "fixture-1", result, digest(result), code=2)
         self.assertIn("Handoff artifact differs", error)
 
     def test_dispatch_intent_is_exclusive_and_recoverable(self):

@@ -71,7 +71,8 @@ def scored_metrics(score):
     if isinstance(rows, dict) and rows:
         return [(key, row) for key, row in rows.items() if isinstance(row, dict)]
     if isinstance(rows, list) and rows:
-        return [(row.get("key") or row.get("metric"), row) for row in rows]
+        return [(row.get("key") or row.get("metric") or row.get("name"), row)
+                for row in rows if isinstance(row, dict)]
     descriptor = score.get("metric")
     if isinstance(descriptor, str):
         return [(descriptor, score)]
@@ -93,7 +94,7 @@ def metric_result(key, metric, proof, study_id, overall):
     if not unit and key.startswith("max_displacement_") and key.endswith("_mm"):
         unit = "mm"
     native_ures = finest.get("max_displacement_mm") if key.startswith("max_displacement_") else None
-    verdict = VERDICTS.get(metric.get("numerical_status"))
+    verdict = VERDICTS.get(metric.get("numerical_status") or metric.get("status"))
     if verdict is None and overall in (VERDICTS["met"], VERDICTS["unmet"]):
         within = metric.get("within_tolerance")
         if not isinstance(within, bool):
@@ -108,17 +109,62 @@ def metric_result(key, metric, proof, study_id, overall):
         note = "发布临时容差。原 ANSYS 工况与单元连接缺失。"
     elif issues:
         note = str(issues[0])
+    pairing_scope = metric.get("pairing_scope") or {}
+    compare_magnitudes = (
+        metric.get("comparison_basis") in ("magnitude", "value = abs(native_signed_value)")
+        or metric.get("comparison_mode") == "magnitude"
+        or bool(metric.get("magnitude_basis"))
+        or (isinstance(pairing_scope, dict) and pairing_scope.get("value_mode") == "abs(global_component)")
+    )
+    if compare_magnitudes:
+        note = "按幅值比较。" + note
+    context = []
+    time = number(metric.get("actual_time_s"), metric.get("evaluated_time_s"))
+    unspecified_time = time is not None and "published_time_s" in metric and metric["published_time_s"] is None
+    column = metric.get("published_column") or (metric.get("reference_column") if unspecified_time else None)
+    for text, label in ((column, "发布列"), (metric.get("actual_model"), "复算来源")):
+        if isinstance(text, str) and text.strip():
+            context.append(f"{label} {text.rstrip('。．. ')}。")
+    if time is not None:
+        context.append(f"复算时刻 {time:g} s。")
+    unpaired = metric.get("pairable") is False or unspecified_time
+    denominator = number(metric.get("denominator_in_metric_units"))
+    denominator_contains_zero = False
+    reading_interval = metric.get("reference_reading_interval")
+    if isinstance(reading_interval, (list, tuple)) and len(reading_interval) == 2:
+        lower, upper = map(number, reading_interval)
+        if lower is not None and upper is not None and lower <= upper:
+            context.append(f"发布读值范围 [{lower:.6g}, {upper:.6g}] {unit or ''}。")
+            denominator_contains_zero = denominator is None and lower <= 0 <= upper
+            if denominator_contains_zero:
+                context.append("发布读值范围含 0，相对偏差分母无法确定。")
+                difference = number(metric.get("difference_value_minus_reference"))
+                if difference is not None:
+                    context.append(f"复算值减发布估读值为 {difference:.6g} {unit or ''}。")
+    if unpaired:
+        for field in ("pairing", "condition", "time_basis"):
+            text = metric.get(field)
+            if isinstance(text, str) and text.strip():
+                context.append(text)
+        difference = number(metric.get("conditional_difference_actual_minus_published_C"),
+                            metric.get("signed_difference") if unspecified_time else None)
+        if difference is not None:
+            context.append(f"条件差（复算值减发布值） {difference:.6g} {unit or ''}。")
     return {
         "study": STUDIES.get(study_id, study_id or ""), "metric": METRICS.get(key, key), "unit": unit,
         "actual": number(metric.get("value"), metric.get("solidworks_value"), metric.get("solidworks_mm"),
-                         metric.get("native_max_displacement_mm"), native_ures),
-        "reference": number(reference, metric.get("reference_value"), metric.get("reference_mm")),
-        "errorDenominator": number(metric.get("denominator_in_metric_units")),
+                         metric.get("native_max_displacement_mm"), metric.get("actual_value"), native_ures),
+        "reference": number(reference, metric.get("reference_value"), metric.get("reference_mm"),
+                            metric.get("published_value")),
+        "compareMagnitudes": compare_magnitudes,
+        "skipRelativeComparison": unpaired or denominator_contains_zero,
+        "errorDenominator": denominator,
         "relativeTolerance": number(metric.get("relative_tolerance"), tol.get("value") if tol.get("kind") == "rel" else None),
         "absoluteTolerance": number(metric.get("absolute_tolerance"), tol.get("value") if tol.get("kind") == "abs" else None),
         "verdict": verdict, "mesh": number(finest.get("size_mm"), metric.get("solidworks_mesh_mm")),
         "meshChange": number(proof.get("fine_mesh_relative_change")),
-        "reactionResidual": number(finest.get("force_balance_residual_N")), "note": note,
+        "reactionResidual": number(finest.get("force_balance_residual_N")),
+        "note": " ".join(filter(None, [note, *context])),
     }
 
 
@@ -138,7 +184,7 @@ def ledger_experiment(batch, ledger_path, case):
         "source": ledger_path.as_uri(), "code": DECISIONS.get(consolidation.get("code", {}).get("decision"), ""),
         "skill": DECISIONS.get(consolidation.get("skill", {}).get("decision"), ""),
     }
-    proof, score, note = {}, {}, blocked
+    proof, score, annotations, note = {}, {}, {}, blocked
     try:
         if case.get("verification"):
             path, proof = pinned_json(ledger_path.parent, case["verification"], case["verification_sha256"])
@@ -146,30 +192,65 @@ def ledger_experiment(batch, ledger_path, case):
         if case.get("comparison"):
             path, score = pinned_json(ledger_path.parent, case["comparison"], case["comparison_sha256"])
             event["source"] = path.as_uri()
+        if case.get("comparison_annotations"):
+            added = case["comparison_annotations"]
+            _, annotation = pinned_json(ledger_path.parent, added["path"], added["sha256"])
+            require(annotation["task_id"] == case["task_id"] and
+                    annotation["case_result_sha256"] == case["case_result_sha256"],
+                    "Comparison annotations belong to a different seal")
+            annotations = annotation["studies"]
     except (KeyError, OSError, ValueError):
         note = "台账所列凭证缺失或摘要不符。"
 
     studies = proof.get("studies") or ([proof] if proof else [])
     by_id = {study.get("id", "static"): study for study in studies}
     by_key = {study.get("metric", {}).get("key"): study for study in studies}
+    measurements = {(row.get("study_id"), row.get("key")): row for row in (proof.get("metrics") or [])
+                    if isinstance(row, dict) and row.get("levels")}
+    study_ids = {row["study_id"] for row in (proof.get("metrics") or [])
+                 if isinstance(row, dict) and row.get("study_id")}
+    verified_study = next(iter(study_ids)) if len(study_ids) == 1 else None
+    provenance = ""
+    conditions = case.get("frozen_conditions", {})
+    native_scope = proof.get("native_result_scope", conditions.get("native_result_scope"))
+    if native_scope in ("mesh only", "native mesh only"):
+        method = str(proof.get("method") or conditions.get("solver_method") or "").rstrip("。．. ")
+        if proof.get("native_reopen_verified") is True:
+            provenance = "原生 CWR 网格已重开核对。"
+            if method:
+                provenance += f"{method}。"
+        elif native_scope == "mesh only":
+            provenance = (f"计划重开原生 CWR 网格，并用 {method} 独立复算。"
+                          if method else "计划重开原生 CWR 网格并独立复算。")
     metrics = scored_metrics(score)
     if not metrics:
-        for study in studies:
-            key = study.get("metric", {}).get("key")
-            if not key and study.get("levels") and "max_displacement_mm" in study["levels"][-1]:
-                key = "max_displacement_mm"
-            if key:
-                metrics.append((key, {"study_id": study.get("id", "static")}))
+        if measurements:
+            metrics = [(key, row) for (_, key), row in measurements.items()]
+        else:
+            for study in studies:
+                key = study.get("metric", {}).get("key")
+                if not key and study.get("levels") and "max_displacement_mm" in study["levels"][-1]:
+                    key = "max_displacement_mm"
+                if key:
+                    metrics.append((key, {"study_id": study.get("id", "static")}))
     output = []
     for key, metric in metrics:
         if not key:
             continue
         study_id = metric.get("study_id")
-        evidence = by_id.get(study_id) or by_key.get(key) or (studies[0] if len(studies) == 1 else {})
-        row = metric_result(key, metric, evidence, study_id or evidence.get("id", "static"), verdict)
-        output.append(event | row | {"note": note or row["note"]})
+        evidence = (measurements.get((study_id, key)) or by_id.get(study_id) or by_key.get(key)
+                    or (studies[0] if len(studies) == 1 else {}))
+        row = metric_result(key, metric, evidence, study_id or evidence.get("id") or verified_study or "static", verdict)
+        pairing = annotations.get(study_id, {})
+        pairing_note = pairing.get("note", "")
+        if pairing.get("mode_pairing_confirmed") is False:
+            row.update(skipRelativeComparison=True, meshChange=None)
+        mesh_note = "该指标未通过网格门槛。" if provenance and evidence.get("mesh_gate") is False else ""
+        restraint_note = "该指标未通过平移约束门槛。" if provenance and evidence.get("translation_constraint_gate") is False else ""
+        notes = (pairing_note, provenance, mesh_note, restraint_note, row["note"])
+        output.append(event | row | {"note": note or " ".join(filter(None, notes))})
     if not output:
-        output.append(event | {"note": note or ("评分已落账，数值详见原记录。" if score else "")})
+        output.append(event | {"note": note or provenance or ("评分已落账，数值详见原记录。" if score else "")})
     supplemental = case.get("supplemental_review")
     if status == "受阻" and supplemental:
         try:

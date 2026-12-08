@@ -26,11 +26,23 @@ public partial class StaticRunner {
         return record;
     }
 
+    static bool NonlinearMeshExportOption(Dictionary<string,object> request, string key) {
+        object value;
+        if (!request.TryGetValue(key, out value)) return false;
+        Require(value is bool, key + " must be Boolean.");
+        return (bool)value;
+    }
+
     static void VerifyNonlinearBlock(string requestPath, string directory) {
         string frozen = Path.Combine(directory, "request.json");
         File.Copy(requestPath, frozen);
         var r = ReadObject(frozen);
-        Keys(r, "model model_sha256 cwr cwr_sha256 study configuration expected_subtype mesh_record solver_record");
+        Keys(r, "model model_sha256 cwr cwr_sha256 study configuration expected_subtype mesh_record solver_record",
+            "export_shell_mesh export_2d_mesh");
+        bool exportShellMesh = NonlinearMeshExportOption(r, "export_shell_mesh");
+        bool export2dMesh = NonlinearMeshExportOption(r, "export_2d_mesh");
+        Require(!(exportShellMesh && export2dMesh), "Choose either export_shell_mesh or export_2d_mesh.");
+        string meshEvidenceFile = export2dMesh ? "nonlinear-2d-mesh.json" : "nonlinear-shell-mesh.json";
         string model = TextField(r, "model"), cwr = TextField(r, "cwr");
         Require(Path.IsPathRooted(model) && Path.IsPathRooted(cwr) &&
             string.Equals(Path.GetExtension(model), ".sldprt", StringComparison.OrdinalIgnoreCase) &&
@@ -54,6 +66,7 @@ public partial class StaticRunner {
         bool owned;
         var doc = OpenPart(model, true, out owned);
         object evidence;
+        object meshEvidence = null;
         try {
             Require(owned, "Expected a newly opened part.");
             string name = TextField(r, "study"), config = TextField(r, "configuration");
@@ -91,11 +104,32 @@ public partial class StaticRunner {
                 results_object_present = resultsPresent, use_large_displacement = options.UseLargeDisplacement2,
                 use_large_strain = options.UseLargeStrain2, solver = options.SolverType,
                 sw_version = sw.RevisionNumber(), simulation_version = sim.VersionNumber };
+            if (exportShellMesh || export2dMesh) {
+                int meshType = study.MeshType;
+                if (export2dMesh) {
+                    // The Simulation 2026 COM enum omits this observed 2D Simplification mesh type.
+                    const int meshType2dSimplification = 5;
+                    Require(meshType == meshType2dSimplification, "export_2d_mesh requires a 2D Simplification study.");
+                } else {
+                    Require(meshType == (int)swsMeshType_e.swsMeshTypeMidSurface || meshType == (int)swsMeshType_e.swsMeshTypeSurfaces,
+                        "export_shell_mesh requires a shell-only study.");
+                }
+                var tables = ExportNativeTriangleTables(mesh, Path.Combine(directory, "mesh-reopened"));
+                Require(tables.nodes == nodes && tables.elements == elements, "Exported mesh counts differ.");
+                meshEvidence = new { schema_version = 1, source = "reopened_native_mesh", authorization_record = "nonlinear-block.json",
+                    model, model_sha256 = modelHash, cwr, cwr_sha256 = cwrHash, study = name, configuration = config,
+                    mesh_type = meshType, nodes, elements, tables.element_slots, tables.native_stride,
+                    node_table = new { path = "mesh-reopened/nodes.csv", sha256 = tables.nodes_sha256 },
+                    connectivity = new { path = "mesh-reopened/elements.csv", sha256 = tables.elements_sha256 },
+                    raw_element_table = new { path = "mesh-reopened/elements-native.csv",
+                        sha256 = Hash(Path.Combine(directory, "mesh-reopened", "elements-native.csv")) } };
+            }
         } finally {
             if (owned) sw.CloseDoc(doc.GetTitle());
             if (previous != null) { int error = 0; sw.ActivateDoc3(previous, false, 0, ref error); }
         }
         Require(SameDigest(Hash(model), modelHash) && SameDigest(Hash(cwr), cwrHash), "Part or CWR changed during readback.");
+        if (meshEvidence != null) Write(Path.Combine(directory, meshEvidenceFile), meshEvidence);
         Write(Path.Combine(directory, "nonlinear-block.json"), evidence);
         Console.WriteLine(Json.Serialize(evidence));
     }

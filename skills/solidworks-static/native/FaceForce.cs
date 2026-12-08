@@ -236,6 +236,14 @@ public partial class StaticRunner {
         public bool[] components_enabled;
     }
 
+    static double[] PlanarNormalResultant(double signedForce, double[] outward, double[] axis) {
+        if (!Finite(signedForce) || outward == null || axis == null || outward.Length != 3 || axis.Length != 3 ||
+            !outward.All(Finite) || !axis.All(Finite) || Math.Abs(Norm(outward) - 1) > 1e-7 ||
+            Math.Abs(Norm(axis) - 1) > 1e-7 || Math.Abs(Math.Abs(FaceForceDot(axis, outward)) - 1) > 1e-7) return null;
+        // The native scalar is positive into the face. Either sense of the reported axis is collinear.
+        return outward.Select(v => -signedForce * v).ToArray();
+    }
+
     static UniformFaceForceReading ReadUniformFaceForce(ICWLoadsAndRestraints item, IFeature basis) {
         var force = (ICWForce)item;
         bool normal = force.ForceType == (int)swsForceType_e.swsForceTypeNormal;
@@ -259,13 +267,8 @@ public partial class StaticRunner {
         bool[] enabled = null;
         if (normal) {
             Require(surface.IsPlane(), "Expected a plane for the normal force on " + item.Name);
-            var outward = Numbers(face.Normal);
-            var direction = Numbers(item.GetDirection());
-            // Compression is positive in the API. The saved direction identifies the axis.
-            Require(outward.Length == 3 && outward.All(Finite) && direction.Length == 3 && direction.All(Finite) &&
-                    Math.Abs(Math.Abs(FaceForceDot(direction, outward)) - 1) <= 1e-7,
-                    "Invalid saved normal force direction on " + item.Name);
-            vector = outward.Select(v => -force.NormalForceOrTorqueValue * v).ToArray();
+            vector = PlanarNormalResultant(force.NormalForceOrTorqueValue, Numbers(face.Normal), Numbers(item.GetDirection()));
+            Require(vector != null, "Invalid saved normal force direction on " + item.Name);
         } else {
             Require(surface.IsPlane() || surface.IsCylinder(), "Expected a plane or cylinder on " + item.Name);
             bool fx, fy, fz, mx, my, mz;

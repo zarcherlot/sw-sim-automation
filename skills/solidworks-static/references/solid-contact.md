@@ -33,6 +33,18 @@ pwsh -NoProfile -File $tool -Action read-contact-pair -InputFile $request -Outpu
 
 当两件均为沿厚度不变的短挤出体，几何、材料、载荷和面内约束均须满足厚度方向的一致性，才适合与二维平面应变解配对。在实体两外端面只锁法向后，核对体内厚度向位移和同一测点沿厚度的面内位移差，并分别标明二维结果与实体对照的来源。
 
+## 非匹配 Tet10 接触面的变形后间隙
+
+两个独立实体的接触面起初平行、目标面沿其初始外法向投影可单值表示时，用同一接受步的全局位移重构两侧二次面。[间隙审计脚本](../scripts/audit_contact_gap.py) 从重开单元和已核对的 CAD 面节点组恢复外表面，校验归属、投影方向和原始面积。脚本在源面节点和面内积分点沿固定法向投影到变形后的目标 Tri6，正值为分离，负值为重叠。复核需使用变形比例 1.0。
+
+节点表采用 `id,x_mm,y_mm,z_mm` 或显式米制列，连通表采用原生十节点格式，位移表采用 `id,ux_mm,uy_mm,uz_mm`。请求 JSON 登记 `schema_version=1` 和来源已核对的 `state`，例如实际步号和伪时间。`source`、`target` 各提供 `id`、`native_node_ids`、`cad_area_mm2`。使用全局 `target_outward_normal`，并按 CAD 读回精度和本次间隙审计确定 `reference_plane_tolerance_mm`、`relative_area_tolerance`、`projection_tolerance_mm` 和 `gap_band_mm`。`subdivisions` 控制每条参考边的积分细分，可比较两个阶次对局部极值及面积估计的影响。
+
+```powershell
+python -B "$skill/scripts/audit_contact_gap.py" --nodes nodes.csv --tet10 tet10.csv --displacements displacements.csv --request face-gap.json --output sampled-gap.json
+```
+
+结果保存初始面间隙、节点与面内样点的极值、原生面节点和插值位置。按当前源面面积分别积分负间隙、间隙带内、正间隙和投影未覆盖区。间隙带由数值审计目的指定，面积是取样估计。接触算法若使用光滑主面、罚刚度或乘子，保留该算法的间隙和承载面积口径，并与直接面取样、两侧接触合力和支座反力一并核对。合力闭合只检验平衡。存在局部负间隙或未覆盖区时，按实测范围限定接触相容性和发布算法的配对。
+
 ## 双实体局部脱开与共节点韧带
 
 同材料双实体以相邻 CAD 面构造零厚度裂纹、预期韧带使用相容 Tet10 网格时，从同一保存研究导出全局节点、单元连接，以及两体各自的裂唇面和每一对完整韧带面的节点编号。用 CAD 实体身份、面积、法向和前缘位置核对面组覆盖。分别保留全局交互、组件级 `ContactComponent.Option`、各局部交互的作用面和读回原码。求解器返回成功的工况仍可形成两套重合的独立表面网格。

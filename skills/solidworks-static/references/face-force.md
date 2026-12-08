@@ -26,6 +26,10 @@
 
 单平面法向加载用 `loaded_face` 与顶层 `force_N`。全局合力须与加载平面的单位外法向共线。原生法向面力以压入为正，拉出为负。提交后回读带符号数值、单位、分布和选面，用该数值乘以负的外法向恢复全局载荷。
 
+保存零件研究的 `definition.json` 中，`normal_face_base_force_N_global` 给出单个已启用平面上的均布法向基值，单位 N。回读同时保留 `direction_raw`、原生带符号标量和选面。`direction_raw` 只用于确认法向轴共线，正负号由原生标量和实体外法向确定。时变载荷以该基值乘保存的曲线乘数。空字段表示当前选区、量纲或法向轴证据不足以使用这项复取。
+
+核对装配体的法向力时，先确定选面法向和原生方向数组各自所属坐标系。将组件局部法向按实测的组件到装配变换转为装配全局方向。质心位置还需计入平移。再将带符号基值和外法向组合，并用相同选面、单位及带符号标量的线弹性对照核查全局支反力。此对照用于确认方向和基值。
+
 任意全局方向或多面加载使用 `loads`，与 `loaded_face` 和顶层 `force_N` 互斥。每项的 `face` 使用与 `fixed_faces` 相同的带类型面定义。每项的 `force_N` 为该面承受的 `[Fx, Fy, Fz]` 总力，单位 N。下例给出一个平面载荷条目，可在数组内并列其他独立面。
 
 ```json
@@ -63,6 +67,46 @@ pwsh -File $tool -Action read-solid-fields -InputFile $readbackRequest -OutputDi
 
 需要核验全场模量和固定面位移时，在请求中指定 `check_nodal_displacements: true`。`displacement-audit.json` 给出按 XYZ 分量重算的最大模量、原生峰值节点的分量及固定面节点上的最大模量，单位为 mm。执行器核对完整节点数，以 API 单精度舍入窗口比较两种峰值读数。固定面的数值容差由本次分析约定给出。
 
+## 截面带符号应力
+
+在 `read-solid-fields` 请求中加入 `"stress_components": ["SX"]`。支持全局分量 `SX`、`SY`、`SZ`、`TXY`、`TXZ`、`TYZ`。执行器从已核对指纹的 CWR 读取静力第 1 步的原生节点应力。它按节点号匹配网格坐标，并以原生极值接口复核各分量的最小值、最大值及对应节点读数。`stress-components.json` 记录 CWR 指纹、分量极值和表格指纹，`stress-components.csv` 给出节点号、全局坐标（m）和带符号应力（MPa）。
+
+按 CAD 和工况定位截面、受拉侧、受压侧及宽度位置。取同一几何截面上的两侧读数。需要插值时，在同一条经几何确认的取样线上使用夹住目标位置的节点，记录节点号、坐标、应力与权重。若节点覆盖不足，保留缺证原因，或用可验证连通关系的插值补证。宽度位置未明确时，记录选用位置，并用两侧边缘或整条截线复核取样敏感性。
+
+比较截面最大弯曲应力时，按参考的取样范围取规定分量的最大绝对值，并记录控制侧。若还需对照理论的反对称弯曲幅值，保留同截面对应拉压两点的应力半差 `(σ拉 − σ压)/2`。两点应力半和可量化截面取样值相对该幅值的偏移。由发布资料和实测记录核对参考统计方式和容差。[配对和裁决](gates.md#独立参考配对)
+
+## 圆柱坐标的节点应力
+
+按 CAD 参考轴和目标层面的几何交点定位节点。优先用同一研究和配置里的轴上两点。坐标轴只给出参考方向时，另核对轴的位置。若发布只给径向距离和近似全局坐标，记录选定层面，保留其他合理层面的读数，注明出版层面和平均设置的证据范围。细化前后在相同轴向位置与半径上比较。必要时用核实过的边或面连通和节点权重恢复目标位置，同时保留原节点值。
+
+从全局节点张量读取六个带符号分量。离线工具 [cylindrical_stress_probes.py](../scripts/cylindrical_stress_probes.py) 接收同一张带指纹的原生 CSV，用轴上两点和节点的实测坐标构成外向径向和右手切向。分别计算 \(\boldsymbol e_r^\mathsf{T}\sigma\boldsymbol e_r\) 与 \(\boldsymbol e_\theta^\mathsf{T}\sigma\boldsymbol e_\theta\)。轴上的径向和切向基底未定义。报告保留目标和实际三维坐标、节点号、半径、沿轴坐标、位置偏差及调用方提供的节点平均口径。
+
+请求示例
+
+~~~json
+{
+  "stress_csv": {
+    "path": "stress-components.csv",
+    "sha256": "<记录的 CSV SHA-256>",
+    "recovery": {"step": 1, "value_location": "nodal", "midside_averaging": false}
+  },
+  "axis_points_m": [[0, 0, 0], [0, 0, 0.1]],
+  "axis_tolerance_m": 1e-8,
+  "unit": "psi",
+  "probes": [
+    {"key": "upper", "target_xyz_m": [0.03, 0.04, 0.02], "max_distance_m": 1e-6}
+  ]
+}
+~~~
+
+~~~powershell
+python -B "<技能目录>/scripts/cylindrical_stress_probes.py" "<运行目录>/probe-request.json" --output "<运行目录>/probe-results.json"
+~~~
+
+坐标和位置容差以 m 表示。CSV 使用 `node,x_m,y_m,z_m,SX_MPa,SY_MPa,SZ_MPa,TXY_MPa,TXZ_MPa,TYZ_MPa` 列。输出单位可选 MPa 或 psi。每个取样在三维位置容差内须有唯一节点。若有重合节点，可填写按实体归属核实的 `node_id`，工具仍检查该节点到目标的三维距离。`recovery` 保存实际已知的节点平均信息。缺失设置时记录未知。
+
+对保存为混合类型的研究，核对实体、壳、梁的定义和实际建网单元。即使几何上留有中面，也要以选区、厚度、材料和实际网格判断壳是否参与。若为复算在副本中隔离附带曲面，复查实体、载荷和约束。分开记录活动会话导出的 CWR 节点场、关模后的 CWR 与网格绑定、以及重开时的结果对象状态。独立求解结果附其网格和边界来源。锚点和层面配对不完整或发布无适用容差时，报告描述性偏差和取值边界。[配对和裁决](gates.md#独立参考配对)
+
 ## 坐标平面的位移均值
 
 在 `read-solid-fields` 请求中设置 `"export_displacement_mesh": true`，对已保存的十节点四面体小位移实体研究只读导出第 1 步。此选项启用全场位移核对。`displacement-mesh.json` 记录步号、网格计数和 `nodes.csv`、`tet10.csv`、`displacements.csv` 的 SHA-256。节点坐标和全局位移分量均以 mm 表示，网格和场值按节点号关联。
@@ -74,6 +118,16 @@ python -B "$skill/scripts/planar_displacement.py" $readbackDir --plane-axis z --
 ```
 
 脚本从 Tet10 连通表识别外表面的六节点三角形，并核对平面节点覆盖。面积均值对二次位移插值与面积雅可比做六点积分。节点均值对平面上唯一节点等权平均，包含边中节点。两种读数可随网格变化，报告选区面积、节点数、取值分量及重开导出清单的指纹。配对参考时，核对其节点采样范围或积分口径。共面的多个外表面区域会合并取值。若要求单独选区，需有与该区域对应的面或边界标识。
+
+### 平面端截面的小转角
+
+完整平面端截面由直边 Tet10 覆盖时，可在同一次调用中加 `--fit-rotation`。先核对选区面积、节点覆盖、边中点及其坐标容差。脚本以面积质心为原点，对截面法向位移作面积加权线性拟合，同时保留 `--component` 指定的位移均值。
+
+```powershell
+python -B "$skill/scripts/planar_displacement.py" $readbackDir --plane-axis z --at-mm $tipZ --component=ux --tolerance-mm $coordTol --cad-area-mm2 $endArea --fit-rotation --output $newRotationJson
+```
+
+在全局 Z 截面上，拟合 `u_z = c + theta_x Δy - theta_y Δx`，按全局右手系报告有符号转角（rad）、形心位置和法向拟合残差（mm）。法向轴的转角记为 `null`。用同一选区与符号核对各档网格。中心线斜率须另按沿轴的横向位移变化取得。配对实体发布值前，核对发布是否给出该项以及同一转角定义。
 
 ## 从重开研究核算平衡
 

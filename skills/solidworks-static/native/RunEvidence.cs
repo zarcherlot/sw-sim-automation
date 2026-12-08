@@ -260,6 +260,192 @@ public partial class StaticRunner {
         }).ToArray();
     }
 
+    static SavedMaximum ReadSavedComponentPoint(Dictionary<string,object> reading, string extreme) {
+        var row = ObjectAt(Field(reading, extreme), extreme);
+        var node = Number(Field(row, "node"), "component node");
+        Require(node >= 1 && node <= int.MaxValue && node == Math.Truncate(node), "Invalid component node.");
+        var coordinates = Field(row, "xyz_m");
+        NumberArray(coordinates, "component coordinates", 3);
+        return new SavedMaximum {
+            node = (int)node, value = Number(Field(row, "value"), "signed displacement"),
+            xyz_m = ((IList)coordinates).Cast<object>().Select(Convert.ToDouble).ToArray()
+        };
+    }
+
+    static void VerifySavedDisplacementComponent(Bundle bundle, Dictionary<string,string> digests,
+                                                 Dictionary<string,object> summary, string component) {
+        if (component == null) return;
+        var cwr = TextField(summary, "cwr");
+        var phasePoints = new List<SavedMaximum[]>();
+        foreach (var phase in new[] {"live", "reopened"}) {
+            var name = "displacement-component-" + phase + ".json";
+            string digest;
+            Require(digests.TryGetValue(name, out digest), "Missing requested signed displacement evidence: " + name);
+            var reading = ReadPinned(bundle.Local(name), digest);
+            Require(TextField(reading, "schema") == "saved-static-displacement-component/1" &&
+                    TextField(reading, "component") == component && TextField(reading, "coordinate_frame") == "model_global" &&
+                    TextField(reading, "region") == "all_mesh_nodes" && TextField(reading, "unit") == "mm" &&
+                    Number(Field(reading, "step"), "component step") == 1 && Number(Field(summary, "step"), "saved step") == 1,
+                    "Signed displacement definition differs from the approved saved study and request.");
+            Require(string.Equals(TextField(reading, "cwr"), cwr, StringComparison.OrdinalIgnoreCase) &&
+                    SameDigest(TextField(reading, "cwr_sha256"), digests[cwr]),
+                    "Signed displacement evidence refers to a different result database.");
+            var minimum = ReadSavedComponentPoint(reading, "minimum");
+            var maximum = ReadSavedComponentPoint(reading, "maximum");
+            Require(minimum.value <= maximum.value, "Reversed signed displacement extrema.");
+            phasePoints.Add(new[] {minimum, maximum});
+        }
+        Require(phasePoints[0].Zip(phasePoints[1], SameMaximum).All(same => same),
+                "Signed displacement extrema differ after reopen.");
+    }
+
+    static void VerifyUnmeshedCurvatureMesh(Bundle bundle, Dictionary<string,string> digests,
+                                           Dictionary<string,object> request, Dictionary<string,object> mesh) {
+        var globalSize = RequestedUnmeshedGlobalSize(request);
+        if (!globalSize.HasValue) return;
+        const string name = "mesh-length-basis.json";
+        string digest;
+        Require(digests.TryGetValue(name, out digest), "Missing unmeshed curvature mesh evidence: " + name);
+        var reading = ReadPinned(bundle.Local(name), digest);
+        double scale = request.ContainsKey("mesh_scale") ? Number(request["mesh_scale"], "mesh_scale") : 1;
+        Require(scale > 0 && TextField(reading, "schema") == "saved-static-unmeshed-curvature/1" &&
+                Close(Number(Field(reading, "nominal_global_size_mm"), "nominal size"), globalSize.Value) &&
+                Close(Number(Field(reading, "mesh_scale"), "mesh scale"), scale) &&
+                Close(Number(Field(mesh, "scale"), "mesh scale"), scale),
+                "Unmeshed curvature mesh evidence differs from the approved nominal size or scale.");
+        var actual = ObjectAt(Field(reading, "result"), "unmeshed curvature result");
+        double recommended = Number(Field(reading, "native_recommended_minimum_m"), "recommended minimum");
+        double maximum = globalSize.Value / 1000 * scale;
+        double minimum = recommended * scale;
+        // SOLIDWORKS reports the unmeshed state as 0 and the ordinary curvature mesher as 1.
+        Require(Number(Field(reading, "source_mesh_state"), "source mesh state") == 0 &&
+                Number(Field(reading, "source_mesher"), "source mesher") == 1 &&
+                Number(Field(reading, "source_controls"), "source controls") == 0 &&
+                Number(Field(mesh, "controls"), "mesh controls") == 0 &&
+                Number(Field(actual, "mesher"), "actual mesher") == 1 &&
+                SameJson(Field(actual, "quality"), Field(reading, "source_quality")) &&
+                Number(Field(actual, "code"), "curvature mesh code") == 0 &&
+                object.Equals(Field(actual, "failed"), false) && object.Equals(Field(mesh, "failed"), false),
+                "Unmeshed curvature mesh state, mesher, quality, or build status differs.");
+        foreach (var key in new[] {"mesher", "quality", "nodes", "elements"})
+            Require(SameJson(Field(actual, key), Field(mesh, key)), "Unmeshed curvature mesh inventory differs: " + key);
+        Require(minimum > 0 && minimum <= maximum &&
+                recommended <= Number(Field(reading, "native_recommended_maximum_m"), "recommended maximum") &&
+                Close(Number(Field(actual, "curvature_max_m"), "actual maximum"), maximum) &&
+                Close(Number(Field(actual, "curvature_min_m"), "actual minimum"), minimum) &&
+                Close(Number(Field(actual, "size_m"), "submitted maximum"), maximum) &&
+                Close(Number(Field(actual, "tolerance_m"), "submitted minimum"), minimum) &&
+                Close(Number(Field(mesh, "size_m"), "mesh maximum"), maximum) &&
+                Close(Number(Field(mesh, "tolerance_m"), "mesh minimum"), minimum),
+                "Unmeshed curvature mesh bounds differ from the approved size and native recommendation.");
+    }
+
+    static void VerifyArchivedShellTables(Bundle bundle, Dictionary<string,string> digests,
+                                          Dictionary<string,object> request, Dictionary<string,object> summary) {
+        const string fieldFile = "shell-fields.json";
+        Require(digests.ContainsKey(fieldFile), "Missing sealed shell fields.");
+        var fields = ReadPinned(bundle.Local(fieldFile), digests[fieldFile]);
+        Require(TextField(fields,"schema")=="saved-shell-field-tables/1" &&
+                Number(Field(fields,"step"),"step")==1 &&
+                TextField(fields,"study")==TextField(summary,"study") &&
+                TextField(fields,"configuration")==TextField(summary,"configuration") &&
+                SameDigest(TextField(fields,"model_sha256"),digests[TextField(summary,"model")]) &&
+                SameDigest(TextField(fields,"cwr_sha256"),digests[TextField(summary,"cwr")]),
+                "Shell field tables belong to a different study, step, model or CWR.");
+        var live = ObjectAt(Field(fields,"live"),"live shell fields");
+        var reopened = ObjectAt(Field(fields,"reopened"),"reopened shell fields");
+        Require(SameJson(live,reopened),"Live and reopened shell field digests differ.");
+        var required = new List<string>{"nodes.csv","elements.csv","translations.csv","reactions.csv"};
+        var requestedComponents = Field(request,"shell_stress_components") as IList;
+        Require(requestedComponents!=null,"Expected an array of requested shell stress components.");
+        var components = requestedComponents.Cast<object>().Select(Convert.ToString)
+            .Concat(new[]{"VON"}).Distinct();
+        foreach(var component in components) {
+            foreach(var side in new[]{"top","bottom"}) required.Add("stress-"+side+"-"+component+".csv");
+        }
+        Require(required.All(live.ContainsKey),"A requested shell table is absent.");
+        foreach(var table in live) {
+            Require(Path.GetFileName(table.Key)==table.Key,"Invalid shell table path.");
+            foreach(var stage in new[]{"live-fields/","reopened-fields/"}) {
+                string digest;
+                Require(digests.TryGetValue(stage+table.Key,out digest) && SameDigest(digest,table.Value as string),
+                        "Shell field table is missing or differs from its recorded digest: "+stage+table.Key);
+            }
+        }
+        object identical;
+        if (fields.TryGetValue("identical_signed_stress_components", out identical)) {
+            var reported = identical as IList;
+            var expected = IdenticalSignedShellStressComponents(components, name => reopened[name] as string);
+            Require(reported != null && reported.Cast<object>().SequenceEqual(expected.Cast<object>()),
+                    "Identical signed shell stress components disagree with the reopened field digests.");
+        }
+    }
+
+    static Dictionary<string,object> ActiveSavedScenarioPressureBoundary(Dictionary<string,object> definition, string file) {
+        var boundaries = Field(definition,"boundaries") as IList;
+        Require(boundaries != null, "Missing scenario boundaries in " + file + ".");
+        var pressures = boundaries.Cast<object>().Select(row => ObjectAt(row,"shell boundary"))
+            .Where(row => Number(Field(row,"type_code"),"boundary type") == 1 &&
+                          Number(Field(row,"state"),"boundary state") == 0).ToArray();
+        Require(pressures.Length == 1, "Expected one active scenario pressure in " + file + ".");
+        return pressures[0];
+    }
+
+    static void VerifySavedShellScenario(Bundle bundle, Dictionary<string,string> digests,
+                                         Dictionary<string,object> scenario, Dictionary<string,object> definition) {
+        const string originalFile = "definition-original.json";
+        const string reopenedFile = "definition-reopened.json";
+        const string sourceFile = "scenario-source-pressure.json";
+        foreach (var file in new[]{originalFile,reopenedFile,sourceFile})
+            Require(digests.ContainsKey(file), "Missing scenario evidence: " + file);
+        Keys(scenario,"thickness_mm pressure_psi");
+        double thickness = Number(Field(scenario,"thickness_mm"),"thickness_mm");
+        double magnitude = Number(Field(scenario,"pressure_psi"),"pressure_psi");
+        Require(thickness > 0 && magnitude > 0, "Approved scenario thickness and pressure must be positive.");
+
+        var sourceData = ReadPinned(bundle.Local(sourceFile),digests[sourceFile]);
+        var sourcePressure = ObjectAt(Field(sourceData,"parameters"),"source pressure");
+        var original = ReadPinned(bundle.Local(originalFile),digests[originalFile]);
+        var originalBoundary = ActiveSavedScenarioPressureBoundary(original,originalFile);
+        object originalParameters;
+        Require(originalBoundary.TryGetValue("parameters",out originalParameters),"Missing pressure parameters in " + originalFile + ".");
+        if (originalParameters == null) {
+            var closeCode = Field(sourceData,"close_code");
+            Require(closeCode is int && (int)closeCode != 0 &&
+                    object.Equals(Field(originalBoundary,"detail_error"),"Close saved pressure readback returned " + closeCode),
+                    "Scenario source pressure readback does not explain " + originalFile + ".");
+        } else {
+            Require(SameJson(sourcePressure,originalParameters),"Scenario source pressure disagrees with " + originalFile + ".");
+        }
+        var reverse = Field(sourcePressure,"reverse_direction");
+        int sign = Math.Sign(Number(Field(sourcePressure,"value"),"source pressure"));
+        Require(reverse is bool && sign != 0,"Source pressure direction is unreadable.");
+        double signedPressure = sign * magnitude;
+
+        foreach (var file in new[]{"scenario.json","scenario-saved.json","scenario-reopened.json"}) {
+            Require(digests.ContainsKey(file),"Missing scenario readback: " + file);
+            var readback = ReadPinned(bundle.Local(file),digests[file]);
+            Require(Close(Number(Field(readback,"thickness_mm"),"thickness_mm"),thickness) &&
+                    Close(Number(Field(readback,"pressure_psi"),"pressure_psi"),magnitude),
+                    "Scenario thickness or pressure magnitude differs in " + file + ".");
+            double actualSigned = Number(Field(readback,"pressure_psi_signed"),"signed pressure");
+            Require(Math.Sign(actualSigned) == sign && Close(actualSigned,signedPressure) &&
+                    object.Equals(Field(readback,"pressure_reverse_direction"),reverse),
+                    "Scenario signed pressure or direction differs in " + file + ".");
+        }
+
+        foreach (var file in new[]{"definition.json",reopenedFile}) {
+            var current = file == "definition.json" ? definition : ReadPinned(bundle.Local(file),digests[file]);
+            var boundary = ActiveSavedScenarioPressureBoundary(current,file);
+            var pressure = ObjectAt(Field(boundary,"parameters"),"pressure parameters");
+            double actualSigned = Number(Field(pressure,"value"),"defined pressure");
+            Require(TextField(pressure,"unit") == "swsStrengthUnitPSI" &&
+                    Math.Sign(actualSigned) == sign && Close(actualSigned,signedPressure) &&
+                    object.Equals(Field(pressure,"reverse_direction"),reverse),
+                    "Scenario signed pressure or direction differs in " + file + ".");
+        }
+    }
+
     static void VerifySavedManifest(Dictionary<string,object> manifest,Bundle bundle,string approvedRequest,
                                     Dictionary<string,object> request,string remotePath,string remoteSha) {
         var rows=Field(manifest,"files") as IList;
@@ -287,7 +473,14 @@ public partial class StaticRunner {
         foreach(var key in new[]{"configuration","study"}) {
             string identity=TextField(summary,key);
             Require(TextField(definition,key)==identity,"Saved-study definition disagrees with summary: "+key);
-            if(request.ContainsKey(key)) Require(TextField(request,key)==identity,"Saved-study identity differs: "+key);
+            if (!request.ContainsKey(key)) continue;
+            string approved = TextField(request,key);
+            if (key=="study" && request.ContainsKey("scenario")) {
+                Require(TextField(summary,"source_study")==approved,"Scenario source study differs.");
+                VerifySavedShellScenario(bundle,digests,ObjectAt(Field(request,"scenario"),"scenario"),definition);
+                approved += " - Scenario";
+            }
+            Require(approved==identity,"Saved-study identity differs: "+key);
         }
         foreach(var key in new[]{"model","cwr"})
             Require(digests.ContainsKey(TextField(summary,key)),"Missing native artifact: "+key);
@@ -298,6 +491,7 @@ public partial class StaticRunner {
         var mesh=ReadPinned(bundle.Local("mesh.json"),digests["mesh.json"]);
         var solver=ReadPinned(bundle.Local("solver.json"),digests["solver.json"]);
         Require(Number(Field(mesh,"code"),"mesh code")==0 && Number(Field(solver,"code"),"solver code")==0,"Native solve did not succeed.");
+        VerifyUnmeshedCurvatureMesh(bundle, digests, request, mesh);
         foreach(var key in new[]{"nodes","elements"})
             Require(Number(Field(mesh,key),key)>0 && SameJson(mesh[key],Field(live,key)) && SameJson(mesh[key],Field(reopened,key)),"Mesh readback differs: "+key);
         foreach(var key in new[]{"ures_max_mm","von_nodal_max_MPa"}) {
@@ -313,18 +507,21 @@ public partial class StaticRunner {
         Require(object.Equals(Field(summary,"reopen_matched"),true) && SameJson(Field(summary,"reopened"),reopened),
             "Saved-study readback differs from summary.");
         bool? supportMatch=null;
-        if(live.ContainsKey("support_reactions") || reopened.ContainsKey("support_reactions") || summary.ContainsKey("support_reopen_matched")) {
+        bool shell = request.ContainsKey("shell_stress_components");
+        if (shell) VerifyArchivedShellTables(bundle,digests,request,summary);
+        else if(live.ContainsKey("support_reactions") || reopened.ContainsKey("support_reactions") || summary.ContainsKey("support_reopen_matched")) {
             supportMatch=SameSupportForces(ReadSupportForces(live),ReadSupportForces(reopened));
             object claim;
             Require(summary.TryGetValue("support_reopen_matched",out claim) && object.Equals(claim,supportMatch),
                 "support_reopen_matched conflicts with the live and reopened support forces.");
         }
+        VerifySavedDisplacementComponent(bundle, digests, summary, RequestedDisplacementComponent(request));
         string listingPath=SolverListingPath(TextField(summary,"cwr")), listingDigest;
         digests.TryGetValue(listingPath,out listingDigest);
         var remoteEvidence=remotePath=="-" ? null :
             CheckRemoteLoadEvidence(remotePath,remoteSha,digests,summary,definition,reopened,supportMatch);
         var listing=CheckSavedListing(bundle.Local(listingPath),listingPath,listingDigest,mesh,reopened,
-                                     RequestedListingSolver(request),remoteEvidence!=null);
+                                     RequestedListingSolver(request),remoteEvidence!=null,shell);
         Console.WriteLine(Json.Serialize(new {ok=true,files=digests.Count,source_sha256=inputHash,study=summary["study"],
             support_reopen_matched=supportMatch,solver_listing=listing,remote_load_evidence=remoteEvidence,reopened}));
     }

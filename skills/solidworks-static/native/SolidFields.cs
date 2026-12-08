@@ -36,12 +36,22 @@ public partial class StaticRunner {
         public readonly double[] force_N = new double[3], moment_about_global_origin_Nm = new double[3];
     }
 
+    static double[] ReadSolidNodalReactionData(ICWStudy study) {
+        int error;
+        var raw = study.Results.GetReactionForcesAndMoments(1, null, (int)swsUnit_e.swsUnitSI, out error);
+        Check(error, "Read whole-model nodal reactions");
+        var data = Numbers(raw);
+        Require(data.Length > 0 && data.Length % 9 == 0, "Unexpected nodal reaction table.");
+        return data;
+    }
+
     static SolidNodalWrench ReadSolidNodalWrench(ICWStudy study, Dictionary<int, double[]> positions,
                                                 IEnumerable<int> supportNodes, bool allowOtherNodes) {
-        int error;
-        var data = Numbers(study.Results.GetReactionForcesAndMoments(1, null, (int)swsUnit_e.swsUnitSI, out error));
-        Check(error, "Read whole-model nodal reactions");
-        Require(data.Length > 0 && data.Length % 9 == 0, "Unexpected nodal reaction table.");
+        return SumSolidNodalWrench(ReadSolidNodalReactionData(study), positions, supportNodes, allowOtherNodes);
+    }
+
+    static SolidNodalWrench SumSolidNodalWrench(double[] data, Dictionary<int, double[]> positions,
+                                               IEnumerable<int> supportNodes, bool allowOtherNodes) {
         var seen = new HashSet<int>();
         var wrench = new SolidNodalWrench();
         for (int i = 0; i < data.Length; i += 9) {
@@ -291,13 +301,19 @@ public partial class StaticRunner {
                 sha256 = Hash(file) }).ToArray() });
     }
 
-    static object ReadSolidNodalDisplacements(ICWStudy study, SavedMaximum nativePeak, string exportDirectory) {
+    static double[] ReadSolidNodalDisplacementData(ICWStudy study) {
         int error;
-        var data = Numbers(study.Results.GetTranslationalDisplacement(1, null,
-            (int)swsLinearUnit_e.swsLinearUnitMillimeters, out error));
+        var raw = study.Results.GetTranslationalDisplacement(1, null,
+            (int)swsLinearUnit_e.swsLinearUnitMillimeters, out error);
         Check(error, "Read whole-model nodal displacement vectors");
+        var data = Numbers(raw);
+        Require(data.Length == 5 * study.Mesh.NodeCount && data.All(Finite), "Incomplete whole-model displacement table.");
+        return data;
+    }
+
+    static object ReadSolidNodalDisplacements(ICWStudy study, SavedMaximum nativePeak, string exportDirectory) {
+        var data = ReadSolidNodalDisplacementData(study);
         int nodes = study.Mesh.NodeCount;
-        Require(data.Length == 5 * nodes && data.All(Finite), "Incomplete whole-model displacement table.");
         var fixedNodes = FixedFaceNodes(study);
         var seen = new HashSet<int>();
         int fixedSeen = 0;
@@ -327,6 +343,84 @@ public partial class StaticRunner {
             peak_vector_mm = peakVector, max_displacement_from_xyz_mm = peak, native_ures_mm = nativePeak.value,
             comparison_tolerance_mm = comparisonTolerance, fixed_face_status = fixedStatus, fixed_nodes = fixedSeen,
             max_fixed_displacement_mm = fixedSeen > 0 ? (double?)fixedPeak : null };
+    }
+
+    // Cartesian columns in the native GetStress nodal table, after the node ID.
+    static readonly string[] SolidStressComponents = { "SX", "SY", "SZ", "TXY", "TXZ", "TYZ" };
+
+    static string[] RequestedSolidStressComponents(Dictionary<string, object> request) {
+        object value;
+        if (!request.TryGetValue("stress_components", out value)) return null;
+        var list = value as System.Collections.IList;
+        Require(list != null, "stress_components must be an array.");
+        var names = list.Cast<object>().Select(item => item as string).ToArray();
+        Require(names.Length > 0 && names.Distinct().Count() == names.Length && names.All(SolidStressComponents.Contains),
+            "Specify distinct stress_components from SX, SY, SZ, TXY, TXZ, TYZ.");
+        return names;
+    }
+
+    static double[][] ReadSolidNodalStressComponents(ICWStudy study, string[] components,
+                                                     out Dictionary<string, object> extrema) {
+        const int mpa = (int)swsStrengthUnit_e.swsStrengthUnitNewtonPerSquareMillimeter;
+        const int coordinateWidth = 4, stressWidth = 12;
+        var mesh = study.Mesh;
+        int nodeCount = mesh.NodeCount;
+        var coordinates = ReadTet10NodeTable(mesh);
+        var results = study.Results;
+        int error;
+        var raw = results.GetStress(0, 1, null, mpa, out error);
+        Check(error, "Read whole-model nodal stress tensor");
+        var stress = Numbers(raw);
+        Require(stress.Length == stressWidth * nodeCount && stress.All(Finite), "Incomplete nodal stress table.");
+        var offsets = Enumerable.Range(0, nodeCount).ToDictionary(
+            index => PositiveMeshIndex(stress[stressWidth * index]), index => stressWidth * index);
+        var columns = components.Select(component => Array.IndexOf(SolidStressComponents, component) + 1).ToArray();
+        var rows = new Dictionary<int, double[]>(nodeCount);
+        for (int start = 0; start < coordinates.Length; start += coordinateWidth) {
+            int node = PositiveMeshIndex(coordinates[start]);
+            int offset;
+            Require(offsets.TryGetValue(node, out offset), "Nodal stress IDs differ from the mesh.");
+            var row = new double[coordinateWidth + columns.Length];
+            Array.Copy(coordinates, start, row, 0, coordinateWidth);
+            for (int column = 0; column < columns.Length; column++)
+                row[coordinateWidth + column] = stress[offset + columns[column]];
+            rows.Add(node, row);
+        }
+        extrema = new Dictionary<string, object>();
+        for (int column = 0; column < components.Length; column++) {
+            string name = components[column];
+            int valueAt = coordinateWidth + column;
+            var component = (swsStressComponent_e)Enum.Parse(typeof(swsStressComponent_e), "swsStressComponent" + name);
+            var peak = results.GetMinMaxStress((int)component, 0, 1, null, mpa, out error);
+            Check(error, "Read nodal stress extrema for " + name);
+            var native = Numbers(peak);
+            Require(native.Length == 4 && native.All(Finite), "Invalid native extrema for " + name);
+            int low = PositiveMeshIndex(native[0]), high = PositiveMeshIndex(native[2]);
+            Require(rows.ContainsKey(low) && rows.ContainsKey(high), "Native stress extrema IDs differ from the mesh.");
+            double tolerance = Math.Max(1e-9, 5e-6 * Math.Max(Math.Abs(native[1]), Math.Abs(native[3])));
+            Require(Math.Abs(rows[low][valueAt] - native[1]) <= tolerance &&
+                    Math.Abs(rows[high][valueAt] - native[3]) <= tolerance &&
+                    Math.Abs(rows.Values.Min(row => row[valueAt]) - native[1]) <= tolerance &&
+                    Math.Abs(rows.Values.Max(row => row[valueAt]) - native[3]) <= tolerance,
+                    "Nodal table does not reproduce the native extrema for " + name + ".");
+            extrema.Add(name, new {
+                minimum = new { node = low, value = native[1], xyz_m = rows[low].Skip(1).Take(3).ToArray() },
+                maximum = new { node = high, value = native[3], xyz_m = rows[high].Skip(1).Take(3).ToArray() },
+                comparison_tolerance_MPa = tolerance
+            });
+        }
+        return rows.OrderBy(entry => entry.Key).Select(entry => entry.Value).ToArray();
+    }
+
+    static object WriteSolidNodalStressTable(string dir, string[] components, double[][] rows) {
+        const string name = "stress-components.csv";
+        var path = Path.Combine(dir, name);
+        using (var writer = new StreamWriter(path)) {
+            writer.WriteLine("node,x_m,y_m,z_m," + string.Join(",", components.Select(x => x + "_MPa")));
+            foreach (var row in rows)
+                writer.WriteLine(string.Join(",", row.Select(x => x.ToString("R", CultureInfo.InvariantCulture))));
+        }
+        return new { path = name, sha256 = Hash(path) };
     }
 
 
@@ -518,7 +612,8 @@ public partial class StaticRunner {
         File.Copy(requestFile, frozen);
         var request = ReadObject(frozen);
         Keys(request, "model model_sha256 cwr cwr_sha256 study configuration",
-            "check_nodal_displacements check_face_force_equilibrium export_displacement_mesh free_body_equilibrium annular_end_moment check_centrifugal_load");
+            "check_nodal_displacements check_face_force_equilibrium export_displacement_mesh free_body_equilibrium annular_end_moment check_centrifugal_load stress_components");
+        var stressComponents = RequestedSolidStressComponents(request);
         bool checkCentrifugal = SolidFieldsFlag(request, "check_centrifugal_load");
         bool exportDisplacementMesh = SolidFieldsFlag(request, "export_displacement_mesh");
         bool auditDisplacements = exportDisplacementMesh || SolidFieldsFlag(request, "check_nodal_displacements");
@@ -543,6 +638,8 @@ public partial class StaticRunner {
         var doc = OpenPart(model, true, out owned);
         object result, displacementAudit = null, equilibrium = null, freeBodyAudit = null, annularAudit = null;
         object centrifugalAudit = null;
+        double[][] stressRows = null;
+        Dictionary<string, object> stressExtrema = null;
         bool freeBodyPassed = false;
         try {
             var study = SelectSavedStudy(doc, studyName, configuration);
@@ -570,6 +667,8 @@ public partial class StaticRunner {
                 request["annular_end_moment"],out momentPassed);
             if (auditDisplacements)
                 displacementAudit = ReadSolidNodalDisplacements(study, saved.ures_max_mm, exportDisplacementMesh ? dir : null);
+            if (stressComponents != null)
+                stressRows = ReadSolidNodalStressComponents(study, stressComponents, out stressExtrema);
             if (auditEquilibrium) equilibrium = FaceForceEquilibrium(applied, fixedReactions);
             result = new { model, model_sha256 = modelHash, cwr, cwr_sha256 = cwrHash, study = studyName, configuration,
                 static_step = 1, scope = "whole-model nodal extrema", stress_recovery = "native SOLIDWORKS nodal results",
@@ -591,6 +690,15 @@ public partial class StaticRunner {
         if (equilibrium != null) Write(Path.Combine(dir, "face-force-equilibrium.json"), equilibrium);
         if (freeBodyAudit != null) Write(Path.Combine(dir, "free-body-equilibrium.json"), freeBodyAudit);
         if (annularAudit != null) Write(Path.Combine(dir,"annular-end-moment.json"),annularAudit);
+        if (stressRows != null) {
+            var csv = WriteSolidNodalStressTable(dir, stressComponents, stressRows);
+            Write(Path.Combine(dir, "stress-components.json"), new {
+                schema = "native-solid-stress-components/1", model, model_sha256 = modelHash,
+                cwr, cwr_sha256 = cwrHash, study = studyName, configuration, static_step = 1,
+                frame = "model_global", stress_recovery = "native_nodal", nodes = stressRows.Length,
+                coordinate_unit = "m", unit = "MPa", components = stressComponents, extrema = stressExtrema, csv
+            });
+        }
         Write(Path.Combine(dir, "fields.json"), result);
         Require(freeBody == null || freeBodyPassed,"Free-body force or moment residual exceeds the requested tolerance.");
         Require(!annular || momentPassed,"Signed annular end moment differs from the request or does not close against the CWR.");

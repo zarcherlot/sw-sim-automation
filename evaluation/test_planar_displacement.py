@@ -1,4 +1,4 @@
-"""Regression tests for signed quadratic exterior-plane displacement means."""
+"""Regression tests for signed displacement and rotation on exterior Tet10 planes."""
 import csv
 import hashlib
 from importlib.util import module_from_spec, spec_from_file_location
@@ -45,9 +45,9 @@ class PlanarDisplacementTests(unittest.TestCase):
                    "elements": len(self.elements), "files": files}
         (self.folder / "displacement-mesh.json").write_text(json.dumps(receipt), encoding="utf-8")
 
-    def measure(self, component="-uy"):
+    def measure(self, component="-uy", fit_rotation=False):
         return planar.calculate_mean(self.folder, plane_axis="x", at_mm=5, component=component,
-                                     tolerance_mm=1e-7, cad_area_mm2=2)
+                                     tolerance_mm=1e-7, cad_area_mm2=2, fit_rotation=fit_rotation)
 
     def test_quadratic_integral_differs_from_nodal_arithmetic_on_an_x_plane(self):
         measurement = self.measure()
@@ -58,6 +58,38 @@ class PlanarDisplacementTests(unittest.TestCase):
         self.assertAlmostEqual(measurement["area_weighted_mean_mm"], 2 / 3)
         self.assertEqual(measurement["node_arithmetic_mean_mm"], 1)
         self.assertAlmostEqual(self.measure("uy")["area_weighted_mean_mm"], -2 / 3)
+        self.assertNotIn("section_rotation", measurement)
+
+    def test_normal_displacement_fit_on_an_x_plane_preserves_rotation_sign(self):
+        self.translations = [(i, 3e-5 + 2e-4*y - 7e-4*z, -y**2, 0)
+                             for i, _, y, z in self.rows]
+        self.write_tables()
+        measurement = self.measure(fit_rotation=True)
+        fit = measurement["section_rotation"]
+        angles = fit["small_rotation_xyz_rad"]
+        self.assertIsNone(angles["x"])
+        self.assertAlmostEqual(angles["y"], -7e-4, places=13)
+        self.assertAlmostEqual(angles["z"], -2e-4, places=13)
+        self.assertEqual(fit["centroid_xyz_mm"][0], 5)
+        self.assertAlmostEqual(fit["centroid_xyz_mm"][1], 2 / 3)
+        self.assertAlmostEqual(fit["centroid_xyz_mm"][2], 2 / 3)
+        self.assertAlmostEqual(fit["normal_displacement_fit_rms_mm"], 0, places=13)
+        self.assertAlmostEqual(measurement["area_weighted_mean_mm"], 2 / 3)
+
+    def test_quadratic_normal_warping_uses_an_area_fit(self):
+        self.translations = [(i, 1e-4*y**2, 0, 0) for i, _, y, _ in self.rows]
+        self.write_tables()
+        fit = self.measure(fit_rotation=True)["section_rotation"]
+        self.assertAlmostEqual(fit["small_rotation_xyz_rad"]["z"], -1.6e-4, places=13)
+        self.assertAlmostEqual(fit["small_rotation_xyz_rad"]["y"], 0, places=13)
+        self.assertAlmostEqual(fit["normal_displacement_fit_rms_mm"], 1e-4*(4/75)**0.5, places=13)
+
+    def test_rotation_requires_straight_quadratic_edges(self):
+        self.rows[7] = (8, 5, 1.025, 0)
+        self.write_tables()
+        with self.assertRaisesRegex(ValueError, "requires straight quadratic edges"):
+            self.measure(fit_rotation=True)
+        self.assertAlmostEqual(self.measure()["mesh_area_mm2"], 2)
 
     def test_tampered_native_field_table_is_rejected(self):
         with (self.folder / "displacements.csv").open("a", encoding="utf-8") as stream:

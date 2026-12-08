@@ -13,6 +13,7 @@ public partial class StaticRunner {
     static ICosmosWorks sim;
     // The optional solid-face module is included by the installed launcher.
     static partial void RunSolidFaceAction(string action, string path, string dir, ref bool handled);
+    static partial void RunModalAssemblyAction(string action, string path, string dir, ref bool handled);
     static void Check(int error, string stage) { Require(error == 0, stage + " returned " + error); }
     static double[] Numbers(object a) {
         Require(a is Array, "Simulation returned no numerical array.");
@@ -251,6 +252,7 @@ public partial class StaticRunner {
             var bodies=Bodies(doc); var sm=sim.ActiveDoc.StudyManager;
             var result=new {model=Path.GetFullPath(file),sha256=digest,configuration=doc.ConfigurationManager.ActiveConfiguration.Name,
                 configurations=((Array)doc.GetConfigurationNames()).Cast<string>().ToArray(),
+                reference_axes=ReadModelReferenceAxes(doc),
                 studies=Enumerable.Range(0,sm.StudyCount).Select(i=>sm.GetStudy(i).Name).ToArray(),
                 study_inventory=Enumerable.Range(0,sm.StudyCount).Select(i=>{
                     var s=sm.GetStudy(i);
@@ -302,11 +304,21 @@ public partial class StaticRunner {
             var cb=(ICwAddincallback)sw.GetAddInObject("CosmosWorks.CosmosWorks");
             Require(cb!=null,"SOLIDWORKS Simulation add-in unavailable."); sim=cb.CosmosWorks;
             if(args[0]=="inspect") {Inspect(path,dir);return 0;}
+            if(args[0]=="read-thermal-shell") {ReadThermalShell(path,dir);return 0;}
             if(bending!=null) return RunShellBending(bending,bendingHash,dir);
             if(args[0]=="shell-gravity") {ShellGravity(path,dir);return 0;}
             if(args[0]=="read-level") return ReadLevel(path,dir,checkListing);
             if(args[0]=="verify-nonlinear-block") { VerifyNonlinearBlock(path,dir); return 0; }
             if(args[0]=="rerun") {RerunSavedStudy(path,dir);return 0;}
+            if(args[0]=="rerun-shell") {RerunShellArchive(path,dir);return 0;}
+            if(args[0]=="probe-advanced") {ProbeAdvancedStudy(path,dir);return 0;}
+            if(args[0]=="inventory-advanced") {InspectAdvancedModes(path,dir);return 0;}
+            if(args[0]=="export-modal-mesh") {ExportAdvancedModeMesh(path,dir);return 0;}
+            if(args[0]=="export-shell-buckling-mesh") {ExportShellBucklingMesh(path,dir);return 0;}
+            if(args[0]=="reopen-shell-buckling-mesh") {ReopenShellBucklingMesh(path,dir);return 0;}
+            bool modalAssemblyAction=false;
+            RunModalAssemblyAction(args[0],path,dir,ref modalAssemblyAction);
+            if(modalAssemblyAction) return 0;
             bool solidFaceAction=false;
             RunSolidFaceAction(args[0],path,dir,ref solidFaceAction);
             if(solidFaceAction) return 0;

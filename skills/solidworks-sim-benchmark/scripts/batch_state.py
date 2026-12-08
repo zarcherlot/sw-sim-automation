@@ -150,6 +150,36 @@ def check_inputs(root, case):
     return manifest["files"]
 
 
+def check_reference(base, item):
+    path = local_path(base, item["path"])
+    require(sha256(path) == item["sha256"].lower() and
+            ("bytes" not in item or path.stat().st_size == item["bytes"]),
+            f"Handoff artifact differs: {path}")
+    return path
+
+
+def check_toolchain(root, toolchain):
+    versions = read_json(root / "batch.json")["skill_versions"]
+    frozen = local_path(root, versions["static_frozen_path"])
+    manifest = local_path(root, versions["static_manifest_path"])
+    registered, _ = read_record(manifest, versions["static_manifest_sha256"])
+    manifest_reference = toolchain.get("frozen_manifest")
+    if manifest_reference:
+        require(check_reference(manifest.parent, manifest_reference) == manifest,
+                "Handoff froze a different runtime manifest")
+    files = {item["path"]: item for item in registered["files"]}
+    for item in toolchain.get("frozen_skill", []):
+        require(files.get(item["path"]) == item, f"Handoff runtime file differs: {item['path']}")
+        check_reference(frozen, item)
+    inspector = toolchain.get("approved_inspector")
+    if inspector:
+        path = local_path(root.parent, versions["approved_inspector"]["path"])
+        require(path.name == inspector["path"] and versions["approved_inspector"]["sha256"] == inspector["sha256"],
+                "Handoff used another independent inspector")
+        check_reference(path.parent, inspector)
+    return len(toolchain.get("frozen_skill", [])) + bool(manifest_reference) + bool(inspector)
+
+
 def check_handoff(root, case, result_path, expected_sha256):
     input_files = check_inputs(root, case)
     attempt = local_path(root, case["attempt_directory"])
@@ -158,17 +188,61 @@ def check_handoff(root, case, result_path, expected_sha256):
     require(handoff["task_id"] == case["task_id"] and handoff["status"] == "sealed"
             and handoff["input_manifest_sha256"].lower() == case["input_manifest_sha256"].lower(),
             "Handoff does not bind the approved input or a sealed result")
-    input_lists = ("input_files", "approved_input_files")
+    input_lists = ("input_files", "approved_input_files", "input_snapshot_files")
     for key in input_lists:
         if key in handoff:
             require(handoff[key] == input_files, "Handoff input files differ from the approved manifest")
     artifacts = {key: value for key, value in handoff.items() if key not in input_lists}
+    verified_tools = 0
+    toolchain = artifacts.get("toolchain")
+    external_tools = ("frozen_manifest", "frozen_skill", "approved_inspector")
+    if isinstance(toolchain, dict) and any(key in toolchain for key in external_tools):
+        verified_tools = check_toolchain(root, toolchain)
+        artifacts["toolchain"] = {key: value for key, value in toolchain.items() if key not in external_tools}
+    inputs = local_path(root, case["input_directory"])
+    manifest = artifacts.get("input_manifest")
+    verified_input_manifest = 0
+    if isinstance(manifest, dict) and "path" in manifest and "sha256" in manifest:
+        if (attempt / manifest["path"]).resolve() == inputs / "input-manifest.json":
+            require(manifest["sha256"].lower() == case["input_manifest_sha256"].lower(),
+                    "Handoff reference was not approved as input")
+            check_reference(inputs, manifest | {"path": "input-manifest.json"})
+            del artifacts["input_manifest"]
+            verified_input_manifest = 1
     refs = list(walk_file_references(artifacts))
-    require(refs, "Sealed handoff has no fingerprinted artifacts")
+    approved = {item["path"]: item["sha256"].lower() for item in input_files}
+    approved["input-manifest.json"] = case["input_manifest_sha256"].lower()
+    runtime_roots = case.get("approved_dependency_roots", {})
+    frozen = None
+    frozen_files = {}
+    verified_attempt = 0
     for item in refs:
-        path = local_path(attempt, item["path"])
-        require(sha256(path) == item["sha256"].lower(), f"Handoff artifact differs: {path}")
-    return {"path": result.as_posix(), "sha256": expected_sha256.lower(), "verified_files": len(refs)}
+        reference_root = item.get("root")
+        if reference_root == "approved_input":
+            require(approved.get(item["path"]) == item["sha256"].lower(), "Handoff reference was not approved as input")
+            check_reference(inputs, item)
+        elif reference_root == "frozen_skill":
+            if frozen is None:
+                versions = read_json(root / "batch.json")["skill_versions"]
+                frozen = local_path(root, versions["static_frozen_path"])
+                _, manifest = pinned_json(root, versions["static_manifest_path"], versions["static_manifest_sha256"])
+                frozen_files = {entry["path"]: entry for entry in manifest["files"]}
+            entry = frozen_files.get(item["path"])
+            require(entry and entry["sha256"].lower() == item["sha256"].lower()
+                    and ("bytes" not in item or item["bytes"] == entry["bytes"]),
+                    f"Dependency was not recorded in the frozen skill manifest: {item['path']}")
+            check_reference(frozen, entry)
+        elif reference_root in runtime_roots:
+            registered = runtime_roots[reference_root]
+            require(registered["files"].get(item["path"]) == item["sha256"].lower(),
+                    f"Dependency was not pinned for this case: {item['path']}")
+            check_reference(local_path(root.parent, registered["directory"]), item)
+        else:
+            check_reference(attempt, item)
+            verified_attempt += 1
+    require(verified_attempt, "Sealed handoff has no fingerprinted artifacts")
+    return {"path": result.as_posix(), "sha256": expected_sha256.lower(),
+            "verified_files": len(refs) + verified_tools + verified_input_manifest}
 
 
 def begin_dispatch(args, ledger, case, root):

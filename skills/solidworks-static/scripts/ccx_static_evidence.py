@@ -31,6 +31,17 @@ def number(text):
     return value
 
 
+def format_ccx_real(value, precision=14):
+    """Format a real for an inline CalculiX card's 20-character field."""
+    value = float(value)
+    require(isfinite(value), f"Nonfinite CalculiX input: {value}")
+    text = format(value, f".{precision}g")
+    if len(text) > 20:
+        # Thirteen significant digits leave room for a sign and a three-digit exponent.
+        text = format(value, ".13g")
+    return text
+
+
 def digest(path):
     with path.open("rb") as stream:
         return file_digest(stream, "sha256").hexdigest()
@@ -165,7 +176,7 @@ def read_deck(path):
     return StaticDeck(nodes, elements, fixed, loads, groups, young, poisson)
 
 
-def frd_vectors(stream):
+def frd_vectors(stream, width=3):
     vectors = {}
     labels = []
     for line in stream:
@@ -175,11 +186,11 @@ def frd_vectors(stream):
         if line.startswith(" -5"):
             labels.append(line.split()[1])
             continue
-        require(line.startswith(" -1") and len(line.rstrip()) >= 49,
-                "Expected long-format ASCII FRD nodal vectors")
+        require(line.startswith(" -1") and len(line.rstrip()) >= 13 + 12*width,
+                "Expected long-format ASCII FRD nodal values")
         node = int(line[3:13])
         require(node > 0 and node not in vectors, f"Invalid or duplicate FRD node {node}")
-        vectors[node] = tuple(line[i:i+12].strip() for i in (13, 25, 37))
+        vectors[node] = tuple(line[i:i+12].strip() for i in range(13, 13 + 12*width, 12))
     raise ValueError("Truncated FRD vector block")
 
 
@@ -267,9 +278,13 @@ def audit(deck, field, length_unit, force_unit):
 
 
 def c3d10_exterior_faces(deck):
+    require(all(kind == "C3D10" for kind, _ in deck.elements.values()), "Traction audit requires a C3D10 mesh")
+    return c3d10_boundary_facets(connection for _, connection in deck.elements.values())
+
+
+def c3d10_boundary_facets(connectivity):
     incident = defaultdict(list)
-    for kind, connection in deck.elements.values():
-        require(kind == "C3D10", "Traction audit requires a C3D10 mesh")
+    for connection in connectivity:
         for indices in C3D10_FACES:
             face = tuple(connection[index] for index in indices)
             incident[tuple(sorted(face[:3]))].append(face)

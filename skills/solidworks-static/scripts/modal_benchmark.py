@@ -1,0 +1,396 @@
+
+"""Run, seal and independently replay a SOLIDWORKS mesh with a CalculiX modal solve."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime,timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import json
+import math
+import subprocess
+
+import numpy as np
+
+from modal_beam import solve_beam, xy_subspace_alignment
+from modal_ccx import (
+    check_frd_geometry, digest, export_deck, parse_spectrum, read, read_ascii_frd_fields,
+    read_binary_displacements, require, solve, write
+)
+
+RUNTIME=Path(__file__).resolve().parents[1]
+NATIVE=RUNTIME/"scripts/sw-static.ps1"
+CCX=RUNTIME/"solver/ccx_static.exe"
+
+
+def as_ref(path, root):
+    return {"path":path.resolve().relative_to(root.resolve()).as_posix(),"sha256":digest(path)}
+
+
+def pinned(ref, root):
+    path=(root/ref["path"]).resolve()
+    require(path.is_relative_to(root.resolve()) and digest(path)==ref["sha256"],f"Artifact differs: {path}")
+    return path
+
+
+def native_mesh(request, directory, log):
+    cmd=["pwsh","-NoProfile","-File",str(NATIVE),"-Action","export-modal-mesh","-InputFile",str(request),
+         "-OutputDirectory",str(directory),"-NativeWaitSeconds","45"]
+    r=subprocess.run(cmd,capture_output=True,encoding="utf-8",errors="replace",check=False,timeout=300)
+    write(log,{"command":cmd,"exit_code":r.returncode,"stdout":r.stdout,"stderr":r.stderr})
+    require(r.returncode==0,f"Cannot archive the native modal mesh. See {log}")
+
+
+def shapes(path):
+    modes = {}
+    for index, _, vectors in read_ascii_frd_fields(path, {"DISP": 3}):
+        if index is None:
+            continue
+        require(index not in modes, "Duplicate modal displacement block.")
+        modes[index] = vectors
+    return modes
+
+
+def mode_evidence(calc, engine):
+    if engine=="beam":
+        solved=read(calc/"spectrum.json")
+        return solved["modes"], {int(i):row for i,row in solved["signatures"].items()}
+    modes=parse_spectrum(calc/"modal.dat")
+    transfer=read(calc/"transfer.json")
+    deck=calc/"modal.inp"
+    constraints={}
+    region=False
+    for line in deck.read_text(encoding="ascii").splitlines():
+        if line=="*BOUNDARY":
+            region=True
+        elif line.startswith("*"):
+            region=False
+        elif region:
+            node,degree,_=map(int,line.split(",")[:3])
+            if degree<=3:
+                constraints.setdefault(node,[]).append(degree-1)
+    native_ids=transfer["native_ids"]
+    field_path=calc/"modal.frd"
+    field_encoding=transfer.get("field_encoding","ascii")
+    require(field_encoding in ("ascii","binary"),"Unknown modal field encoding.")
+    if field_encoding=="binary":
+        frd_modes=read_binary_displacements(field_path,range(1,len(native_ids)+1),modes)
+    else:
+        frd_modes=shapes(field_path)
+    signature={}
+    for mode in modes:
+        number=mode["mode"]
+        raw=frd_modes.get(number)
+        require(raw is not None and all(i in raw for i in range(1,len(native_ids)+1)),
+                f"Modal vector {number} does not cover the transferred nodes.")
+        vectors=np.array([raw[i] for i in range(1,len(native_ids)+1)],dtype=float)
+        peak=float(np.linalg.norm(vectors,axis=1).max())
+        require(peak>0,"Expected a nonzero modal vector.")
+        squares=np.sum(vectors*vectors,axis=0)
+        frames=transfer.get("cylindrical_transforms",{})
+        residual=0.0
+        for node,axes in constraints.items():
+            vector=raw[node]
+            if str(node) in frames:
+                vector=np.asarray(frames[str(node)]) @ vector
+            residual=max(residual,max(abs(vector[axis]) for axis in axes))
+        signature[number]={"components":(squares/squares.sum()).tolist(),"translation_constraint_residual":float(residual)/peak,
+                           "peak_native_node":native_ids[int(np.argmax(np.linalg.norm(vectors,axis=1)))]}
+    return modes,signature
+
+
+def request_data(card, inputs, study, scale):
+    source=(inputs/card["model"]).resolve()
+    require(source.is_relative_to(inputs.resolve()) and digest(source)==card["model_sha256"],"Approved part changed.")
+    payload={"model":source.as_posix(),"model_sha256":card["model_sha256"],"study":study["name"],
+             "configuration":study["configuration"],"mesh_scale":scale}
+    if study.get("nominal_mesh_mm",card.get("nominal_mesh_mm")) is not None:
+        payload["nominal_mesh_mm"]=study.get("nominal_mesh_mm",card.get("nominal_mesh_mm"))
+    return payload
+
+
+def solve_level(series, calculation, engine):
+    native, output=series/"native", series/engine
+    if engine=="beam":
+        solve_beam(native,output,calculation)
+    else:
+        solve(native,output,calculation,CCX)
+    modes,signatures=mode_evidence(output,engine)
+    write(series/"mode-evidence.json",{"modes":modes,"signatures":signatures})
+
+
+def compute(inputs, attempt, scales, selected):
+    card=read(inputs/"task.json")
+    require(digest(CCX)==card["solver_sha256"],"Pinned CalculiX executable differs.")
+    study_ids={s.get("id",s["name"]) for s in card["studies"]}
+    require(set(selected)<=study_ids,"Requested modal study is not approved.")
+    attempt.mkdir(parents=True,exist_ok=True)
+    journal=attempt/"runs.json"
+    runs=read(journal) if journal.exists() else []
+    errors=[]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending=[]
+        for number,study in enumerate(card["studies"],start=1):
+            sid=study.get("id",study["name"])
+            if selected and sid not in selected:
+                continue
+            for scale in scales:
+                if any(row["study_id"]==sid and row["scale"]==scale for row in runs):
+                    continue
+                prefix=f"s{number}-{round(scale*1000):04d}"
+                series=attempt/prefix
+                trial=0
+                while series.exists():
+                    trial+=1
+                    series=attempt/f"{prefix}-r{trial}"
+                series.mkdir()
+                request=series/"request.json"
+                write(request,request_data(card,inputs,study,scale))
+                engine=study["calculation"].get("engine","ccx")
+                try:
+                    native_mesh(request,series/"native",series/"native-command.json")
+                except (ValueError, subprocess.SubprocessError) as exc:
+                    errors.append(str(exc))
+                    break
+                record={"study_id":sid,"scale":scale,"engine":engine,
+                        "series":series.relative_to(attempt).as_posix()}
+                pending.append((record,pool.submit(solve_level,series,study["calculation"],engine)))
+            if errors:
+                break
+        for record,future in pending:
+            try:
+                future.result()
+            except (ValueError, subprocess.SubprocessError, OSError) as exc:
+                errors.append(f"{record['series']}: {exc}")
+            else:
+                runs.append(record)
+                write(journal,runs)
+    require(not errors,"\n".join(errors))
+
+
+def measured(card, runs, attempt):
+    calculations = {study.get("id", study["name"]): study["calculation"] for study in card["studies"]}
+    all_runs={}
+    for row in runs:
+        folder=(attempt/row["series"]).resolve()
+        require(folder.is_relative_to(attempt),"Modal mesh level path escapes attempt.")
+        record=read(folder/"native/modal-run.json")
+        mesh=read(folder/"native/mesh.json")
+        modes,signature=mode_evidence(folder/row["engine"],row["engine"])
+        if (folder/"mode-evidence.json").is_file():
+            provisional=read(folder/"mode-evidence.json")
+            expected={"modes":modes,"signatures":{str(i):value for i,value in signature.items()}}
+            require(provisional==expected,"Stored modal vector evidence differs.")
+        key=(row["study_id"],row["scale"])
+        require(key not in all_runs,"Repeated modal level.")
+        all_runs[key]={"record":record,"size_mm":mesh["size_m"]*1000,"modes":modes,"signature":signature}
+        calculation = calculations[row["study_id"]]
+        if row["engine"] == "beam" and calculation.get("mode_family") == "xy":
+            all_runs[key]["xy"] = True
+            if "shape_points_m" in calculation:
+                evidence = read(folder/"beam/xy-shapes.json")
+                require(evidence["points_m"] == calculation["shape_points_m"], "XY shape stations differ from the approved card.")
+                all_runs[key]["xy_shapes"] = evidence
+    results=[]
+    for target in card["metrics"]:
+        series=[]
+        sid=target["study_id"]
+        xy_shapes = []
+        for (ident,scale),data in sorted(all_runs.items(),key=lambda row:-row[0][1]):
+            if sid!=ident:
+                continue
+            mode_ids=target["modes"]
+            freqs=[]
+            vectors=[]
+            for i in mode_ids:
+                require(1<=i<=len(data["modes"]),f"Requested modal index {i} is absent.")
+                eigen=data["modes"][i-1]
+                require(eigen["mode"]==i and eigen["hz"]>0 and eigen["eigenvalue_rad2_s2"]>0,
+                        f"Reference mode {i} is not a positive elastic mode.")
+                if data.get("xy"):
+                    require(eigen["family"] == "xy", f"Full-order reference mode {i} is outside the XY family.")
+                freqs.append(eigen["hz"])
+                vectors.append(data["signature"][i])
+            series.append({"mesh_scale":scale,"size_mm":data["size_mm"],"nodes":data["record"]["reopened"]["nodes"],
+                           "elements":data["record"]["reopened"]["elements"],"modes":mode_ids,
+                           "individual_frequencies":freqs,"vectors":vectors,"value":math.fsum(freqs)/len(freqs)})
+            if data.get("xy"):
+                series[-1]["xy_orders"] = [data["modes"][i-1]["xy_order"] for i in mode_ids]
+                series[-1]["frequency_range_hz"] = [min(freqs), max(freqs)]
+                if "xy_shapes" in data:
+                    xy_shapes.append(data["xy_shapes"])
+        require(len(series)>=2, f"{target['key']} requires two native meshes.")
+        coarse,fine=series[-2:]
+        change=abs(coarse["value"]-fine["value"])/fine["value"]
+        spectral=max(abs(a-b)/b for a,b in zip(coarse["individual_frequencies"],fine["individual_frequencies"]))
+        grew=coarse["nodes"]<fine["nodes"] and coarse["elements"]<fine["elements"]
+        field=max(v["translation_constraint_residual"] for s in series for v in s["vectors"])
+        results.append({"key":target["key"],"study_id":sid,"unit":"Hz","value":fine["value"],"levels":series,
+                        "fine_mesh_relative_change":change,"worst_member_mesh_change":spectral,"mesh_growth":grew,
+                        "mesh_gate":grew and spectral<=card["frequency_mesh_relative"],
+                        "translation_constraint_residual":field,
+                        "translation_constraint_gate":field<=card["translation_constraint_relative"]})
+        if xy_shapes:
+            require(len(xy_shapes) == len(series), "Incomplete XY shape coverage across beam meshes.")
+            alignment = xy_subspace_alignment(*xy_shapes[-2:], target["modes"])
+            alignment["mesh_scales"] = [coarse["mesh_scale"], fine["mesh_scale"]]
+            threshold = calculations[sid].get("xy_subspace_mac_min")
+            if threshold is not None:
+                require(0 < threshold <= 1, "XY subspace MAC threshold must be in (0, 1].")
+                results[-1]["xy_subspace_gate"] = min(alignment["mac"]) >= threshold
+                alignment["threshold"] = threshold
+            results[-1]["xy_subspace"] = alignment
+    return results
+
+
+def seal(inputs, attempt):
+    manifest=inputs/"input-manifest.json"
+    card=read(inputs/"task.json")
+    runs=read(attempt/"runs.json")
+    metrics=measured(card,runs,attempt)
+    files=[as_ref(f,attempt) for f in sorted(attempt.rglob("*")) if f.is_file()]
+    output=attempt/"case-result.json"
+    require(not output.exists(),"Result is already sealed.")
+    write(output,{"schema_version":1,"task_id":card["task_id"],"status":"sealed","input_manifest_sha256":digest(manifest),
+                  "input_files":read(manifest)["files"],"native_runs":runs,"artifacts":files,"measurements":metrics,
+                  "method":card["solver_method"]})
+    print(json.dumps({"case_result":output.as_posix(),"sha256":digest(output)}))
+
+
+def verify(inputs, attempt, reported, thread, output):
+    card=read(inputs/"task.json")
+    result=attempt/"case-result.json"
+    manifest=inputs/"input-manifest.json"
+    sealed=read(result)
+    require(digest(result)==reported and sealed["task_id"]==card["task_id"] and digest(manifest)==sealed["input_manifest_sha256"],
+            "Seal or case identity differs.")
+    for entry in read(manifest)["files"]:
+        path=pinned(entry,inputs)
+        require(path.stat().st_size==entry["bytes"],"Approved input length differs.")
+    require(digest(CCX)==card["solver_sha256"],"Pinned CalculiX executable differs.")
+    for entry in sealed["artifacts"]:
+        pinned(entry,attempt)
+    for run in sealed["native_runs"]:
+        approved=[s for s in card["studies"] if s.get("id",s["name"])==run["study_id"]]
+        require(len(approved)==1,"Unknown or ambiguous study.")
+        study=approved[0]
+        loc=(attempt/run["series"]).resolve()
+        require(loc.is_relative_to(attempt),"Unapproved modal output path.")
+        engine=study["calculation"].get("engine","ccx")
+        require(run["engine"]==engine,"Independent solver differs from the approved mode.")
+        native,calc=loc/"native",loc/engine
+        request=read(native/"request.json")
+        require(request==request_data(card,inputs,study,run["scale"]),"Native request differs from the approved study.")
+        summary=read(native/"modal-run.json")
+        require(summary["study"]==request["study"] and summary["configuration"]==request["configuration"] and
+                summary["source_sha256"]==request["model_sha256"] and summary["mesh_scale"]==request["mesh_scale"] and
+                summary["native_solver_invoked"] is False,"Native mesh provenance differs.")
+        reopen=summary["reopened"]
+        for name in ("nodes","elements"):
+            hashes=[digest(native/directory/(name+".csv")) for directory in ("mesh-live","mesh-reopened")]
+            require(hashes==[reopen[name+"_sha256"]]*2, f"Native mesh {name} do not match on reopening.")
+        with TemporaryDirectory(prefix="sw-modal-deck-") as folder:
+            if engine=="beam":
+                archived=read(calc/"spectrum.json")
+                modes,signatures=solve_beam(native,Path(folder),study["calculation"])
+                require(len(modes)==len(archived["modes"]) and all(
+                    a["mode"]==b["mode"] and math.isclose(a["hz"],b["hz"],rel_tol=2e-7,abs_tol=4e-4)
+                    for a,b in zip(modes,archived["modes"])),"Independent beam eigenproblem did not replay.")
+                if study["calculation"].get("mode_family") == "xy":
+                    require([(row["family"], row["xy_order"]) for row in modes] ==
+                            [(row["family"], row["xy_order"]) for row in archived["modes"]],
+                            "The replayed full-order XY family differs.")
+                    if "shape_points_m" in study["calculation"]:
+                        original = read(calc/"xy-shapes.json")
+                        replayed = read(Path(folder)/"xy-shapes.json")
+                        for target in card["metrics"]:
+                            if target["study_id"] == run["study_id"]:
+                                alignment = xy_subspace_alignment(original, replayed, target["modes"])
+                                require(min(alignment["mac"]) > 1-1e-7, "The replayed XY modal subspace differs.")
+            else:
+                regenerated=export_deck(native,Path(folder),study["calculation"])
+                require(digest(regenerated)==digest(calc/"modal.inp"),"CalculiX deck differs from native mesh transfer.")
+                require(read(calc/"transfer.json").get("field_encoding","ascii")==
+                        study["calculation"].get("field_encoding","ascii"),"Modal field encoding differs from the approved calculation.")
+                recorded=read(calc/"spectrum.json")
+                geometry=check_frd_geometry(regenerated,calc/"modal.frd")
+                require(recorded.get("geometry_verification",geometry)==geometry,"Archived FRD geometry verification differs.")
+                require(recorded["modes"]==parse_spectrum(calc/"modal.dat") and
+                        recorded["solver_sha256"]==card["solver_sha256"] and
+                        b"*ERROR" not in (calc/"ccx.stdout").read_bytes().upper(),"CalculiX archive differs.")
+                count=study["calculation"].get("rigid_modes")
+                if count is not None:
+                    frequencies=[x["hz"] for x in recorded["modes"]]
+                    require(len(frequencies)>count and all(abs(f)<abs(frequencies[count])*1e-3 for f in frequencies[:count]),
+                            "Independent spectrum does not show the expected leading rigid modes.")
+    metrics=measured(card,sealed["native_runs"],attempt)
+    require(metrics==sealed["measurements"],"Modal samples do not agree with the seal.")
+    studies=[]
+    for sid in dict.fromkeys(row["study_id"] for row in metrics):
+        rows=[row for row in metrics if row["study_id"]==sid]
+        controlling=max(rows,key=lambda row:row["worst_member_mesh_change"])
+        studies.append({"id":sid,"metric":{"key":controlling["key"],"unit":"Hz"},"levels":controlling["levels"],
+                        "fine_mesh_relative_change":controlling["worst_member_mesh_change"]})
+    checks={"all_published_metrics_sampled":len(metrics)==len(card["metrics"]),
+            "frequency_mesh_gates":all(row["mesh_gate"] for row in metrics),
+            "modal_translation_constraints":all(row["translation_constraint_gate"] for row in metrics)}
+    subspace_gates = [row["xy_subspace_gate"] for row in metrics if "xy_subspace_gate" in row]
+    if subspace_gates:
+        checks["modal_xy_subspaces"] = all(subspace_gates)
+    output.parent.mkdir(parents=True,exist_ok=True)
+    write(output,{"schema_version":1,"task_id":card["task_id"],"case_thread_id":thread,"inputs_verified":True,
+                  "native_reopen_verified":True,"native_result_scope":"mesh only","method":sealed["method"],
+                  "physical_checks_passed":all(checks.values()),"checks":checks,"case_result":result.as_posix(),
+                  "case_result_sha256":reported,"verified_utc":datetime.now(timezone.utc).isoformat(),
+                  "studies":studies,"metrics":metrics})
+    print(json.dumps({"verification":output.as_posix(),"sha256":digest(output),"checks":checks}))
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("inputs",type=Path)
+    parser.add_argument("attempt",type=Path)
+    actions=parser.add_subparsers(dest="command",required=True)
+    launch=actions.add_parser("solve")
+    launch.add_argument("--scale",type=float,action="append")
+    launch.add_argument("--study",action="append",default=[])
+    actions.add_parser("seal")
+    proof=actions.add_parser("verify")
+    proof.add_argument("reported")
+    proof.add_argument("thread")
+    proof.add_argument("receipt",type=Path)
+    step = actions.add_parser("step-response", help="Reconstruct a constant step load on a verified modal basis.")
+    step.add_argument("card", type=Path, help="Modal projection card relative to the input directory.")
+    plate = actions.add_parser("plate-projection", help="Build a thick-plate pressure projection on a reopened rectangular Tri6 mesh.")
+    plate.add_argument("card", type=Path, help="Verified saved plate settings and pinned mesh tables.")
+    curve = actions.add_parser("curve-response", help="Reconstruct a tabulated load and sample the declared time windows.")
+    curve.add_argument("card", type=Path, help="Modal projection card relative to the input directory.")
+    harmonic = actions.add_parser("harmonic-response", help="Compute a steady-state frequency sweep and channel-specific peaks.")
+    harmonic.add_argument("card", type=Path, help="Harmonic projection card relative to the input directory.")
+    random = actions.add_parser("pressure-psd", help="Compute one-sided auto-PSD peaks and band RMS for a fully coherent pressure.")
+    random.add_argument("card", type=Path, help="Pressure projection card relative to the input directory.")
+    args=parser.parse_args()
+    inputs,attempt=args.inputs.resolve(),args.attempt.resolve()
+    if args.command=="solve":
+        scales=args.scale or [1.0,0.75]
+        require(all(math.isfinite(s) and s>0 for s in scales) and len(set(scales))==len(scales),"Invalid modal mesh scale.")
+        compute(inputs,attempt,scales,args.study)
+    elif args.command=="seal":
+        seal(inputs,attempt)
+    elif args.command in ("step-response", "curve-response", "harmonic-response", "pressure-psd", "plate-projection"):
+        path = (inputs / args.card).resolve()
+        require(path.is_relative_to(inputs), "The modal response card must be inside the input directory.")
+        if args.command == "plate-projection":
+            from modal_plate import run_plate
+            print(run_plate(path, attempt))
+        elif args.command in ("harmonic-response", "pressure-psd"):
+            from modal_harmonic_response import run_sweep
+            print(run_sweep(path, attempt, random_pressure=args.command == "pressure-psd"))
+        else:
+            from modal_step_response import run_card
+            print(run_card(path, attempt, tabulated=args.command == "curve-response"))
+    else:
+        verify(inputs,attempt,args.reported,args.thread,args.receipt.resolve())
+
+
+if __name__=="__main__":
+    main()

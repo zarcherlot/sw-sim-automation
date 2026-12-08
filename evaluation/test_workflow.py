@@ -9,6 +9,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
+if __package__:
+    from .reference_comparison import point_comparison
+else:
+    from reference_comparison import point_comparison
+
 
 REPO = Path(__file__).resolve().parents[1]
 CLI = REPO / "skills/solidworks-static/scripts/sw-static.ps1"
@@ -237,6 +242,39 @@ class Workflow(unittest.TestCase):
         legacy = verify()
         self.assertTrue(legacy["ok"])
         self.assertEqual(legacy["solver_listing"]["status"], "not_recorded")
+        original_request = read(request)
+        write(request, dict(original_request, displacement_component="UY"))
+        shutil.copyfile(request, run / "request.json")
+        write(run / "rerun.json", dict(read(run / "rerun.json"), step=1))
+        inventory()
+        self.assertIn("Missing requested signed displacement evidence", verify(2)["error"])
+        component = dict(schema="saved-static-displacement-component/1", component="UY",
+                         coordinate_frame="model_global", region="all_mesh_nodes", unit="mm", step=1,
+                         cwr=cwr.name, cwr_sha256=sha(cwr),
+                         minimum=dict(node=9, value=-.4, xyz_m=[0, 1, 0]),
+                         maximum=dict(node=8, value=.25, xyz_m=[0, 0, 1]))
+        live_component = run / "displacement-component-live.json"
+        reopened_component = run / "displacement-component-reopened.json"
+        write(live_component, component)
+        write(reopened_component, component)
+        inventory()
+        self.assertTrue(verify()["ok"])
+        write(reopened_component, dict(component, cwr_sha256="f" * 64))
+        inventory()
+        self.assertIn("different result database", verify(2)["error"])
+        altered = copy.deepcopy(component)
+        altered["minimum"]["value"] = -.2
+        write(reopened_component, altered)
+        inventory()
+        self.assertIn("Signed displacement extrema differ", verify(2)["error"])
+        write(reopened_component, dict(component, component="UX"))
+        inventory()
+        self.assertIn("displacement definition differs", verify(2)["error"])
+        write(request, original_request)
+        shutil.copyfile(request, run / "request.json")
+        live_component.unlink()
+        reopened_component.unlink()
+        inventory()
         write(run / "definition.json", dict(study="Load B", configuration="Default"))
         inventory()
         self.assertIn("definition", verify(2)["error"])
@@ -522,6 +560,28 @@ class Workflow(unittest.TestCase):
             "metric.region.coordinate_m", "metric.unit", "reference.tolerance",
         })
 
+    def test_point_reference_accepts_psi_and_lbf_with_sourced_tolerance(self):
+        reference_template = self.independent_reference()
+        for quantity, unit, si_unit, si_value in (
+            ("stress", "psi", "MPa", 6.894757293168361),
+            ("force", "lbf", "N", 4448.2216152605),
+        ):
+            with self.subTest(quantity=quantity, unit=unit):
+                reference = copy.deepcopy(reference_template)
+                reference["metric"].update(quantity=quantity, unit=unit)
+                reference["value"] = 1000.0
+                reference["tolerance"].update(unit=unit, absolute=1e-8, relative=0)
+                observed = dict(reference, numerically_valid=True, value=si_value,
+                                metric=dict(reference["metric"], unit=si_unit))
+                result = point_comparison(observed, reference)
+                self.assertEqual(result["compliance"], "met")
+                self.assertAlmostEqual(result["comparison"]["value"], 1000.0)
+
+                reference.pop("tolerance")
+                result = point_comparison(observed, reference)
+                self.assertEqual(result["compliance"], "indeterminate")
+                self.assertEqual([issue["reason"] for issue in result["issues"]], ["missing_tolerance"])
+
     def test_reference_is_only_read_after_verification(self):
         reference = self.independent_reference()
         self.make_seal()
@@ -556,6 +616,84 @@ class Workflow(unittest.TestCase):
         files = [dict(path=file.relative_to(self.run).as_posix(), length=file.stat().st_size, sha256=sha(file))
                  for file in sorted(self.run.rglob("*")) if file.is_file()]
         write(self.seal, dict(schema="saved-static-study/1", files=files))
+
+    def test_saved_shell_scenario_verifies_signed_pressure_and_native_definitions(self):
+        self.run = self.work / "shell scenario"
+        self.run.mkdir()
+        source_study = "Load A"
+        study = source_study + " - Scenario"
+        configuration = "Default"
+        scenario = dict(thickness_mm=2.4, pressure_psi=30)
+        request = self.run / "request.json"
+        write(request, dict(model=str(self.model), study=source_study, configuration=configuration,
+                            shell_stress_components=[], scenario=scenario))
+        source_pressure = dict(unit="swsStrengthUnitPSI", value=-10, reverse_direction=True)
+        rebuilt_pressure = dict(source_pressure, value=-30)
+        def definition(name, pressure):
+            return dict(study=name, configuration=configuration,
+                        boundaries=[dict(type_code=1, state=0, parameters=pressure)])
+
+        readback = dict(scenario, pressure_psi_signed=-30, pressure_reverse_direction=True)
+        records = {
+            "definition-original.json": definition(source_study, source_pressure),
+            "definition.json": definition(study, rebuilt_pressure),
+            "definition-reopened.json": definition(study, rebuilt_pressure),
+            "scenario-source-pressure.json": dict(parameters=source_pressure),
+            **{name: readback for name in ("scenario.json", "scenario-saved.json", "scenario-reopened.json")},
+        }
+        for name, record in records.items():
+            write(self.run / name, record)
+        result = dict(nodes=3, elements=1, ures_max_mm=dict(node=1, value=.5, xyz_m=[0, 0, 0]),
+                      von_nodal_max_MPa=dict(node=1, value=1, xyz_m=[0, 0, 0]))
+        for name in ("live.json", "reopened.json"):
+            write(self.run / name, result)
+        write(self.run / "mesh.json", dict(code=0, nodes=3, elements=1))
+        write(self.run / "solver.json", dict(code=0))
+        model, cwr = self.run / "shell.sldprt", self.run / "shell.CWR"
+        model.write_bytes(b"synthetic shell part")
+        cwr.write_bytes(b"synthetic shell results")
+        write(self.run / "rerun.json", dict(study=study, source_study=source_study, configuration=configuration,
+                                          source_sha256=sha(self.model), model=model.name, cwr=cwr.name,
+                                          reopen_matched=True, reopened=result))
+        tables = {}
+        for stage in ("live-fields", "reopened-fields"):
+            folder = self.run / stage
+            folder.mkdir()
+            for name in ("nodes.csv", "elements.csv", "translations.csv", "reactions.csv",
+                         "stress-top-VON.csv", "stress-bottom-VON.csv"):
+                path = folder / name
+                path.write_text(f"synthetic {name}\n", encoding="utf-8")
+                tables[name] = sha(path)
+        write(self.run / "shell-fields.json", dict(schema="saved-shell-field-tables/1", step=1, study=study,
+                                                   configuration=configuration, model_sha256=sha(model),
+                                                   cwr_sha256=sha(cwr), live=tables, reopened=tables))
+
+        def verify(code=0):
+            self.write_saved_manifest()
+            return json.loads(self.native("verify", self.seal, code=code, RunDirectory=self.run,
+                                          InputsFile=request, ExpectedSha256=sha(self.seal)))
+
+        self.assertTrue(verify()["ok"])
+        conflicts = {
+            "scenario-reopened.json": dict(readback, pressure_psi_signed=-10),
+            "definition.json": definition(study, dict(rebuilt_pressure, reverse_direction=False)),
+            "definition-reopened.json": definition(study, dict(rebuilt_pressure, value=-10)),
+            "definition-original.json": definition(source_study, dict(source_pressure, value=10)),
+        }
+        for name, conflict in conflicts.items():
+            with self.subTest(file=name):
+                write(self.run / name, conflict)
+                try:
+                    self.assertIn(name, verify(2)["error"])
+                finally:
+                    write(self.run / name, records[name])
+        original = definition(source_study, None)
+        original["boundaries"][0]["detail_error"] = "Close saved pressure readback returned 3"
+        write(self.run / "definition-original.json", original)
+        write(self.run / "scenario-source-pressure.json", dict(parameters=source_pressure, close_code=3))
+        self.assertTrue(verify()["ok"])
+        write(self.run / "scenario-source-pressure.json", dict(parameters=source_pressure, close_code=0))
+        self.assertIn("definition-original.json", verify(2)["error"])
 
     def saved_submission(self):
         self.run = self.run / "saved study"
@@ -619,6 +757,111 @@ class Workflow(unittest.TestCase):
             value=.000375, source="Independent synthetic results",
             tolerance=dict(unit="m", absolute=.00005, relative=0, source="Approved software replay tolerance"),
         )
+
+    def test_saved_shell_verifies_stress_digests_and_global_si_reaction_listing(self):
+        self.saved_submission()
+        request = self.work / "saved-request.json"
+        write(request, dict(read(request), shell_stress_components=["SX"]))
+        shutil.copyfile(request, self.run / "request.json")
+
+        tables = ["nodes.csv", "elements.csv", "translations.csv", "reactions.csv",
+                  "stress-top-SX.csv", "stress-bottom-SX.csv", "stress-top-VON.csv", "stress-bottom-VON.csv"]
+        digests = {}
+        for stage in ("live-fields", "reopened-fields"):
+            folder = self.run / stage
+            folder.mkdir()
+            for name in tables:
+                file = folder / name
+                file.write_text("synthetic sealed field\n", encoding="ascii")
+                digests[name] = sha(file)
+        summary = read(self.run / "rerun.json")
+        fields_path = self.run / "shell-fields.json"
+        fields = dict(
+            schema="saved-shell-field-tables/1", step=1, study=summary["study"],
+            configuration=summary["configuration"], model_sha256=sha(self.run / summary["model"]),
+            cwr_sha256=sha(self.run / summary["cwr"]), live=digests, reopened=digests,
+        )
+        write(fields_path, fields)
+
+        listing = self.run / "solver-logs/work.OUT"
+        listing.parent.mkdir()
+        solver_header = ("International System of Units, SI, is used for all input/output data.\n"
+                         "(NUMNP) = 27\n(NUME) = 8\n(NLCASE) = 1\n(ITHERM) = 1\n"
+                         "MAXIMUM RESULTANT DISPLACEMENT\nNODE 11\nMAX. 3.75000E-04\n")
+        reaction_table = ("R E A C T I O N   F O R C E   F O R   LOAD CASE NO.  1\n"
+                          "********\n\nNODE CSYS    Fx Fy Fz Mx My Mz\n"
+                          "FOR REQUESTED     (Global Cartesian Coord. System)\n"
+                          "NODES    FX FY FZ MX MY MZ\n"
+                          "Total React. 0.9259E-05 0.9766D-03 -.7889E-30 0 0 -.4768E-06\n")
+
+        def verify(text):
+            listing.write_text(text, encoding="ascii")
+            self.write_saved_manifest()
+            result = json.loads(self.native("verify", self.seal, RunDirectory=self.run,
+                                            InputsFile=request, ExpectedSha256=sha(self.seal)))
+            self.assertTrue(result["ok"])
+            return result["solver_listing"]
+
+        result = verify(solver_header + reaction_table)
+        self.assertEqual(result["status"], "shell_displacement_matched")
+        self.assertEqual(result["reaction_total"], dict(
+            coordinate_frame="model_global", scope="requested_nodes", load_case=1,
+            force_N=[9.259e-6, .0009766, -7.889e-31], nodal_couples_Nm=[0, 0, -4.768e-7],
+        ))
+        for unsupported_table in ("", reaction_table * 2,
+                                  reaction_table.replace("Global Cartesian", "Local Cartesian"),
+                                  reaction_table.replace("CASE NO.  1", "CASE NO.  2")):
+            with self.subTest(table=unsupported_table):
+                self.assertIsNone(verify(solver_header + unsupported_table)["reaction_total"])
+        self.assertEqual(verify(solver_header.replace("International System of Units, SI", "English units")
+                                + reaction_table)["status"], "unsupported_listing")
+
+        write(fields_path, dict(fields, identical_signed_stress_components=["SX"]))
+        self.assertEqual(verify(solver_header + reaction_table)["status"], "shell_displacement_matched")
+        for incorrect in ([], ["SX", "VON"]):
+            with self.subTest(identical_signed_stress_components=incorrect):
+                write(fields_path, dict(fields, identical_signed_stress_components=incorrect))
+                self.write_saved_manifest()
+                rejection = self.native("verify", self.seal, RunDirectory=self.run, InputsFile=request,
+                                        ExpectedSha256=sha(self.seal), code=2)
+                self.assertIn("Identical signed shell stress components disagree", rejection)
+
+        for stage in ("live-fields", "reopened-fields"):
+            bottom = self.run / stage / "stress-bottom-SX.csv"
+            bottom.write_text("id,stress_MPa\n1,-1\n", encoding="ascii")
+        digests[bottom.name] = sha(bottom)
+        write(fields_path, dict(fields, identical_signed_stress_components=[]))
+        self.assertEqual(verify(solver_header + reaction_table)["status"], "shell_displacement_matched")
+
+    def test_saved_study_verifies_explicit_unmeshed_curvature_size(self):
+        self.saved_submission()
+        request_path = self.work / "saved-request.json"
+        request = dict(read(request_path), unmeshed_global_size_mm=25)
+        write(request_path, request)
+        shutil.copyfile(request_path, self.run / "request.json")
+
+        def verify(code=0):
+            self.write_saved_manifest()
+            return json.loads(self.native("verify", self.seal, code=code, RunDirectory=self.run,
+                                          InputsFile=request_path, ExpectedSha256=sha(self.seal)))
+
+        self.assertIn("Missing unmeshed curvature mesh evidence", verify(2)["error"])
+        mesh_path = self.run / "mesh.json"
+        mesh = dict(read(mesh_path), size_m=.02, tolerance_m=.016, mesher=1, quality=1, controls=0)
+        write(mesh_path, mesh)
+        result = dict(mesh, curvature_max_m=.02, curvature_min_m=.016)
+        receipt = dict(schema="saved-static-unmeshed-curvature/1", mesh_scale=.8, nominal_global_size_mm=25,
+                       source_mesh_state=0, source_mesher=1, source_quality=1, source_controls=0,
+                       native_recommended_maximum_m=.03, native_recommended_minimum_m=.02, result=result)
+        receipt_path = self.run / "mesh-length-basis.json"
+        write(receipt_path, receipt)
+        self.assertTrue(verify()["ok"])
+        write(receipt_path, dict(receipt, result=dict(result, curvature_min_m=.015)))
+        self.assertIn("mesh bounds differ", verify(2)["error"])
+        write(receipt_path, dict(receipt, mesh_scale=1))
+        self.assertIn("approved nominal size or scale", verify(2)["error"])
+        write(receipt_path, dict(receipt, source_mesh_state=1))
+        self.assertIn("mesh state, mesher, quality, or build status differs", verify(2)["error"])
 
     def test_saved_study_grades_verified_displacement_and_stress(self):
         reference = self.saved_submission()

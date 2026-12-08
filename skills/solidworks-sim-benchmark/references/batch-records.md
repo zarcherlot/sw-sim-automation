@@ -45,8 +45,12 @@ python -B $batchTool --batch $ledger record-review-results $taskId $comparisonJs
 ## 验封凭证
 
 - 算例会话将 `case-result.json` 写入尝试目录，字段包括 `schema_version: 1`、`task_id`、`status: sealed`、`input_manifest_sha256`。各档原生清单、请求、字段结果与核验资料用 `{"path": "相对路径", "sha256": "摘要"}` 登记。会话交付该 JSON 路径和独立报出的 SHA-256。已有无版本字段的首版交接按版本 1 核验。
-- `check-handoff` 核对输入和交接文件完整性。主会话另用实际冻结版技能的 `sw-static.ps1 -Action verify` 验证原生封存，再按工况核对数值证据。独立验封 JSON 至少登记 `task_id`、`case_thread_id`、`inputs_verified: true`、`native_reopen_verified: true`、`case_result`、`case_result_sha256`，以及本次工况的实际核验结论。
+- 封存引用默认为相对尝试目录。引用批准输入时添加 `"root": "approved_input"`，按批准清单或清单自身的已登记 SHA-256 核验。若交付包含 `toolchain.frozen_skill`，使用冻结运行时清单中各文件的原记录。`toolchain.frozen_manifest` 和 `toolchain.approved_inspector` 按批次登记的实际清单和只读检查器核验。
+- `root: frozen_skill` 的直接依赖引用按批次冻结清单和磁盘摘要核对。可单独登记某件已批准的辅助工具。该件的 `approved_dependency_roots` 为每个工具根记录数据集内目录和指定文件的 SHA-256，验封仅接受已登记文件。
+- 已有交付的 `input_snapshot_files` 按批准输入清单校验。顶层 `input_manifest` 的旧式相对引用须精确解析到该件批准的 `input-manifest.json`。
+- `check-handoff` 核对输入和交接文件完整性。主会话按工况选择冻结运行时的验封入口。静力原生重放可用 `sw-static.ps1 -Action verify`。批次采用原生网格和独立模态求解时，使用该批次的模态验封入口核对 CWR、重开节点和连接、转译输入重放及独立模态证据，并查验材料和支承的读回记录。用 `native_result_scope` 和 `method` 记录各自来源。独立验封 JSON 至少登记 `task_id`、`case_thread_id`、`inputs_verified: true`、`native_reopen_verified: true`、`case_result`、`case_result_sha256`，以及本次工况的实际核验结论。
 - 评测回合将评分 JSON 写在封存工件之外，包含 `task_id`、`review_key`、`numerical_status`（`met`、`unmet` 或 `indeterminate`）、`independent_verification` 和 `independent_verification_sha256`。按现有独立评分入口及数据集源档生成实际参考、取值口径与偏差。主 session 传入已验封记录及其 SHA-256。
+- 频率评测从独立验封的 `metrics` 取值，按工况、模态编号、振型和单位核对发布表格的行。发布表同时给出理论值和软件结果时，沿用任务指定的比较列并保留另一列。发布未给验收容差时，数值达标结论填 `indeterminate`，网格和约束门槛单独报告。
 
 ## 沉淀记录
 
@@ -63,6 +67,10 @@ python -X utf8 -B (Join-Path $skillDir 'scripts/refresh_workbook.py') --config (
 ```
 
 新评测优先把各项报告数值写到 `comparison.json` 的 `metrics`，按候选输出键保存 `unit`、`value`、`reference_value`、`relative_tolerance` 或 `absolute_tolerance`。多工况另写 `study_id` 对应验封记录。旧评测的位移字段仍可汇入。历史记录时间取来源文件的保存时间，批次记录采用阶段落账时间，均在 Excel 中显示为北京时间。
+
+逐项用 `value` 记录与发布参考同口径的比较值。发布采用幅值时，从已验封的带符号数值取幅值，在 `native_signed_value` 保留原值并注明取幅值的出处。发布表的符号约定无法确认时，记录实际载荷方向和原生分量，幅值差标为描述性差值。
+
+NAFEMS 官方结果表同时列出 `Reference` 与 `SOLIDWORKS Simulation` 时，按同一行的工况、取样定义和单位读取两列。把独立参考写入 `reference_value`，把发布的软件结果写入 `published_solidworks_value`。发布资料缺少验收容差时，记录描述性偏差，并将该指标的 `numerical_status` 记为 `indeterminate`。
 
 若 `case-result.json` 附带顶层 `input_files`，原样复制批次批准的 `input-manifest.json` 中 `files` 清单。已有交付采用 `approved_input_files` 时，同样逐项对照批准清单；两者并存时分别核验。验封读取批准输入目录，封存工件使用尝试目录内的相对路径。
 
