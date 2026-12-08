@@ -114,12 +114,24 @@ def tetra_entities(tetra, width):
     return np.concatenate([tetra[:, slots] for slots in combinations(range(4), width)])
 
 
-def plane_triangles(points, triangles, at_m, tolerance_m):
-    on_plane = np.abs(points[:, 2] - at_m) <= tolerance_m
+def region_plane(plan, role):
+    spec = plan.get(role+"_plane")
+    if spec is None:
+        sign = -1 if role=="support" else 1
+        return np.array([0.,0.,sign]), sign*number(plan[role+"_z_mm"],role+" plane")
+    normal = np.asarray(spec["outward_normal"],dtype=float)
+    point = np.asarray(spec["point_mm"],dtype=float)
+    require(normal.shape==point.shape==(3,) and np.isfinite(normal).all() and np.isfinite(point).all()
+            and abs(np.linalg.norm(normal)-1)<1e-8, "Expected an approved plane point and outward unit normal")
+    return normal,float(normal@point)
+
+
+def plane_triangles(points, triangles, at_m, tolerance_m, normal=(0,0,1)):
+    on_plane = np.abs(points @ normal - at_m) <= tolerance_m
     surface = triangles[np.all(on_plane[triangles], axis=1)]
     nodes = np.unique(surface)
     require(len(nodes) and np.array_equal(nodes, np.flatnonzero(on_plane)),
-            f"Exterior triangles do not cover the exported plane at z={at_m} m")
+             f"Exterior triangles do not cover the approved plane at offset {at_m} m")
     return nodes, surface
 
 
@@ -136,11 +148,25 @@ def plane_geometry(areas, centroids):
 
 
 def foot_geometry(triangles, areas, centroids):
-    """The parametric bracket has two disjoint feet on opposite sides of x=0."""
-    groups = (centroids[:, 0] < 0, centroids[:, 0] > 0)
-    require(all(group.any() for group in groups) and np.all(groups[0] | groups[1])
-            and not np.intersect1d(triangles[groups[0]], triangles[groups[1]]).size, "Expected two separate foot undersides")
-    return [plane_geometry(areas[group], centroids[group]) for group in groups]
+    """Measure edge-connected support patches in any coordinate frame."""
+    parents = list(range(len(triangles)))
+    owner = {}
+
+    def root(i):
+        while parents[i] != i:
+            parents[i] = parents[parents[i]]
+            i = parents[i]
+        return i
+
+    for i, triangle in enumerate(triangles):
+        for pair in combinations(sorted(triangle),2):
+            previous = owner.setdefault(pair,i)
+            parents[root(i)] = root(previous)
+    groups = {}
+    for i in range(len(triangles)):
+        groups.setdefault(root(i),[]).append(i)
+    patches = [plane_geometry(areas[group],centroids[group]) for group in groups.values()]
+    return sorted(patches,key=lambda patch: patch["centroid_mm"])
 
 
 def audit_source_fields(mesh, points, displacement, triangles, summary, plan):
@@ -165,13 +191,15 @@ def audit_source_fields(mesh, points, displacement, triangles, summary, plan):
     require(summary["dofs"] == 3 * p2_nodes, "Published DOF count does not match a three-component Tet P2 field")
 
     tolerance_m = plan["mesh_plane_tolerance_mm"] / 1000
-    foot_nodes, foot = plane_triangles(points, triangles, plan["support_z_mm"] / 1000, tolerance_m)
+    support_normal, support_at = region_plane(plan,"support")
+    seat_normal, seat_at = region_plane(plan,"seat")
+    foot_nodes, foot = plane_triangles(points, triangles, support_at / 1000, tolerance_m,support_normal)
     foot_areas, foot_centers = triangle_geometry(points, foot)
-    seat_nodes, seat = plane_triangles(points, triangles, plan["seat_z_mm"] / 1000, tolerance_m)
+    seat_nodes, seat = plane_triangles(points, triangles, seat_at / 1000, tolerance_m,seat_normal)
     seat_areas, seat_centers = triangle_geometry(points, seat)
     magnitudes_mm = np.linalg.norm(displacement, axis=1) * 1000
     peak = int(np.argmax(magnitudes_mm))
-    down_mm = -1000 * displacement[:, 2]
+    down_mm = -1000 * (displacement @ seat_normal)
     lengths_mm = np.linalg.norm(mesh.points[edges[:, 0]] - mesh.points[edges[:, 1]], axis=1) * 1000
     return {
         "bbox_mm": (1000 * np.r_[points.min(axis=0), points.max(axis=0)]).tolist(),
@@ -203,27 +231,39 @@ def check_published_conditions(record, summary, source, plan, proof, inspection)
     for published_key, key in (("young_modulus_Pa", "young_pa"), ("poisson_ratio", "poisson"), ("density_kg_m3", "density_kg_m3")):
         close(material[published_key], plan["material"][key], f"published material {key}")
     boundaries = record["boundary_conditions"]
-    for plane, level in (("fixed_plane_m", "support_z_mm"), ("traction_plane_m", "seat_z_mm")):
-        axis, _, coordinate = boundaries[plane].partition("=")
-        require(axis == "z", f"Original {plane} is not a z plane")
-        close(float(coordinate) * 1000, plan[level], plane)
+    for plane, role in (("fixed_plane_m", "support"), ("traction_plane_m", "seat")):
+        normal, offset = region_plane(plan,role)
+        published = boundaries[plane]
+        if isinstance(published,dict):
+            actual = np.asarray(published["normal"],dtype=float)
+            point = np.asarray(published["point_m"],dtype=float)
+        else:
+            axis, separator, coordinate = published.partition("=")
+            require(separator and axis in ("x","y","z"), f"Unsupported published plane definition for {plane}")
+            actual = np.eye(3)["xyz".index(axis)]
+            point = actual*float(coordinate)
+        require(actual.shape==point.shape==(3,) and abs(abs(normal@actual)-1)<1e-8, f"Published {plane} normal differs")
+        close(1000*float(normal@point),offset,plane,absolute=plan["cad_plane_tolerance_mm"])
     require(source["fixed_sample_max_displacement_mm"] <= plan["fixed_displacement_abs_limit_mm"],
             "The source field shows nonzero displacement on a fixed plane")
-    for measured, native in zip(source["support_faces"], sorted(proof["support_faces"],
-                                key=lambda face: face["centroid_mm"][0]), strict=True):
-        require(np.allclose(measured["centroid_mm"], native["centroid_mm"], rtol=0,
-                            atol=plan["cad_plane_tolerance_mm"]), "A source foot centroid differs from the native selection")
+    remaining = list(proof["support_faces"])
+    require(len(remaining)==len(source["support_faces"]), "The number of physical support patches differs")
+    for measured in source["support_faces"]:
+        matches = [i for i,native in enumerate(remaining) if np.allclose(measured["centroid_mm"],
+                   native["centroid_mm"],rtol=0,atol=plan["cad_plane_tolerance_mm"])]
+        require(len(matches)==1,"A source support patch does not uniquely match the native selection")
+        native = remaining.pop(matches[0])
         require(abs(measured["area_mm2"] / native["area_mm2"] - 1) <= plan["mesh_area_relative_limit"],
                 "A faceted source foot area differs from the native selection beyond the mesh-area tolerance")
     native_seat = proof["seat_geometry"]
     close(source["seat"]["area_mm2"], native_seat["area_mm2"], "Source seat area")
     require(np.allclose(source["seat"]["centroid_mm"], native_seat["centroid_mm"], rtol=0,
                         atol=plan["cad_plane_tolerance_mm"]), "Source seat centroid differs from the native selection")
-    tx, ty, tz = boundaries["traction_Pa"]
-    close(tx, 0, "source traction x")
-    close(ty, 0, "source traction y")
-    close(-tz / 1e6, proof["effective_pressure_MPa"], "Source uniform pressure")
-    for total in (summary["load_N"], record["physical_load_N"], -tz * source["seat"]["area_mm2"] / 1e6):
+    normal, _ = region_plane(plan,"seat")
+    pressure = float(-(normal @ boundaries["traction_Pa"]))
+    require(np.allclose(boundaries["traction_Pa"],-pressure*normal,rtol=0,atol=1e-7),"Source load is not normal to the approved seat")
+    close(pressure / 1e6, proof["effective_pressure_MPa"], "Source uniform pressure")
+    for total in (summary["load_N"], record["physical_load_N"], pressure * source["seat"]["area_mm2"] / 1e6):
         close(total, plan["force_N"], "Source total load")
 
 
@@ -290,12 +330,13 @@ def native_corners(folder, level, plan, source_peak_mm=None):
             and np.isfinite(xyz).all() and np.isfinite(u).all(), "Native CSV mesh and displacement data do not agree")
     corners = np.unique(tetra[:, 1:5])
     mask = np.isin(ids, corners)
-    on_seat = np.abs(xyz[:, 3] - plan["seat_z_mm"]) <= plan["mesh_plane_tolerance_mm"]
+    normal, offset = region_plane(plan,"seat")
+    on_seat = np.abs(xyz[:, 1:] @ normal - offset) <= plan["mesh_plane_tolerance_mm"]
     require(int(mask.sum()) == len(corners) and np.any(mask & on_seat), "Native vertex-only sample is incomplete")
     magnitudes = np.linalg.norm(u[:, 1:], axis=1)
     peak = int(np.argmax(np.where(mask, magnitudes, -1)))
     record = {"vertices": len(corners), "seat_vertices": int(np.count_nonzero(mask & on_seat)),
-              "seat_arithmetic_mean_mm": float(-u[mask & on_seat, 3].mean()),
+              "seat_arithmetic_mean_mm": float((-u[mask & on_seat,1:] @ normal).mean()),
               PEAK: float(magnitudes[peak]), "peak_xyz_mm": xyz[peak, 1:].tolist()}
     if source_peak_mm is not None:
         distances = np.linalg.norm(xyz[:, 1:] - source_peak_mm, axis=1)
@@ -351,15 +392,24 @@ def check_native_conditions(definition, plan, proof):
         close(item["value"], plan["material"][key], f"native {key}")
     fixed, load = definition["boundaries"]
     require(fixed["parameters"]["restraint_type"] == "swsRestraintTypeFixed"
-            and len(fixed["selected"]) == len(proof["support_faces"]) == 2, "Native fixed feet are unproven")
+            and len(fixed["selected"]) == len(proof["support_faces"]) > 0, "Native fixed patches are unproven")
     loaded, = load["selected"]
-    for face, at, sign in [(face, plan["support_z_mm"], -1) for face in fixed["selected"]] + [(loaded, plan["seat_z_mm"], 1)]:
-        require(face["surface"] == "plane" and face["normal"] == [0, 0, sign], "Native boundary plane normal differs")
-        for index in (2, 5):
-            close(1000 * face["box_m"][index], at, "native boundary plane coordinate",
+    for face, role in [(face,"support") for face in fixed["selected"]] + [(loaded,"seat")]:
+        normal, offset = region_plane(plan,role)
+        require(face["surface"]=="plane" and np.allclose(face["normal"],normal,rtol=0,atol=1e-8),
+                "Native boundary plane normal differs")
+        point = face.get("plane_point_m")
+        if point is None:
+            axis = int(np.argmax(abs(normal)))
+            require(abs(normal[axis])==1,"A slanted native face requires a saved plane point")
+            point = np.asarray(face["box_m"][:3])
+            close(float(1000*normal[axis]*face["box_m"][axis+3]),offset,"native boundary plane",
                   absolute=plan["cad_plane_tolerance_mm"])
+        close(1000*float(normal@point),offset,"native boundary plane",absolute=plan["cad_plane_tolerance_mm"])
     parameters = load["parameters"]
-    require(parameters["components"] == [0, 0, -plan["force_N"]] and parameters["nonuniform"] is False
+    normal, _ = region_plane(plan,"seat")
+    require(np.allclose(parameters["components"],-plan["force_N"]*normal,rtol=1e-10,atol=1e-9)
+            and parameters["nonuniform"] is False
             and parameters["unit"] == "swsForceUnitNOrNm" and not any(parameters["moments_enabled"]),
             "Native load is not the uniform downward force")
     close(loaded["area_m2"] * 1e6, proof["seat_geometry"]["area_mm2"], "Native selected seat area")
@@ -440,8 +490,6 @@ def supplemental_reproduction(release, hashes, ref):
 
 
 def score(ledger_path, task_id, review_key, output):
-    instance = re.fullmatch(r"A-AGENTFEM-(fresh_test_\d{3})", task_id)
-    require(instance, "Expected an AgentFEM fresh-test bracket case ID")
     ledger_path = ledger_path.resolve(strict=True)
     ledger = read_json(ledger_path)
     case, = (row for row in ledger["cases"] if row["task_id"] == task_id)
@@ -474,7 +522,12 @@ def score(ledger_path, task_id, review_key, output):
     source = None
     release_evidence = {"reference_index": index_evidence}
     try:
-        source, evidence, source_issues = audit_publication(release, hashes, ref, plan, instance[1], cad_sha, proof, inspection)
+        prefix = f"{SOURCE}/cases/"
+        source_ids = [name[len(prefix):].split("/")[0] for name in ref["evidence_files"]
+                      if name.startswith(prefix) and name[len(prefix):].endswith("/summary.json")
+                      and name[len(prefix):].count("/")==1]
+        require(len(source_ids)==1 and source_ids[0],"Reference lacks a unique published source design")
+        source, evidence, source_issues = audit_publication(release, hashes, ref, plan, source_ids[0], cad_sha, proof, inspection)
         release_evidence.update(evidence)
         issues.extend(source_issues)
     except (OSError, ValueError, KeyError, TypeError, BadZipFile) as error:

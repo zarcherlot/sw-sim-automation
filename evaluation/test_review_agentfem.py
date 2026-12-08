@@ -61,6 +61,23 @@ class AgentFEMReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "differ from the exterior"):
             audit_source_fields(mesh, points, displacement, triangles[:-1], summary, plan)
 
+    def test_support_components_and_seat_projection_are_invariant_under_rigid_motion(self):
+        mesh, points, displacement, triangles, summary, plan = self.fields()
+        original = audit_source_fields(mesh,points,displacement,triangles,summary,plan)
+        rotation = np.array([[.6,0,.8],[0,1,0],[-.8,0,.6]])
+        offset_m = np.array([1.,2.,.3])
+        normal = rotation[:,2]
+        moved = meshio.Mesh(mesh.points @ rotation.T + offset_m,mesh.cells)
+        transformed = dict(mesh_plane_tolerance_mm=plan["mesh_plane_tolerance_mm"],
+                           support_plane=dict(outward_normal=(-normal).tolist(),point_mm=(1000*offset_m).tolist()),
+                           seat_plane=dict(outward_normal=normal.tolist(),point_mm=(1000*offset_m+189*normal).tolist()))
+        observed = audit_source_fields(moved,points @ rotation.T + offset_m,displacement @ rotation.T,
+                                       triangles,summary,transformed)
+        np.testing.assert_allclose([a["area_mm2"] for a in observed["support_faces"]],
+                                   [a["area_mm2"] for a in original["support_faces"]],rtol=1e-10)
+        self.assertAlmostEqual(observed["seat"]["linear_interpolant_area_mean_mm"],
+                               original["seat"]["linear_interpolant_area_mean_mm"])
+
     def test_indeterminate_keeps_the_numeric_comparison(self):
         ref = {"value": 0.2, "kind": "displacement", "graded": True,
                "tol": {"kind": "rel", "value": .1}, "provenance": "publisher case summary"}

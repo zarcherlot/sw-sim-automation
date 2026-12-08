@@ -80,6 +80,23 @@ class GeoPINONetReview(unittest.TestCase):
         self.assertTrue(any("force direction" in issue for issue in result["pairing_issues"]))
         self.assertTrue(any("physical or mesh checks" in issue for issue in result["pairing_issues"]))
 
+    def test_oblique_plane_uses_the_full_stress_tensor_for_traction(self):
+        path = self.folder / "oblique.csv"
+        fixed = dict(centroid_mm=[1,2,3],outward_normal=[-.6,-.8,0],area_mm2=1000)
+        loaded = dict(centroid_mm=[7,10,3],outward_normal=[.6,.8,0],area_mm2=1000)
+        # sigma = -10^6 n tensor n, so the traction is -10^6 n on the loaded face.
+        with path.open("w",encoding="utf-8",newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(COLUMNS)
+            writer.writerow([.001,.002,.003,0,0,0,0,0,0,0,0,0])
+            writer.writerow([.007,.01,.003,-3e-6,-4e-6,0,-360000,-640000,0,-480000,0,0])
+        result = audit_csv(path,fixed,loaded,[])
+        self.assertEqual(result["fixed_end_rows"],1)
+        self.assertEqual(result["loaded_end_rows"],1)
+        for actual, expected in zip(result["loaded_end_force_proxy_N"],[-600,-800,0]):
+            self.assertAlmostEqual(actual,expected)
+        self.assertAlmostEqual(result["peak"]["magnitude_mm"],.005)
+
 
 if __name__ == "__main__":
     unittest.main()

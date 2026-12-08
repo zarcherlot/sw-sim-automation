@@ -259,14 +259,19 @@
         "mesh_relative_change",
         "mesh_change_percent"
       ],
+      "if": {"properties": {"component": {"const": "projection"}}},
+      "then": {"required": ["direction"]},
+      "else": {"not": {"required": ["direction"]}},
       "properties": {
         "component": {
           "enum": [
             "X",
             "Y",
-            "Z"
+            "Z",
+            "projection"
           ]
         },
+        "direction": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
         "extreme": {
           "enum": [
             "min",

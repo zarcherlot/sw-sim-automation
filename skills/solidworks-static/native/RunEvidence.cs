@@ -114,6 +114,12 @@ public partial class StaticRunner {
         var result=new Evidence {request=ReadRequest(bundle.ReadRecord(requestFile)),modelHash=TextField(summary,"input_sha256"),
             requestHash=bundle.files[requestFile].sha256};
         var r=result.request;
+        Require(r.model_sha256==null || SameDigest(r.model_sha256,result.modelHash),requestFile+": approved CAD fingerprint differs.");
+        if (r.direction!=null) {
+            var direction=Field(summary,"direction");
+            NumberArray(direction,"direction",3);
+            Require(Json.ConvertToType<double[]>(direction).SequenceEqual(r.direction),summaryFile+": projection direction differs.");
+        }
         if(summary.ContainsKey("provenance_sha256") && summary["provenance_sha256"]!=null)
             result.provenanceHash=TextField(summary,"provenance_sha256");
         if(result.provenanceHash!=null) {
@@ -208,8 +214,14 @@ public partial class StaticRunner {
         var allowedModel=ObjectAt(inputRefs["model"],"inputs.model");
         Require(relocated || SamePath(TextField(allowedModel,"path"),r.model),"model: request outside allowed inputs.");
         string mode=ValueMode(source,r.extreme);
+        bool approvedPlan=source.ContainsKey("kind") && TextField(source,"kind")=="static_plan";
+        if(approvedPlan)
+            Keys(source,"kind schema_version source_ref spec_sha256 inspection_sha256 request_sha256 inputs value_mode original_spec matched_faces");
+        Require(!approvedPlan || provenanceFile!=null,"The approved plan requires a frozen solve provenance record.");
         if(provenanceFile!=null) {
             var provenance=data.frozenProvenance ?? bundle.ReadRecord(provenanceFile);
+            Require(!approvedPlan || source.Where(x=>x.Key!="inputs").All(x=>provenance.ContainsKey(x.Key) &&
+                    SameJson(x.Value,provenance[x.Key])),"The submitted provenance differs from the independently approved plan.");
             Require(SameDigest(TextField(provenance,"request_sha256"),data.requestHash) &&
                 SameDigest(TextField(provenance,"inspection_sha256"),bundle.files[inspectionFile].sha256) &&
                 TextField(provenance,"value_mode")==mode,provenanceFile+": plan, inspection or metric differs.");
@@ -235,14 +247,17 @@ public partial class StaticRunner {
         double residual=ForceRatio(last.reopened.reaction_N,bodyForce);
         double signed=last.reopened.value_mm;
         double value=mode=="signed"?signed:Math.Max(0,mode=="negative_magnitude"?-signed:signed);
+        var final=new Dictionary<string,object>{
+            {"component",r.component},{"extreme",r.extreme},{"unit","mm"},{"value_mode",mode},
+            {"signed_value_mm",signed},{"value_mm",value},{"control_node",last.reopened.node},
+            {"face_nodes",last.reopened.face_nodes},{"node_xyz_m",last.reopened.node_xyz_m},
+            {"node_xyz_mm",last.reopened.node_xyz_m.Select(x=>x*1000).ToArray()},{"reaction_N",last.reopened.reaction_N},
+            {"body_force_N",bodyForce},{"force_residual_ratio",residual},{"force_residual_percent",100*residual},
+            {"mesh_relative_change",data.gates.mesh_relative_change},{"mesh_change_percent",100*data.gates.mesh_relative_change}
+        };
+        if(r.direction!=null) final.Add("direction",r.direction);
         return new {kind="static_run_seal",schema_version=1,summary=summaryFile,inspection=inspectionFile,provenance=provenanceFile,
-            inputs=inputs,files=bundle.files,levels=data.levels,gates=data.gates,final_result=new {
-                component=r.component,extreme=r.extreme,unit="mm",value_mode=mode,signed_value_mm=signed,value_mm=value,
-                control_node=last.reopened.node,face_nodes=last.reopened.face_nodes,node_xyz_m=last.reopened.node_xyz_m,
-                node_xyz_mm=last.reopened.node_xyz_m.Select(x=>x*1000).ToArray(),reaction_N=last.reopened.reaction_N,
-                body_force_N=bodyForce,force_residual_ratio=residual,force_residual_percent=100*residual,
-                mesh_relative_change=data.gates.mesh_relative_change,mesh_change_percent=100*data.gates.mesh_relative_change},
-            engineering_requirement="not_specified"};
+            inputs=inputs,files=bundle.files,levels=data.levels,gates=data.gates,final_result=final,engineering_requirement="not_specified"};
     }
     static SupportReaction[] ReadSupportForces(Dictionary<string,object> reading) {
         var rows=Field(reading,"support_reactions") as IList;

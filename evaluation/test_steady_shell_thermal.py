@@ -623,8 +623,34 @@ class KirchhoffShellTests(unittest.TestCase):
                     solve(nodes, elements, {**r, "heat_sources":[{"id":"high","element_ids":[101,102],"power_W":100}]})
                 film = {"id":"film","ends_m":[[0,0,0],[0,1,0]],
                         "convection_to_ambient":{"h_W_per_m2_K":2,"ambient_temperature_"+unit:shift}}
-                with self.assertRaisesRegex(ValueError, "without ambient exchange"):
-                    solve(nodes,elements,{**r, "boundaries":r["boundaries"]+[film]})
+                solved, _, _, _ = solve(nodes,elements,{**r, "boundaries":r["boundaries"]+[film]})
+                actual = solved["scenarios"]["default"]
+                curve = ConductivityTable(table, unit)
+                wall = brentq(lambda t: curve.potential(t+shift)/2 + 2*t - 60, 0, 30)
+                self.assertAlmostEqual(actual["probes"]["end"]["temperature_"+unit], wall+shift, places=8)
+                balance = actual["heat_balance"]
+                self.assertAlmostEqual(balance["convection_net_out_W"], .2*2*wall, places=8)
+                self.assertLess(abs(balance["generation_plus_prescribed_minus_ambient_W"]), 1e-9)
+
+    def test_temperature_dependent_conductivity_and_radiation(self):
+        points = {1: (0, 0), 2: (2, 0), 3: (2, 1), 4: (0, 1)}
+        nodes, elements, _ = triangle_tables(points, [(1,2,3),(1,3,4)], 6, xyz)
+        table = {"temperature_unit": "K", "points": [[250,2],[500,7]]}
+        curve = ConductivityTable(table,"K")
+        sigma = 5.670374419e-8
+        req = {"temperature_unit":"K", "thickness_m":.2, "conductivity_table":table,
+               "boundaries":[{"id":"hot","ends_m":[[0,0,0],[0,1,0]],"temperature_K":400},
+                             {"id":"radiating","ends_m":[[2,0,0],[2,1,0]],
+                              "radiation_to_ambient":{"emissivity":.6,"sigma_W_per_m2_K4":sigma,"ambient_temperature_K":275}}],
+               "probes":[{"id":"end","xyz_m":[2,0,0]}]}
+        report, _, _, _ = solve(nodes,elements,req)
+        result = report["scenarios"]["default"]
+        def radiation(t):
+            return .6*sigma*(t**4-275**4)
+        exact = brentq(lambda t: (curve.potential(400)-curve.potential(t))/2-radiation(t),275,400)
+        self.assertAlmostEqual(result["probes"]["end"]["temperature_K"],exact,places=7)
+        self.assertAlmostEqual(result["heat_balance"]["radiation_net_out_W"],.2*radiation(exact),places=7)
+        self.assertLess(abs(result["heat_balance"]["prescribed_minus_radiation_W"]),1e-9)
 
     def test_curve_knots_domain_and_off_node_extrema(self):
         curve = ConductivityTable({"temperature_unit":"K", "points":[[273.15,4],[283.15,2],[303.15,2]]},"C")

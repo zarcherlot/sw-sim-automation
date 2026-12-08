@@ -184,6 +184,31 @@ class Tri6TransientDirichletTests(unittest.TestCase):
             self.assertAlmostEqual(row["probe_temperatures_C"]["plane_center"],r["initial_C"]+generated/capacity,places=12)
         np.testing.assert_allclose(field,r["initial_C"]+generated/capacity,rtol=0,atol=1e-12)
 
+    def test_enthalpy_with_time_dependent_boundary_and_face_source(self):
+        nodes, elements, request = strip(3)
+        mesh = load_mesh(nodes,elements,1e-9)
+        del request["specific_heat_J_kgK"]
+        request["specific_heat_table_J_kgK"] = {"temperature_unit":"C","points":[[0,4],[20,4],[60,6],[100,8]]}
+        for boundary in request["boundaries"]:
+            del boundary["temperature_C"]
+            boundary["time_temperature_C"] = [[0,18],[.025,30],[.12,32]]
+        request.update(step_s=.04,steps=3,
+                       heat_sources=[dict(id="face",element_ids=mesh.element_ids.tolist(),
+                                          surface_flux_W_per_m2=2.,time_factors=[[0,0],[.015,1],[.12,1]])])
+        for scheme in ("backward_euler","sdirk2"):
+            with self.subTest(scheme=scheme):
+                base, ids, field = solve(nodes,elements,dict(request,scheme=scheme))
+                result, _, sampled_field = solve(nodes,elements,dict(request,scheme=scheme,sample_times_s=[.012,.031]))
+                np.testing.assert_array_equal(sampled_field,field)
+                self.assertEqual(result["integrated_steps"],5)
+                partial = [row for row in result["history"] if row["state"]=="exact_partial_step"]
+                self.assertEqual([row["time_s"] for row in partial],[.012,.031])
+                self.assertAlmostEqual(result["history"][-1]["generated_J"],base["history"][-1]["generated_J"])
+                self.assertLess(result["max_cumulative_energy_imbalance_J"],1e-8)
+                self.assertLess(result["max_free_residual_W"],1e-7)
+                for boundary in request["boundaries"]:
+                    np.testing.assert_allclose(field[np.isin(ids,boundary["native_node_ids"])],32,atol=1e-12,rtol=0)
+
 
 if __name__=="__main__":
     unittest.main()

@@ -7,7 +7,8 @@ using SolidWorks.Interop.sldworks;
 
 public partial class StaticRunner {
     public sealed class ShellRequest {
-        public string model, model_sha256, axis, thickness_source;
+        public string model, model_sha256, configuration, axis, thickness_source;
+        public string[] fixed_edge_ids, free_edge_ids;
         public double fixed_mm, free_mm, end_band_mm, thickness_mm, mesh_mm;
         public double[] gravity_m_s2;
         public MaterialInput material;
@@ -15,19 +16,32 @@ public partial class StaticRunner {
 
     static ShellRequest ShellInput(string path) {
         var data = ReadObject(path);
-        Keys(data,"model model_sha256 axis fixed_mm free_mm end_band_mm thickness_source thickness_mm mesh_mm gravity_m_s2 material");
+        const string common="model model_sha256 thickness_source thickness_mm mesh_mm gravity_m_s2 material";
+        bool explicitEdges=data.ContainsKey("fixed_edge_ids") || data.ContainsKey("free_edge_ids");
+        Keys(data,common+(explicitEdges?" fixed_edge_ids free_edge_ids":" axis fixed_mm free_mm end_band_mm"),"configuration");
+        if (data.ContainsKey("configuration")) TextField(data,"configuration");
+        if (explicitEdges)
+            Require(!CadIds(data["fixed_edge_ids"],"fixed_edge_ids").Intersect(
+                    CadIds(data["free_edge_ids"],"free_edge_ids"),StringComparer.Ordinal).Any(),
+                    "Clamp and probe must use distinct CAD edges.");
+        else foreach (var k in new[]{"fixed_mm","free_mm","end_band_mm"}) Number(data[k],k);
         var material=ObjectAt(data["material"],"material");
         Keys(material,"name young_pa poisson density_kg_m3");
         TextField(material,"name");
         foreach (var k in new[]{"young_pa","poisson","density_kg_m3"}) Number(material[k],k);
         NumberArray(data["gravity_m_s2"],"gravity_m_s2",3);
-        foreach (var k in new[]{"fixed_mm","free_mm","end_band_mm","thickness_mm","mesh_mm"}) Number(data[k],k);
+        foreach (var k in new[]{"thickness_mm","mesh_mm"}) Number(data[k],k);
         TextField(data,"thickness_source");
         var r = Json.ConvertToType<ShellRequest>(data);
-        int a = Axis(r.axis);
-        Require(r.thickness_mm>0 && r.mesh_mm>0 && r.end_band_mm>0 && Math.Abs(r.free_mm-r.fixed_mm)>2*r.end_band_mm,"Invalid shell dimensions or end-edge band.");
+        Require(r.thickness_mm>0 && r.mesh_mm>0,"Invalid shell thickness or mesh size.");
         Require(r.material.young_pa>0 && r.material.density_kg_m3>0 && r.material.poisson>-1 && r.material.poisson<0.5 && !string.IsNullOrWhiteSpace(r.material.name),"Invalid isotropic material.");
-        Require(Norm(r.gravity_m_s2)>0 && Math.Abs(r.gravity_m_s2[a])<=1e-8*Norm(r.gravity_m_s2),"Transverse gravity is required.");
+        double acceleration=Norm(r.gravity_m_s2);
+        Require(Finite(acceleration) && acceleration>0,"Specify a finite nonzero gravity vector.");
+        if (!explicitEdges) {
+            int a=Axis(r.axis);
+            Require(r.end_band_mm>0 && Math.Abs(r.free_mm-r.fixed_mm)>2*r.end_band_mm,"Invalid or intersecting end bands.");
+            Require(Math.Abs(r.gravity_m_s2[a])<=1e-8*acceleration,"The end-band profile requires transverse gravity.");
+        }
         Require(Path.IsPathRooted(r.model) && string.Equals(Path.GetExtension(r.model),".sldprt",StringComparison.OrdinalIgnoreCase) &&
                 SameDigest(r.model_sha256,Hash(r.model)),"Shell source part differs from its approved fingerprint.");
         return r;
@@ -39,11 +53,38 @@ public partial class StaticRunner {
         return (IBody2)sheets.GetValue(0);
     }
 
+    static string ActivateShellConfiguration(IModelDoc2 doc, string configuration) {
+        if(configuration==null)
+            Require(((Array)doc.GetConfigurationNames()).Length==1,"Specify which shell configuration to solve.");
+        else
+            Require(doc.ConfigurationManager.ActiveConfiguration.Name==configuration || doc.ShowConfiguration2(configuration),
+                    "Cannot activate the requested shell configuration.");
+        return doc.ConfigurationManager.ActiveConfiguration.Name;
+    }
+
+    static bool FreeShellEdge(IEdge edge) {
+        var neighbours=edge.GetTwoAdjacentFaces2() as Array;
+        return neighbours!=null && neighbours.Cast<object>().Count(x=>x!=null)==1;
+    }
+
+    static IEdge[] ResolveFreeEdges(IModelDoc2 doc, IBody2 body, string[] ids) {
+        var candidates=((Array)body.GetEdges()).Cast<IEdge>().Where(FreeShellEdge).ToArray();
+        var region=new List<IEdge>();
+        foreach (var id in ids) {
+            int status;
+            var edge=doc.Extension.GetObjectByPersistReference3(DecodeCadId(id),out status) as IEdge;
+            Require(status==0 && edge!=null && candidates.Any(e=>sw.IsSame(e,edge)==1),
+                    "A CAD edge ID does not resolve to a free boundary of the selected sheet.");
+            Require(!region.Any(e=>sw.IsSame(e,edge)==1),"CAD edge IDs resolve to the same edge.");
+            region.Add(edge);
+        }
+        return region.ToArray();
+    }
+
     static IEdge[] EndEdges(IBody2 sheet, int axis, double coordinate, double band) {
         var result = new List<IEdge>();
         foreach (IEdge edge in (Array)sheet.GetEdges()) {
-            var neighbours = edge.GetTwoAdjacentFaces2() as Array;
-            if (neighbours==null || neighbours.Cast<object>().Count(x=>x!=null)!=1) continue;
+            if (!FreeShellEdge(edge)) continue;
             var param = edge.GetCurveParams3();
             var curve = edge.IGetCurve();
             if (Enumerable.Range(0,5).All(i => {
@@ -170,6 +211,40 @@ public partial class StaticRunner {
         method=planar ? "verified extremal prismatic plane and native edge associations" : "native end-edge associations";
         return nodes;
     }
+    static Dictionary<int,double[]> ShellEdgeNodes(ICWMesh mesh, double[] coordinates, IEdge[] edges) {
+        var ids=new HashSet<int>();
+        foreach (var edge in edges) {
+            int count;
+            var values=Numbers(mesh.GetNodeDataFromEntity(edge,out count));
+            Require(count>0 && values.Length==count*4,"An approved CAD edge has no complete native node table.");
+            for(int i=0;i<values.Length;i+=4) ids.Add(PositiveMeshIndex(values[i]));
+        }
+        var nodes=new Dictionary<int,double[]>();
+        for(int i=0;i<coordinates.Length;i+=4)
+            if (ids.Contains((int)coordinates[i]))
+                nodes.Add((int)coordinates[i],new[]{coordinates[i+1],coordinates[i+2],coordinates[i+3]});
+        Require(nodes.Count>0 && nodes.Count==ids.Count,"Approved edge node IDs differ from the full shell mesh.");
+        return nodes;
+    }
+
+    static IEdge[] GravityRegion(IModelDoc2 doc,IBody2 body,ShellRequest request,bool support) {
+        var ids=support?request.fixed_edge_ids:request.free_edge_ids;
+        return ids!=null?ResolveFreeEdges(doc,body,ids):
+            EndEdges(body,Axis(request.axis),support?request.fixed_mm:request.free_mm,request.end_band_mm);
+    }
+
+    static Dictionary<int,double[]> GravityRegionNodes(ICWMesh mesh,double[] coordinates, IModelDoc2 doc,IBody2 body,
+            ShellRequest request,bool support,out string method) {
+        var edges=GravityRegion(doc,body,request,support);
+        if (request.fixed_edge_ids!=null) {
+            method="native associations of approved CAD edges";
+            return ShellEdgeNodes(mesh,coordinates,edges);
+        }
+        int axis=Axis(request.axis);
+        double station=support?request.fixed_mm:request.free_mm;
+        return ShellEndNodes(mesh,coordinates,edges,axis,station,request.end_band_mm,
+            PrismaticAxis(body,axis) && IsPlanarFreeEnd(body,axis,station,request.end_band_mm),out method);
+    }
 
     sealed class ShellFields {
         public int tip_node, tip_nodes, fixed_nodes;
@@ -199,15 +274,11 @@ public partial class StaticRunner {
         } catch(Exception ex) { message=ex.Message; return null; }
     }
 
-    static ShellFields ReadShell(ICWStudy study, IBody2 body, ShellRequest spec) {
-        int axis=Axis(spec.axis);
+    static ShellFields ReadShell(ICWStudy study, IModelDoc2 doc,IBody2 body, ShellRequest spec) {
         var coordinates=ShellMeshNodes(study.Mesh);
-        bool prismatic=PrismaticAxis(body,axis);
         string freeMethod,fixedMethod;
-        var tips=ShellEndNodes(study.Mesh,coordinates,EndEdges(body,axis,spec.free_mm,spec.end_band_mm),axis,spec.free_mm,spec.end_band_mm,
-                prismatic && IsPlanarFreeEnd(body,axis,spec.free_mm,spec.end_band_mm),out freeMethod);
-        var fixedNodes=ShellEndNodes(study.Mesh,coordinates,EndEdges(body,axis,spec.fixed_mm,spec.end_band_mm),axis,spec.fixed_mm,spec.end_band_mm,
-                prismatic && IsPlanarFreeEnd(body,axis,spec.fixed_mm,spec.end_band_mm),out fixedMethod);
+        var tips=GravityRegionNodes(study.Mesh,coordinates,doc,body,spec,false,out freeMethod);
+        var fixedNodes=GravityRegionNodes(study.Mesh,coordinates,doc,body,spec,true,out fixedMethod);
         var result=new ShellFields {free_node_method=freeMethod,fixed_node_method=fixedMethod,tip_nodes=tips.Count,fixed_nodes=fixedNodes.Count,reaction_N=new double[3],tip_along_gravity_mm=double.NegativeInfinity};
         var direction=spec.gravity_m_s2.Select(x=>x/Norm(spec.gravity_m_s2)).ToArray();
         int e;
@@ -253,17 +324,21 @@ public partial class StaticRunner {
         File.Copy(r.model,model); File.SetAttributes(model,FileAttributes.Normal);
         Require(SameDigest(Hash(model),r.model_sha256),"Model changed during copying.");
         int elements,nodes,fixedCount,freeCount,shellCount,meshType;
-        double area; string meshOnly=null;
+        double area; string meshOnly=null, configuration=null;
         bool owned; var doc=OpenPart(model,false,out owned);
         ShellFields live;
         try {
+            configuration=ActivateShellConfiguration(doc,r.configuration);
             var sm=sim.ActiveDoc.StudyManager;
-            Require(sm.StudyCount==0 && ((Array)doc.GetConfigurationNames()).Length==1,"Shell creation requires an unambiguous part without an existing study.");
+            Require(sm.StudyCount==0,"Shell creation requires a part without an existing study.");
             var b=OneSheet(doc);var faces=Faces(b);
             area=faces.Sum(f=>f.GetArea()); Require(Finite(area) && area>0,"Invalid shell surface area.");
-            var clamp=EndEdges(b,Axis(r.axis),r.fixed_mm,r.end_band_mm); fixedCount=clamp.Length;
-            freeCount=EndEdges(b,Axis(r.axis),r.free_mm,r.end_band_mm).Length;
+            var clamp=GravityRegion(doc,b,r,true); fixedCount=clamp.Length;
+            var probe=GravityRegion(doc,b,r,false); freeCount=probe.Length;
+            Require(!clamp.Any(edge=>probe.Any(candidate=>sw.IsSame(edge,candidate)==1)),
+                    "A clamped edge also appears in the measurement region.");
             int e;var study=sm.CreateNewStudy3("StaticShell",0,0,out e);Check(e,"Create shell static study");
+            Require(study.ConfigurationName==configuration,"Shell study was created in another configuration.");
             var opt=study.StaticStudyOptions; opt.LargeDisplacement2=false;opt.UseInertialRelief2=false;opt.UseSoftSpring2=false;opt.ResultFolder=directory;
             Require(!opt.LargeDisplacement2 && !opt.UseInertialRelief2 && !opt.UseSoftSpring2,"Shell static options differ.");
             Require(string.Equals(Path.GetFullPath(opt.ResultFolder).TrimEnd('\\'),directory.TrimEnd('\\'),
@@ -273,14 +348,15 @@ public partial class StaticRunner {
             meshType=study.MeshType;
             Require(meshType==(int)swsMeshType_e.swsMeshTypeSurfaces || meshType==(int)swsMeshType_e.swsMeshTypeMidSurface
                     || meshType==(int)swsMeshType_e.swsMeshTypeMixed,"Study did not select a shell-capable mesh.");
-            Write(Path.Combine(directory,"definition.json"),new{surface_area_m2=area,face_count=faces.Length,mesh_type=meshType,shell_definitions=shellCount,fixed_edges=fixedCount,free_edges=freeCount,thickness_mm=r.thickness_mm,gravity_m_s2=r.gravity_m_s2});
+            Write(Path.Combine(directory,"definition.json"),new{surface_area_m2=area,face_count=faces.Length,mesh_type=meshType,shell_definitions=shellCount,fixed_edges=fixedCount,free_edges=freeCount,
+                configuration,fixed_edge_ids=r.fixed_edge_ids,free_edge_ids=r.free_edge_ids,thickness_mm=r.thickness_mm,gravity_m_s2=r.gravity_m_s2});
             var mesh=study.Mesh;mesh.MesherType=0;mesh.Quality=1;
             Check(study.CreateMesh(0,r.mesh_mm,r.mesh_mm*0.05),"Mesh shell");
             elements=mesh.ElementCount;nodes=mesh.NodeCount;Require(elements>0 && nodes>0 && mesh.Quality==1 && !mesh.IsMeshFailed2,"Invalid shell mesh.");
             var before=Directory.GetFiles(directory,"*.cwr");if(before.Length==1) meshOnly=Hash(before[0]);
             Console.Error.WriteLine("Solving shell at "+r.mesh_mm+" mm with "+elements+" elements");
             Check(study.RunAnalysis(),"Solve shell study");
-            live=ReadShell(study,b,r);Write(Path.Combine(directory,"live.json"),live);
+            live=ReadShell(study,doc,b,r);Write(Path.Combine(directory,"live.json"),live);
             ArchiveSolverLogs(directory);
             int err=0,warn=0;Require(doc.Save3(1,ref err,ref warn)&&err==0,"Saving shell study failed: "+err);
         } finally { if(owned)sw.CloseDoc(doc.GetTitle()); }
@@ -289,8 +365,10 @@ public partial class StaticRunner {
         doc=OpenPart(model,true,out owned);
         ShellFields reopened;
         try {
+            ActivateShellConfiguration(doc,configuration);
             var sm=sim.ActiveDoc.StudyManager;Require(sm.StudyCount==1,"Reopened shell study count differs.");sm.ActiveStudy=0;
-            var study=sm.GetStudy(0);Require(study.Name=="StaticShell" && study.Mesh.NodeCount==nodes && study.Mesh.ElementCount==elements,"Reopened shell mesh differs.");
+            var study=sm.GetStudy(0);Require(study.Name=="StaticShell" && study.ConfigurationName==configuration &&
+                study.Mesh.NodeCount==nodes && study.Mesh.ElementCount==elements,"Reopened shell mesh or configuration differs.");
             var manager=study.ShellManager;
             Require(manager.ShellCount==shellCount,"Reopened shell definition count differs.");
             for(int i=0;i<shellCount;i++){
@@ -298,7 +376,7 @@ public partial class StaticRunner {
                 var shell=manager.GetShellAt(i,out error); Check(error,"Reopen shell");
                 CheckShellDefinition(shell,r.thickness_mm,r.material);
             }
-            reopened=ReadShell(study,OneSheet(doc),r);
+            reopened=ReadShell(study,doc,OneSheet(doc),r);
         } finally {if(owned)sw.CloseDoc(doc.GetTitle());}
         Require(reopened.tip_node==live.tip_node && reopened.fixed_nodes==live.fixed_nodes && reopened.tip_nodes==live.tip_nodes
                 && reopened.tip_xyz_m.Zip(live.tip_xyz_m,Close).All(k=>k) && Close(reopened.tip_along_gravity_mm,live.tip_along_gravity_mm)
@@ -308,7 +386,7 @@ public partial class StaticRunner {
         var weight=r.gravity_m_s2.Select(v=>v*r.material.density_kg_m3*area*r.thickness_mm*0.001).ToArray();
         Require(SameDigest(Hash(r.model),r.model_sha256) && SameDigest(Hash(cwr),cwrHash),"Source part or result database changed during shell readback.");
         var summary=new{model=model,model_sha256=Hash(model),input_model_sha256=r.model_sha256,request_sha256=Hash(frozen),cwr=cwr,cwr_sha256=cwrHash,
-            study="StaticShell",end_node_selection=reopened.free_node_method,thickness_mm=r.thickness_mm,thickness_source=r.thickness_source,mesh_mm=r.mesh_mm,nodes=nodes,elements=elements,mesh_type=meshType,
+            study="StaticShell",configuration,end_node_selection=reopened.free_node_method,thickness_mm=r.thickness_mm,thickness_source=r.thickness_source,mesh_mm=r.mesh_mm,nodes=nodes,elements=elements,mesh_type=meshType,
             shell_definitions=shellCount,surface_area_m2=area,fixed_edges=fixedCount,free_edges=freeCount,expected_gravity_N=weight,
             force_residual_ratio=ForceRatio(reopened.reaction_N,weight),top_stress_reopened=topMatch,bottom_stress_reopened=bottomMatch,live=live,reopened=reopened};
         Write(Path.Combine(directory,"shell-result.json"),summary);Console.WriteLine(Json.Serialize(summary));

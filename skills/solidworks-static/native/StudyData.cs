@@ -8,13 +8,13 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Web.Script.Serialization;
 
-public class FaceRule { public string axis, side; }
+public class FaceRule { public string axis, side; public string[] face_ids; }
 public class MaterialInput { public string name; public double young_pa, poisson, density_kg_m3; }
 public class Request {
-    public string model, configuration, component, extreme;
+    public string model, model_sha256, configuration, component, extreme;
     public FaceRule fixed_face, response_face;
     public MaterialInput material;
-    public double[] gravity_m_s2, mesh_mm;
+    public double[] gravity_m_s2, mesh_mm, direction;
     public double mesh_rel_tol, balance_rel_tol;
 }
 public class Measurement {
@@ -29,6 +29,7 @@ public class Level {
     public int nodes, elements, solver_code, mesh_quality;
     public bool large_displacement, soft_spring, inertial_relief;
     public double[] fixed_box_m, response_box_m, body_force_N, gravity_m_s2;
+    public string[] fixed_face_ids, response_face_ids;
     public double fixed_area_m2, response_area_m2;
     public MaterialInput material_readback;
     public Measurement live, reopened;
@@ -201,10 +202,35 @@ public partial class StaticRunner {
         int i = Array.IndexOf(new[]{"X","Y","Z"}, name);
         Require(i >= 0, "Axis must be X, Y or Z."); return i;
     }
+    static byte[] DecodeCadId(string id) {
+        Require(!string.IsNullOrWhiteSpace(id), "A CAD ID must be nonempty.");
+        var data = Convert.FromBase64String(id);
+        Require(data.Length > 0 && Convert.ToBase64String(data) == id, "A CAD ID must be canonical Base64.");
+        return data;
+    }
+    static string[] CadIds(object value,string key) {
+        var entries = value as IList;
+        Require(entries != null && entries.Count > 0 && entries.Cast<object>().All(x => x is string),
+            key + ": expected an array of CAD IDs.");
+        var ids = entries.Cast<string>().ToArray();
+        foreach (var id in ids) DecodeCadId(id);
+        Require(ids.Distinct(StringComparer.Ordinal).Count() == ids.Length, key + ": repeated CAD IDs.");
+        return ids;
+    }
+    static string[] FaceIds(Dictionary<string,object> selector, string key) {
+        Keys(selector, "face_ids");
+        return CadIds(selector["face_ids"],key);
+    }
     static Request ReadRequest(Dictionary<string,object> fields) {
-        Keys(fields,"model material fixed_face response_face gravity_m_s2 component extreme mesh_mm mesh_rel_tol balance_rel_tol","configuration");
-        foreach (var key in new[]{"fixed_face","response_face"})
-            Keys(ObjectAt(fields[key],key),"axis side");
+        Keys(fields,"model material fixed_face response_face gravity_m_s2 component extreme mesh_mm mesh_rel_tol balance_rel_tol",
+             "configuration model_sha256 direction");
+        foreach (var key in new[]{"fixed_face","response_face"}) {
+            var selector = ObjectAt(fields[key],key);
+            if (selector.ContainsKey("face_ids")) FaceIds(selector,key);
+            else Keys(selector,"axis side");
+        }
+        if (fields.ContainsKey("direction")) NumberArray(fields["direction"],"direction",3);
+        if (fields.ContainsKey("model_sha256")) TextField(fields,"model_sha256");
         var material=ObjectAt(fields["material"],"material");
         Keys(material,"name young_pa poisson density_kg_m3");
         TextField(material,"name"); TextField(fields,"model");
@@ -223,9 +249,22 @@ public partial class StaticRunner {
         var m = r.material;
         Require(!string.IsNullOrWhiteSpace(m.name) && Finite(m.young_pa) && m.young_pa > 0 && m.poisson > -1 && m.poisson < 0.5 && Finite(m.density_kg_m3) && m.density_kg_m3 > 0, "Invalid isotropic material.");
         foreach (var rule in new[]{r.fixed_face,r.response_face}) {
-            Require(rule != null && (rule.side == "min" || rule.side == "max"), "Each face requires an axis and min/max side."); Axis(rule.axis);
+            Require(rule != null, "Missing face selector.");
+            if (rule.face_ids != null) {
+                Require(!string.IsNullOrWhiteSpace(r.configuration) && SameDigest(r.model_sha256,r.model_sha256),
+                    "CAD face IDs require a configuration and an approved model SHA-256.");
+            } else {
+                Require(rule.side == "min" || rule.side == "max", "Specify an axis and min/max side.");
+                Axis(rule.axis);
+            }
         }
-        Axis(r.component);
+        if (r.component == "projection")
+            Require(r.direction != null && r.direction.Length == 3 && r.direction.All(Finite) &&
+                    Math.Abs(Norm(r.direction)-1) < 1e-8, "A displacement projection requires a global unit direction.");
+        else {
+            Axis(r.component);
+            Require(r.direction == null, "Specify direction only for projection.");
+        }
         Require(r.extreme == "min" || r.extreme == "max", "Specify signed min/max.");
         Require(r.gravity_m_s2 != null && r.gravity_m_s2.Length == 3 && r.gravity_m_s2.All(Finite) && Norm(r.gravity_m_s2) > 0, "Invalid acceleration.");
         Require(r.mesh_mm != null && r.mesh_mm.Length >= 2 && r.mesh_mm.All(x => Finite(x) && x > 0), "At least two positive mesh sizes required.");
@@ -279,6 +318,10 @@ public partial class StaticRunner {
     }
     static double LevelBalance(Request r, Level row, string source) {
         CheckReopened(row,source);
+        foreach (var pair in new[]{Tuple.Create(r.fixed_face.face_ids,row.fixed_face_ids),
+                                    Tuple.Create(r.response_face.face_ids,row.response_face_ids)})
+            Require(pair.Item1 == null || (pair.Item2 != null && pair.Item1.SequenceEqual(pair.Item2)),
+                source + ": recorded CAD face IDs differ from the request.");
         Require(row.solver_code==0 && row.mesh_quality==1 && row.nodes>0 && row.elements>0 &&
             !row.large_displacement && !row.soft_spring && !row.inertial_relief, source + ": mesh or solver state.");
         var m=row.material_readback;

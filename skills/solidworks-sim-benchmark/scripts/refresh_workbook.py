@@ -82,6 +82,23 @@ def scored_metrics(score):
 
 
 def metric_result(key, metric, proof, study_id, overall):
+    if "compliance" in metric and "observation" in metric:
+        paired = metric.get("comparison")
+        issues = metric.get("issues", [])
+        observation = metric["observation"]
+        metric = metric | {"numerical_status":metric["compliance"], "pairable":paired is not None,
+                           "pairing_issues":[f"{item['field']} ({item['reason']})" for item in issues]}
+        if paired is not None:
+            metric.update(value=paired["value"],reference_value=paired["target"],unit=paired["unit"],
+                          absolute_tolerance=paired["allowed_difference"],
+                          denominator_in_metric_units=paired.get("relative_scale_in_reported_units"))
+            metric.pop("reference",None)
+        else:
+            measured_unit = observation.get("metric", {}).get("unit")
+            reference = metric.get("reference") or {}
+            metric.update(value=observation.get("value"),unit=measured_unit)
+            if reference.get("metric", {}).get("unit")!=measured_unit:
+                metric.pop("reference",None)
     levels = proof.get("levels", [])
     finest = levels[-1] if levels else {}
     reference = metric.get("reference")
@@ -316,7 +333,7 @@ def historical_experiment(source, record, path):
     return event | {"results": output}
 
 
-def collect(config, catalog, sources, history):
+def collect(config, catalog, sources, history, ledgers):
     tasks = {}
     for line in sources[catalog].decode("utf-8-sig").splitlines():
         if line.strip():
@@ -326,11 +343,10 @@ def collect(config, catalog, sources, history):
             tasks[identifier] = task
     require(tasks, "Candidate catalog is empty")
     experiments = defaultdict(list)
-    for path, payload in sources.items():
-        if path.name != "batch.json":
-            continue
-        batch = json.loads(payload)
-        same_release = (Path(batch["source_root"]).resolve() == catalog.parent.parent
+    release = Path(config["source_root"]).resolve() if config.get("source_root") else catalog.parent.parent
+    for path in ledgers:
+        batch = json.loads(sources[path])
+        same_release = ((path.parent / batch["source_root"]).resolve() == release
                         if batch.get("source_root") else batch.get("dataset") == config["dataset"])
         if not same_release:
             continue
@@ -467,7 +483,12 @@ def refresh(config_path, *, force=False, previews=None):
         outfile.parent.mkdir(parents=True, exist_ok=True)
         catalog = (root / config["catalog"]).resolve(strict=True)
         history = [(row, (root / row["path"]).resolve(strict=True)) for row in config.get("historical", [])]
-        ledgers = sorted(path.resolve(strict=True) for path in root.glob("*/batch.json"))
+        if config.get("source_root"):
+            config["source_root"] = (root / config["source_root"]).resolve(strict=True)
+        if "batch_ledgers" in config:
+            ledgers = sorted({(root / name).resolve(strict=True) for name in config["batch_ledgers"]})
+        else:
+            ledgers = sorted(path.resolve(strict=True) for path in root.glob("*/batch.json"))
         sources = {path: path.read_bytes() for path in [catalog, *ledgers, *(path for _, path in history)]}
         register = None
         if config.get("source_register"):
@@ -482,7 +503,7 @@ def refresh(config_path, *, force=False, previews=None):
         revision = signature.hexdigest()
         if not force and previews is None and outfile.is_file() and stamp.is_file() and stamp.read_text() == revision:
             return None
-        model = collect(config, catalog, sources, history)
+        model = collect(config, catalog, sources, history, ledgers)
         if register is not None:
             model["source_records"] = json.loads(sources[register].decode("utf-8-sig"))["records"]
         with TemporaryDirectory(prefix=".tracker-", dir=outfile.parent) as directory:

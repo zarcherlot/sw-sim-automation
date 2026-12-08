@@ -76,6 +76,29 @@ public partial class StaticRunner {
         Require(matches.Length==1, "Face selection "+rule.axis+"/"+rule.side+" matched "+matches.Length+" faces.");
         return matches[0];
     }
+    static IFace2 ResolveFaceId(IModelDoc2 doc, IFace2[] faces, string id) {
+        int status;
+        var entity = doc.Extension.GetObjectByPersistReference3(DecodeCadId(id),out status) as IFace2;
+        Require(status == 0 && entity != null && faces.Any(face => sw.IsSame(face,entity) == 1),
+                "A CAD face ID does not resolve on the selected body and configuration.");
+        return entity;
+    }
+    static IFace2[] ResolveFaces(IModelDoc2 doc, IBody2 body, FaceRule rule) {
+        if (rule.face_ids == null) return new[]{Resolve(body,rule)};
+        var faces = Faces(body);
+        var region = new List<IFace2>();
+        foreach (var id in rule.face_ids) {
+            var entity=ResolveFaceId(doc,faces,id);
+            Require(!region.Any(face => sw.IsSame(face,entity) == 1),"CAD face IDs resolve to the same face.");
+            region.Add(entity);
+        }
+        return region.ToArray();
+    }
+    static double[] RegionBox(IFace2[] faces) {
+        var bounds = faces.Select(face => Numbers(face.GetBox())).ToArray();
+        return Enumerable.Range(0,3).Select(i => bounds.Min(box => box[i]))
+            .Concat(Enumerable.Range(3,3).Select(i => bounds.Max(box => box[i]))).ToArray();
+    }
     static IFeature GlobalXY(IModelDoc2 doc) {
         for(var f=doc.IFirstFeature(); f!=null; f=f.IGetNextFeature()) {
             if(f.GetTypeName2()!="RefPlane") continue;
@@ -101,14 +124,10 @@ public partial class StaticRunner {
         Require(m.ModelType==0 && Math.Abs(saved.young_pa/requested.young_pa-1)<1e-7 && Math.Abs(saved.poisson-requested.poisson)<1e-8 && Math.Abs(saved.density_kg_m3/requested.density_kg_m3-1)<1e-7, "Material readback differs.");
         return saved;
     }
-    static double[] Bind(ICWStudy study, IModelDoc2 doc, IFace2 face, double[] acc) {
-        int e,selection;
+    static double[] Bind(ICWStudy study, IModelDoc2 doc, IFace2[] faces, double[] acc) {
         var lm=study.LoadsAndRestraintsManager;
-        var fixture=lm.AddRestraint(0,new object[]{face},null,out e);
-        Check(e,"Fix face");
-        var item=(ICWLoadsAndRestraints)fixture;
-        var bound=(IFace2)item.GetEntityAt(0,out selection);
-        Require(fixture.RestraintType==0 && item.EntityCount==1 && sw.IsSame(face,bound)==1, "Fixture readback differs.");
+        AddFaceForceSupport(lm,faces);
+        ReadFaceForceBoundaries(lm,faces,0);
         return SetUniformGravity(study,doc,acc);
     }
     static double[] SetUniformGravity(ICWStudy study,IModelDoc2 doc,double[] acc) {
@@ -135,10 +154,21 @@ public partial class StaticRunner {
         for(int i=0;i<values.Length;i+=4) nodes.Add((int)values[i],new[]{values[i+1],values[i+2],values[i+3]});
         return nodes;
     }
-    static Measurement Read(ICWStudy study, IFace2 clamp, IFace2 probe, Request r) {
-        var end=Nodes(study.Mesh,probe);
-        var fixedIds=Nodes(study.Mesh,clamp);
-        int e, a=Axis(r.component);
+    static Dictionary<int,double[]> RegionNodes(ICWMesh mesh, IFace2[] faces) {
+        var nodes = new Dictionary<int,double[]>();
+        foreach (var face in faces)
+            foreach (var row in Nodes(mesh,face)) {
+                double[] previous;
+                Require(!nodes.TryGetValue(row.Key,out previous) || previous.SequenceEqual(row.Value),
+                        "One mesh node has incompatible face coordinates.");
+                nodes[row.Key] = row.Value;
+            }
+        return nodes;
+    }
+    static Measurement Read(ICWStudy study, IFace2[] clamp, IFace2[] probe, Request r) {
+        var end=RegionNodes(study.Mesh,probe);
+        var fixedIds=RegionNodes(study.Mesh,clamp);
+        int e, a=r.component=="projection"?-1:Axis(r.component);
         var res=study.Results; Require(res!=null, "Missing native results.");
         var u=Numbers(res.GetTranslationalDisplacement(1,null,0,out e)); Check(e,"Read displacements");
         Require(u.Length%5==0, "Unexpected displacement layout.");
@@ -147,7 +177,8 @@ public partial class StaticRunner {
         var seen=new HashSet<int>();
         for(int i=0;i<u.Length;i+=5) {
             int n=(int)u[i]; if(!end.ContainsKey(n)) continue;
-            double v=u[i+1+a]; Require(Finite(v) && seen.Add(n),"Invalid or duplicate displacement.");
+            double v=a>=0?u[i+1+a]:Enumerable.Range(0,3).Sum(j=>u[i+1+j]*r.direction[j]);
+            Require(Finite(v) && seen.Add(n),"Invalid or duplicate displacement.");
             if(r.extreme=="min" ? v<best : v>best) {best=v;value.node=n;value.node_xyz_m=end[n];}
         }
         Require(seen.Count==end.Count && Finite(best),"Incomplete probe field."); value.value_mm=best;
@@ -189,11 +220,12 @@ public partial class StaticRunner {
             var sm=sim.ActiveDoc.StudyManager;
             Require(sm.StudyCount==0,"New-study mode expects a part with zero studies.");
             var bodies=Bodies(doc); Require(bodies.Length==1,"Exactly one solid body required.");
-            var b=bodies[0]; var fixedFace=Resolve(b,r.fixed_face); var probe=Resolve(b,r.response_face);
-            Require(sw.IsSame(fixedFace,probe)!=1,"Fixed and measurement faces coincide.");
+            var b=bodies[0]; var fixedFace=ResolveFaces(doc,b,r.fixed_face); var probe=ResolveFaces(doc,b,r.response_face);
+            Require(!fixedFace.Any(f=>probe.Any(p=>sw.IsSame(f,p)==1)),"Fixed and measurement faces intersect in CAD face identity.");
             row.volume_m3=Numbers(b.GetMassProperties(1))[3]; Require(row.volume_m3>0,"Invalid volume.");
-            row.fixed_area_m2=fixedFace.GetArea(); row.response_area_m2=probe.GetArea();
-            row.fixed_box_m=Numbers(fixedFace.GetBox()); row.response_box_m=Numbers(probe.GetBox());
+            row.fixed_area_m2=fixedFace.Sum(face=>face.GetArea()); row.response_area_m2=probe.Sum(face=>face.GetArea());
+            row.fixed_box_m=RegionBox(fixedFace); row.response_box_m=RegionBox(probe);
+            row.fixed_face_ids=r.fixed_face.face_ids; row.response_face_ids=r.response_face.face_ids;
             int e,w=0;
             var study=sm.CreateNewStudy3(row.study,0,0,out e); Check(e,"Create static study");
             var options=study.StaticStudyOptions;
@@ -223,7 +255,13 @@ public partial class StaticRunner {
             var sm=sim.ActiveDoc.StudyManager; Require(sm.StudyCount==1,"Saved study count mismatch."); sm.ActiveStudy=0;
             var st=sm.GetStudy(0); Require(st.Name==row.study,"Saved study name mismatch.");
             var b=Bodies(doc).Single();
-            row.reopened=Read(st,Resolve(b,r.fixed_face),Resolve(b,r.response_face),r);
+            var fixedRegion=ResolveFaces(doc,b,r.fixed_face); var responseRegion=ResolveFaces(doc,b,r.response_face);
+            Require(RegionBox(fixedRegion).Zip(row.fixed_box_m,Close).All(x=>x) &&
+                    RegionBox(responseRegion).Zip(row.response_box_m,Close).All(x=>x) &&
+                    Close(fixedRegion.Sum(face=>face.GetArea()),row.fixed_area_m2) &&
+                    Close(responseRegion.Sum(face=>face.GetArea()),row.response_area_m2),
+                    "CAD regions differ after reopening.");
+            row.reopened=Read(st,fixedRegion,responseRegion,r);
             CheckReopened(row,directory);
         } finally { if(owned) sw.CloseDoc(doc.GetTitle()); }
         row.model_sha256=Hash(row.model);
@@ -236,23 +274,61 @@ public partial class StaticRunner {
         catch (System.Runtime.InteropServices.COMException) { return null; }
     }
 
-    static object InspectFace(IFace2 face) {
+    static object InspectFace(IModelDoc2 doc,IFace2 face) {
         var surface = face.IGetSurface();
         bool planar = surface.IsPlane();
-        return new { area_m2 = face.GetArea(), box_m = Numbers(face.GetBox()), planar,
+        var persist = doc.Extension.GetPersistReference3(face) as byte[];
+        return new { face_id = persist==null || persist.Length==0 ? null : Convert.ToBase64String(persist),
+            area_m2 = face.GetArea(), box_m = Numbers(face.GetBox()), planar,
             plane_point_m = planar ? Numbers(surface.PlaneParams).Skip(3).Take(3).ToArray() : null,
             normal = planar ? Numbers(face.Normal) : null,
             trimmed_centroid_mm = InspectPlanarCentroid(face, planar) };
     }
+    static object InspectEdge(IModelDoc2 doc,IEdge edge) {
+        var persist=doc.Extension.GetPersistReference3(edge) as byte[];
+        var curve=edge.IGetCurve(); var trim=edge.GetCurveParams3();
+        var points=new[]{trim.UMinValue,trim.UMaxValue}.Select(u=>Numbers(curve.Evaluate2(u,0)).Take(3).ToArray()).ToArray();
+        return new {edge_id=persist==null || persist.Length==0?null:Convert.ToBase64String(persist),
+            free=FreeShellEdge(edge),ends_m=points,length_m=curve.GetLength3(trim.UMinValue,trim.UMaxValue)};
+    }
 
-    static void Inspect(string file,string directory) {
+    static void Inspect(string input,string directory) {
+        string file=input, configuration=null, studyName=null, approved=null;
+        if (string.Equals(Path.GetExtension(input),".json",StringComparison.OrdinalIgnoreCase)) {
+            var request=ReadObject(input);
+            Keys(request,"model","configuration study model_sha256");
+            file=Path.GetFullPath(TextField(request,"model"));
+            if (request.ContainsKey("configuration")) configuration=TextField(request,"configuration");
+            if (request.ContainsKey("study")) studyName=TextField(request,"study");
+            if (request.ContainsKey("model_sha256")) approved=TextField(request,"model_sha256");
+        }
         string digest=Hash(file);
+        Require(approved==null || SameDigest(approved,digest),"Inspection model differs from the approved fingerprint.");
         bool owned; var doc=OpenPart(file,true,out owned);
         try {
+            if (configuration!=null)
+                Require(doc.ConfigurationManager.ActiveConfiguration.Name==configuration || doc.ShowConfiguration2(configuration),
+                        "Cannot activate the requested inspection configuration.");
             var bodies=Bodies(doc); var sm=sim.ActiveDoc.StudyManager;
+            var sheets=((IPartDoc)doc).GetBodies2(1,false) as Array;
+            object definition=null;
+            if (studyName!=null) {
+                var config=doc.ConfigurationManager.ActiveConfiguration.Name;
+                var matches=Enumerable.Range(0,sm.StudyCount).Select(i=>sm.GetStudy(i))
+                    .Where(s=>s.Name==studyName && s.ConfigurationName==config).ToArray();
+                Require(matches.Length==1,"Expected one named study in the inspected configuration.");
+                var selected=matches[0];
+                if (selected.AnalysisType==0 && selected.MeshType==0)
+                    definition=new { status="read", fields=SavedDefinition(doc,SelectSavedStudy(doc,studyName,config)) };
+                else if (selected.AnalysisType==0 && (selected.MeshType==1 || selected.MeshType==2))
+                    definition=new { status="read", fields=ReadArchivedShellDefinition(doc,SelectShellArchiveStudy(doc,studyName,config)) };
+                else
+                    definition=new { status="requires_specialized_readback", analysis_type=selected.AnalysisType,mesh_type=selected.MeshType };
+            }
             var result=new {model=Path.GetFullPath(file),sha256=digest,configuration=doc.ConfigurationManager.ActiveConfiguration.Name,
                 configurations=((Array)doc.GetConfigurationNames()).Cast<string>().ToArray(),
                 reference_axes=ReadModelReferenceAxes(doc),
+                study_definition=definition,
                 studies=Enumerable.Range(0,sm.StudyCount).Select(i=>sm.GetStudy(i).Name).ToArray(),
                 study_inventory=Enumerable.Range(0,sm.StudyCount).Select(i=>{
                     var s=sm.GetStudy(i);
@@ -260,7 +336,10 @@ public partial class StaticRunner {
                 }).ToArray(),
                 bodies=bodies.Select(b=>new{volume_m3=Numbers(b.GetMassProperties(1))[3],box_m=Numbers(b.GetBodyBox()),
                     extents_m=Enumerable.Range(0,6).Select(i=>ExtremeCoordinate(b,i%3,i<3?-1:1)).ToArray(),
-                    faces=Faces(b).Select(InspectFace).ToArray()}).ToArray()};
+                    faces=Faces(b).Select(f=>InspectFace(doc,f)).ToArray()}).ToArray(),
+                sheets=sheets==null?new object[0]:sheets.Cast<IBody2>().Select(b=>(object)new {
+                    faces=Faces(b).Select(f=>InspectFace(doc,f)).ToArray(),
+                    edges=((Array)b.GetEdges()).Cast<IEdge>().Select(e=>InspectEdge(doc,e)).ToArray()}).ToArray()};
             Require(SameDigest(Hash(file),digest),"The saved part changed during inspection.");
             Write(Path.Combine(directory,"inspection.json"),result); Console.WriteLine(Json.Serialize(result));
         } finally { if(owned) sw.CloseDoc(doc.GetTitle()); }
@@ -327,6 +406,7 @@ public partial class StaticRunner {
             string frozen=Path.Combine(dir,"request.json"); File.Copy(path,frozen);
             var r=ReadRequest(ReadObject(frozen));
             string modelHash=Hash(r.model), requestHash=Hash(frozen);
+            Require(r.model_sha256==null || SameDigest(modelHash,r.model_sha256),"Solve model differs from the approved CAD.");
             string provenanceHash=FreezeProvenance(path,dir,requestHash,r.model,modelHash);
             var levels=new List<Level>();
             GateResult gates=null;
@@ -336,7 +416,7 @@ public partial class StaticRunner {
                 if(gates.valid) break;
             }
             Require(Hash(r.model)==modelHash,"Source model changed during run.");
-            var summary=new{schema_version=2,provenance_sha256=provenanceHash,input_sha256=modelHash,request_sha256=requestHash,configuration=r.configuration ?? "sole configuration",component=r.component,extreme=r.extreme,unit="mm",
+            var summary=new{schema_version=2,provenance_sha256=provenanceHash,input_sha256=modelHash,request_sha256=requestHash,configuration=r.configuration ?? "sole configuration",component=r.component,direction=r.direction,extreme=r.extreme,unit="mm",
                 mesh_relative_change=gates.mesh_relative_change,mesh_relative_tolerance=r.mesh_rel_tol,balance_relative_tolerance=r.balance_rel_tol,valid=gates.valid,stop_reason=gates.stop_reason,
                 engineering_requirement="not_specified",levels=levels.ToArray()};
             Write(Path.Combine(dir,"summary.json"),summary); Console.WriteLine(Json.Serialize(summary)); return gates.valid?0:3;

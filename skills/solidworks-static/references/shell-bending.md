@@ -1,8 +1,10 @@
 # 单曲面薄壳的边总力静力研究
 
-已通过 STEP 几何与原生拓扑核对，且实际工况可表示为等厚单一连通中面、各向同性线弹性、显式自由边支承及单条直自由边均布总力时，使用 `shell-bending`。模型为单配置且无既有研究的 SLDPRT。只读使用批准模型，每档在工作副本创建 `StaticShellBending`。全部载荷同时施加并读取静力第 1 步。[建模前的登记与核对](thin-wall-step.md)
+已通过 STEP 几何与原生拓扑核对，且实际工况可表示为等厚单一连通中面、各向同性线弹性、显式自由边支承及单条直自由边均布总力时，使用 `shell-bending`。指定无既有研究的批准 SLDPRT 及配置。每档在工作副本所选配置创建 `StaticShellBending`，全部载荷同时施加并读取静力第 1 步。[建模前的登记与核对](thin-wall-step.md)
 
 ## 请求和绑定
+
+支承、加载和测量范围可使用 `kind: "cad_edges"`。从批准 CAD 与配置的 `inspect` 结果选择 `sheets[].edges[].edge_id`，把 ID 列入 `edge_ids`，同时登记 `expected_edge_count`、`expected_length_mm` 及 `length_tol_mm`。执行器重开核对每个 ID 对应自由边，直接用原生边节点取值。单个均布总力使用一条明确的直边，与边在全局坐标中的朝向无关。
 
 | 字段 | 约定 |
 | --- | --- |
@@ -46,6 +48,8 @@
 适配器对支承和载荷调用 `AddRestraint` 和 `AddForce3`，从全局 XY 基准平面的原生变换核对力方向，回读实际选边及受力分量。经 STEP 导入的直线可以由样条参数化，适配器核对弧长与端点弦长。每档记录原生支承类型、约束和释放的自由度、边坐标和弧长、选中的载荷分量与参考平面。存模重开后再次回读。[支承类型](https://help.solidworks.com/2025/English/api/swsimulationapi/SolidWorks.Interop.cosworks~SolidWorks.Interop.cosworks.swsRestraintType_e.html) · [AddForce3 示例](https://help.solidworks.com/2021/English/api/swsimulationapi/Apply_Loads_to_Beam_Example_CSharp.htm) · [原生力模型](https://help.solidworks.com/2021/english/SolidWorks/cworks/IDC_HELP_LOAD_FORCE.htm)
 
 ## 求解、重开与封存
+
+方向位移用全局 X、Y、Z，任意方向可在 `metric` 中填 `"component":"projection"` 和全局单位向量 `direction`。报告保留控制点的全局位移向量，可复算投影。参考包须登记相同方向。
 
 ```powershell
 pwsh -NoProfile -File $tool -Action shell-bending -InputFile $request -OutputDirectory $run -NativeWaitSeconds 60

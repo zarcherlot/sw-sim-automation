@@ -767,6 +767,63 @@ def heat_balance(mesh, residual, fixed, free, natural_free, prescriptions):
     }
 
 
+def solve_kirchhoff_exchange(matrix, forcing, theta, free, curve, offset, kelvin_shift, convection, radiation):
+    exchanges=[("convection",convection),("radiation",radiation)]
+    exchanges=[(kind,quadrature,quadrature.basis[:,free]) for kind,quadrature in exchanges if quadrature is not None]
+    interior=matrix[free][:,free]
+
+    def residual(field):
+        conduction=matrix@field
+        total=conduction-forcing
+        scale=max(np.linalg.norm(conduction,np.inf),np.linalg.norm(forcing,np.inf))
+        states={}
+        valid=True
+        for kind,quadrature,basis in exchanges:
+            u=quadrature.basis@field+offset
+            # Use the endpoint tangent on Newton trials and check the accepted polynomial against the table.
+            limited=np.clip(u,curve.u[0],curve.u[-1])
+            temperature=curve.temperature(limited)
+            k=np.interp(temperature,curve.t,curve.k)
+            temperature=temperature+(u-limited)/k
+            kelvin=temperature+kelvin_shift
+            ambient=quadrature.ambient
+            valid &= bool(np.isfinite(temperature).all() and np.all(kelvin>=0))
+            if kind=="convection":
+                power=quadrature.coefficients*(temperature-ambient)
+                derivative=quadrature.coefficients/k
+                reported_temperature=temperature
+            else:
+                power=quadrature.coefficients*(kelvin-ambient)*(kelvin+ambient)*(kelvin**2+ambient**2)
+                derivative=4*quadrature.coefficients*kelvin**3/k
+                reported_temperature=kelvin
+            nodal=quadrature.basis.T@power
+            total=total+nodal
+            scale=max(scale,np.linalg.norm(nodal,np.inf))
+            states[kind]=(power,reported_temperature,derivative,basis)
+        norm=float(np.abs(total[free]).max(initial=0.))
+        return total,states,norm,float(1e-12+1e-11*scale),valid and bool(np.isfinite(total).all())
+
+    for iteration in range(45):
+        total,states,error,limit,valid=residual(theta)
+        require(valid,"Ambient exchange reached an invalid absolute temperature.")
+        if error<=limit:
+            return theta,total,states,{"iterations":iteration,"free_node_residual_limit_W":limit}
+        tangent=interior
+        for _,_,derivative,basis in states.values():
+            tangent=tangent+basis.T@basis.multiply(derivative[:,None])
+        update=splu(tangent.tocsc()).solve(-total[free])
+        for reduction in range(20):
+            trial=theta.copy()
+            trial[free]+=update*0.5**reduction
+            _,_,trial_error,_,trial_valid=residual(trial)
+            if trial_valid and trial_error<error:
+                theta=trial
+                break
+        else:
+            raise ValueError("Kirchhoff ambient exchange Newton step could not decrease the free residual.")
+    raise ValueError("Kirchhoff ambient exchange did not converge.")
+
+
 def solve(nodes_bytes, elements_bytes, request, *, source_weights=None):
     """Return the thermal report and one nodal table per explicit corner assignment."""
     thickness = finite_number(request["thickness_m"], "Shell thickness must be a finite number.")
@@ -779,8 +836,8 @@ def solve(nodes_bytes, elements_bytes, request, *, source_weights=None):
     if "conductivity_table" in request:
         require(not ({"conductivity_W_per_m_K", "orthotropic_conductivity"} & request.keys()),
                 "Specify one isotropic conductivity table for the Kirchhoff solve.")
-        require(not (request.get("vertex_heat_sources") or "rectangular_point_reference" in request),
-                "The Kirchhoff shell solve supports distributed, temperature-independent source terms.")
+        require("rectangular_point_reference" not in request,
+                "The rectangular Green function requires temperature-independent conductivity.")
         curve = ConductivityTable(request["conductivity_table"], temperature_unit)
         kt = thickness  # In U, -div(thickness * grad U) equals the sheet heat generation.
         material = {"thickness_m": thickness, "conductivity_table": request["conductivity_table"],
@@ -798,10 +855,9 @@ def solve(nodes_bytes, elements_bytes, request, *, source_weights=None):
                   for name, row in cover.items() if (bc := row.get("convection_to_ambient")) is not None}
     radiating = {name: (bc["emissivity"] * bc["sigma_W_per_m2_K4"], bc["ambient_temperature_K"])
                  for name, row in cover.items() if (bc := row.get("radiation_to_ambient")) is not None}
-    require(curve is None or not (radiating or convecting),
-            "The Kirchhoff shell solve supports prescribed temperatures and applied heat inputs without ambient exchange.")
     convection = build_ambient_quadrature(mesh, groups, convecting, thickness, CONVECTION_GAUSS_POINTS)
     radiation = build_ambient_quadrature(mesh, groups, radiating, thickness, RADIATION_GAUSS_POINTS)
+    nonlinear_exchange = curve is not None and (convection is not None or radiation is not None)
     require(prescriptions or convection is not None,
             "At least one prescribed temperature or positive convection boundary is required.")
 
@@ -814,14 +870,16 @@ def solve(nodes_bytes, elements_bytes, request, *, source_weights=None):
     # Offset by a known temperature so an exactly uniform field gives exact zero heat.
     base = np.array([next(iter(prescriptions[r].values())) for r in fixed])
     offset = base.min() if fixed.size else convection.ambient.min()
+    if curve is not None and not fixed.size:
+        offset=float(np.clip(offset,curve.t[0],curve.t[-1]))
     potential_offset = float(curve.potential(offset)) if curve is not None else 0.
     kelvin_offset = offset + (CELSIUS_ZERO_K if temperature_unit == "C" else 0.0)
-    if convection is not None:
+    if convection is not None and not nonlinear_exchange:
         basis = convection.basis
         matrix += (basis.T @ basis.multiply(convection.coefficients[:, None])).tocsc()
         forcing += basis.T @ (convection.coefficients * (convection.ambient - offset))
     coupling = matrix[free][:, fixed]
-    factor = splu(matrix[free][:, free]) if free.size else None
+    factor = splu(matrix[free][:, free]) if free.size and not nonlinear_exchange else None
     output = {}
     fields = {}
     for name, assignments in cases.items():
@@ -833,8 +891,14 @@ def solve(nodes_bytes, elements_bytes, request, *, source_weights=None):
                     "Prescribed absolute temperatures must be nonnegative.")
         if factor is not None:
             theta[free] = factor.solve(forcing[free] - coupling @ theta[fixed])
+        exchange={}
         radiant_powers = np.array([])
-        if radiation is None:
+        if nonlinear_exchange:
+            theta,residual,exchange,convergence=solve_kirchhoff_exchange(
+                matrix,forcing,theta,free,curve,potential_offset,kelvin_offset-offset,convection,radiation)
+            if radiation is not None:
+                radiant_powers,edge_K,_,_=exchange["radiation"]
+        elif radiation is None:
             residual = matrix @ theta - forcing
         else:
             theta, residual, radiant_powers, edge_K, convergence = solve_radiation(
@@ -867,18 +931,24 @@ def solve(nodes_bytes, elements_bytes, request, *, source_weights=None):
             scenario["kirchhoff"] = {f"base_temperature_{temperature_unit}": float(offset),
                                      "potential_range_above_base_W_per_m": potential_range.tolist(),
                                      f"continuous_temperature_range_{temperature_unit}": continuous_range.tolist()}
+            if nonlinear_exchange:
+                scenario["kirchhoff"]["ambient_exchange_solver"]=convergence
         if radiation is not None:
             scenario["radiation"] = {"power_sign": "positive outward from the shell",
                                      "gauss_points_per_segment": RADIATION_GAUSS_POINTS, **convergence,
                                      "boundaries": radiation_balance(radiation, radiant_powers, edge_K, flows, balance)}
         convection_powers = np.array([])
         if convection is not None:
-            edge_theta = convection.basis @ theta
-            convection_powers = convection.coefficients * (edge_theta - (convection.ambient - offset))
+            if nonlinear_exchange:
+                convection_powers,edge_temperature,_,_=exchange["convection"]
+            else:
+                edge_theta = convection.basis @ theta
+                edge_temperature=edge_theta+offset
+                convection_powers = convection.coefficients * (edge_theta - (convection.ambient - offset))
             scenario["convection"] = {
                 "power_sign": "positive outward from the shell",
                 "gauss_points_per_segment": CONVECTION_GAUSS_POINTS,
-                "boundaries": convection_balance(convection, convection_powers, edge_theta + offset, flows, temperature_unit, cover),
+                "boundaries": convection_balance(convection, convection_powers, edge_temperature, flows, temperature_unit, cover),
             }
             fixed_film = fixed_convection_rows(mesh, convection, convection_powers, fixed, prescriptions, residual,
                                                scenario["convection"]["boundaries"])

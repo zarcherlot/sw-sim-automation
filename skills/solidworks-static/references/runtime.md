@@ -21,9 +21,13 @@ pwsh -NoProfile -File "<技能目录>/scripts/sw-static.ps1" -Action solve -Inpu
 
 若非线性求解返回授权错误，执行 `sw-static.ps1 -Action verify-nonlinear-block -InputFile <请求.json> -OutputDirectory <新目录>`。请求写入 `model`、`model_sha256`、`cwr`、`cwr_sha256`、`study`、`configuration`、`expected_subtype`（`static` 或 `dynamic`）以及 `mesh_record`、`solver_record`。后两项各含记录的绝对 `path` 和 `sha256`。在划分网格后和调用 `RunAnalysis()` 后分别记录原始 `code` 和 `cwr` 数组，每个数组项含绝对 `path`、字节数 `size` 和 `sha256`。网格记录另存 `nodes` 与 `elements`。
 
+装配体使用已保存的 `.SLDASM` 工作副本。该入口支持同目录零件文件组成的完全解析单层装配体。请求的 `component_sha256` 以各本地 `.SLDPRT` 文件名为键，以文件摘要为值。回验同时核对加载路径和组件全集，保存实例的配置与变换，并在关模后再次核对组件文件摘要。
+
 关闭目标零件再运行。核对通过时，`nonlinear-block.json` 记录重开的研究、子类型、配置、绑定的 CWR、正的网格计数和 `Results` 状态。标记 `authorization_blocked` 需要网格码 0、求解授权码 22、两个阶段的同一 CWR 与当前字节一致、重开网格计数一致且 `Results` 为空。记录不全、研究子类型不符或存在已有结果时，保留错误输出，另查原始求解历史。独立求解器产生的结果应单列来源。
 
 纯壳研究需要把重开的网格交给独立求解器时，在同一请求中加 `"export_shell_mesh": true`。授权回验完成后，`nonlinear-shell-mesh.json` 绑定相同的研究、配置、工作 CAD 和 CWR，列出 `mesh-reopened/` 下的节点坐标（m）、完整三角形连接和原始单元表及其 SHA-256。工具交叉核对原生计数、节点 ID、网格质量代码和角点或中点连接。用节点与连接表匹配拓扑，原始单元表另保留质量栏。将加阶或细分后的网格保留为独立来源，记录父单元对应关系。
+
+高质量实体网格可请求 `"export_solid_mesh": true`。`nonlinear-solid-mesh.json` 将重开得到的 `mesh-reopened/nodes.csv`（mm）与 `mesh-reopened/tet10.csv` 绑定到同一装配体或零件、CWR、研究与配置。连接表保留原生节点号和槽位顺序。用于独立求解时，按曲边坐标校核中点顺序及 Jacobian，并另核对选区与施加条件。各网格导出选项互斥。
 
 2D 简化研究使用 `"export_2d_mesh": true`。SOLIDWORKS Simulation 2026 的此类研究在 COM 中以 `MeshType=5` 返回。`nonlinear-2d-mesh.json` 登记相同的授权、归属和三张网格表。已用重开的高质量 Tri6 网格核对 ID、单位、计数及角点和中点连接。一个请求选择一种导出模式。移交给独立平面求解器前，从保存研究核对平面应变或平面应力、截面深度、选边、材料和加载时序。半模型接触可用推进端反力与支承反力核对半模合力，按截面深度换算后再应用镜像倍率。比对发布曲线时核对横轴印刷倍率与同页表格的物理推进站。共同站位的峰值归一差与逐点相对差可分别复核离散变化。
 
@@ -54,6 +58,8 @@ pwsh -File $tool -Action import-step -InputFile $step -OutputDirectory $newDirec
 在原生工作件上按锚点到修剪面的距离、相对实测轴线的径向残差和有符号的径向法向判断归属。每个锚点须有唯一所有面。按组核对修剪面的轴向极值、覆盖区间及面积总和，记录窗口与实测残差。保存各面对应的源锚点和持久引用，确保固定与受载范围互斥。重开后用已绑定的实体和持久引用逐一核对保存的研究范围。定位、半径、法向及覆盖门槛按当前源件和建模核的精度选定并随件保存。
 
 ## 复算保存的研究
+
+结构化 `inspect` 请求用绝对路径 `model`，可选 `model_sha256`、`configuration` 和 `study`。指定研究时，实体及纯壳静力的 `study_definition` 记录实际材料和边界读回。其他类型返回 `requires_specialized_readback`。路径模式返回模型清单，实体面和壳边分别使用 `face_id` 和 `edge_id` 固定到本次 CAD 与配置。
 
 对小位移、实体网格的静力零件，`rerun` 接受一份 UTF-8 JSON 请求。`model` 为 SLDPRT 绝对路径。`study` 和 `configuration` 按原名精确匹配，只有一个适用研究时可省略。可用 `model_sha256` 固定批准的 CAD 版本。`mesh_scale` 默认为 1，沿用原研究网格参数。正比例因子作用于全局长度及曲率网格的尺寸界限，已存的局部网格控制保留原定义。每档使用独立副本。
 
@@ -159,13 +165,13 @@ pwsh -File $tool -Action verify -InputFile $manifest -RunDirectory $level -Input
 | model | 原始 SLDPRT 的绝对路径 |
 | configuration | 已选配置的准确名称。有多个配置时必须给出 |
 | material | 对象，含 name、young_pa、poisson、density_kg_m3，依次为材料标签、杨氏模量 Pa、泊松比、密度 kg/m³ |
-| fixed_face、response_face | 各为一个对象，含 axis 和 side。axis 取 X、Y、Z，side 取 min、max，在全局极限处要求一个外法向同向的平面 |
+| fixed_face、response_face | 各填 `face_ids` 数组或旧的 `axis` 与 `side`。CAD ID 从同一批准模型的 `inspect` 结果选择，可包含多个面，求解请求同时固定 `model_sha256` 和配置。轴向方式要求全局极限处唯一的平面 |
 | gravity_m_s2 | 全局 X、Y、Z 三个带符号分量，单位 m/s² |
-| component、extreme | 全局位移轴 X、Y、Z 之一，以及对测量端面取 min 或 max。结果保留分量符号，单位 mm |
+| component、extreme | 用 X、Y、Z 或 `projection` 指定分量，对批准测区取 min 或 max。投影需提供全局单位向量 `direction`。结果保留符号，单位 mm |
 | mesh_mm | 递减的正数数组。按几何和精度挑选至少两档，并可预留更细的档位 |
 | mesh_rel_tol、balance_rel_tol | 来自本次约定的正数，小数分率。前者为相邻位移差除以细网格位移幅值，后者为力矢量残差模除以体力幅值 |
 
-新建研究的执行范围为单实体、小位移、各向同性线弹性、一个固定平面和均匀重力。先从文档判断输入是否落在此范围。每档在独立零件副本上建研究，检查材料、选择、坐标系和加速度，生成二阶实体网格，运行原生求解器。端面网格节点与全场位移按当档节点号连接，反力从固定面节点求和，体重按 CAD 体积、实测材料密度和加速度计算。保存模型、CWR 并重开重读。取值位置是全局坐标 m。
+新建研究覆盖单实体、小位移、各向同性线弹性、完整固定面组和均匀重力。批准模型的 CAD 面 ID 可标记斜置面、内侧面和分割的端面。每档在独立副本上核对绑定、材料和加速度，生成二阶实体网格。选区节点及支承反力按节点号去重。体力由 CAD 体积、材料密度和加速度核算。保存模型、CWR 并重开再核对同组面及结果。取值位置用全局坐标 m。
 
 `summary.json` 记录输入哈希、逐档证据、门槛、收敛差和有效性。两档的平衡以及相邻网格位移差均达标时停止。细网格位移为零时，相对收敛无法裁决，需另有明确的绝对误差约定。退出码 0 表示完成，3 表示已计算但数值门禁仍缺证据，2 表示输入或原生执行失败。若达不到门槛，解释观察到的原因，在预算内以新的输出目录细化网格或修正绑定。可疑方向、量级、约束或剩余工况仍要根据物理与用户目标检查。独立参考值仅由评测方在封存输出后比较。
 
@@ -210,11 +216,11 @@ pwsh -File $tool -Action read-level -InputFile $levelRecord -OutputDirectory $re
 }
 ```
 
-`plan` 核验所检查配置中的单实体、零研究、正反极面与唯一候选。面可用 `side` 或全局坐标 `at_mm` 指定，同时给出时必须相符。新版检查记录使用 CAD 精确极点和平面点，旧检查记录使用已存的包围盒。求解时在工作副本再次做精确绑定。弹性模量支持 Pa、MPa、GPa，密度支持 kg/m3、g/cm3。`plan.json` 遵循既有求解字段，`provenance.json` 另存原工况、面匹配、输入指纹及检查和请求的摘要。两文件在新的目录一并发布。求解生成的计划时，求解器验证输入指纹，冻结来源记录，并把其摘要写入 `summary.json`。工程许用值可以缺省。
+`plan` 核验所检查配置中的单实体、零研究和批准选区。在 `fixed_face` 和 `response_face` 下优先用 `face_ids`。轴向方式用 `side` 或全局坐标 `at_mm` 指定唯一极面，两者同时给出时须相符。新版检查记录使用 CAD 精确极点和平面点，旧记录使用已存包围盒。弹性模量支持 Pa、MPa、GPa，密度支持 kg/m3、g/cm3。`plan.json` 存求解字段，`provenance.json` 存工况、选区、输入及检查记录摘要。原生执行冻结对应计划与来源记录并将摘要写入 `summary.json`。工程许用值可以缺省。
 
 **重放。** `check` 基于冻结请求重算自重、反力残差和相邻网格差，核对摘要与每份 `level.json`、模型、CWR 和已记录的来源指纹。新版逐档记录含输入、请求、工作模型与 CWR 的 SHA-256。旧记录能校核已保存的指纹。控制节点、坐标、带符号位移、端面节点数与反力均须与重开读数相同。输出含观察量、门槛来源、证据定位和停止原因。返回 0 为通过，3 为完成了计划但证据不足，2 为数据或执行错误。
 
-**封存。** `seal` 从运行目录内取工件，默认检查文件为 `inspection/inspection.json`，可用 `-InspectionFile` 指定本次目录内的其他位置。它收录逐档模型、CWR 和记录，解析已有原生求解器日志，也纳入已有的性能日志、GSZ、启动日志和退出码。版本 1 封存件保留相对工件路径、文件长度、SHA-256、逐档归属、门禁及最终测量。`signed` 保留分量值，`negative_magnitude` 对 min 取 `max(0,−q)`，`positive_magnitude` 对 max 取 `max(0,q)`。坐标分别以 m、mm 表示，网格差与力残差分别保存分率和百分数。返回独立交付的摘要与文件总数，已有封存文件无法覆盖。证据不足的完整运行也可封存，其门禁状态随件交付。[封存件 schema](../native/contracts/run-seal.schema.json)
+**封存。** `seal` 从运行目录内取工件，默认检查文件为 `inspection/inspection.json`。清单放在该运行根的其他位置时，用 `-InspectionFile` 指定。计划路线将事先批准的 `provenance.json` 作为 `-InputsFile`，封存和验封均对照冻结的工况、选区和请求。输入文件重定位时按内容摘要验证。封存收录逐档模型、CWR、记录和可用日志，输出相对路径、长度、摘要、数值门禁和最终测量。投影方向随测量保存。`signed` 保留符号，`negative_magnitude` 对 min 取 `max(0,−q)`，`positive_magnitude` 对 max 取 `max(0,q)`。证据不足的完整运行也可封存，门禁状态随件交付。向评测方另行交付封存摘要。[封存件 schema](../native/contracts/run-seal.schema.json)
 
 **批准的输入。** 可使用求解前保存的 `provenance.json`。重放历史运行时可以提交下列公开字段，提供者从求解前的记录取得指纹。外部输入使用显式允许的路径。验封对照交付时独立记录的摘要，逐项验文件并重建测量。完整运行目录可整体迁移后验封。封存与验封均不需要基准答案。
 

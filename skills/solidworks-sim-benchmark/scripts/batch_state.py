@@ -168,16 +168,26 @@ def check_toolchain(root, toolchain):
         require(check_reference(manifest.parent, manifest_reference) == manifest,
                 "Handoff froze a different runtime manifest")
     files = {item["path"]: item for item in registered["files"]}
-    for item in toolchain.get("frozen_skill", []):
-        require(files.get(item["path"]) == item, f"Handoff runtime file differs: {item['path']}")
-        check_reference(frozen, item)
+    skill_references = toolchain.get("frozen_skill", [])
+    if isinstance(skill_references, dict):
+        skill_references = [skill_references]
+    require(isinstance(skill_references, list), "Expected a frozen skill file reference or list")
+    for item in skill_references:
+        require(isinstance(item, dict) and item.get("root", "frozen_skill") == "frozen_skill",
+                "Invalid root for a frozen skill file")
+        record = {key: value for key, value in item.items() if key != "root"}
+        registered_file = files.get(record["path"])
+        if registered_file is not None:
+            record.setdefault("bytes", registered_file["bytes"])
+        require(registered_file == record, f"Handoff runtime file differs: {record['path']}")
+        check_reference(frozen, registered_file)
     inspector = toolchain.get("approved_inspector")
     if inspector:
         path = local_path(root.parent, versions["approved_inspector"]["path"])
         require(path.name == inspector["path"] and versions["approved_inspector"]["sha256"] == inspector["sha256"],
                 "Handoff used another independent inspector")
         check_reference(path.parent, inspector)
-    return len(toolchain.get("frozen_skill", [])) + bool(manifest_reference) + bool(inspector)
+    return len(skill_references) + bool(manifest_reference) + bool(inspector)
 
 
 def check_handoff(root, case, result_path, expected_sha256):
@@ -416,6 +426,44 @@ def read_decision(assessment, name):
     return decision
 
 
+def reuse_evidence(root, case, assessment, decisions):
+    references = assessment.get("part_regressions", [])
+    require(isinstance(references,list),"Part regressions must be an array of pinned reports")
+    if not references:
+        return {"status": "case_only" if any(d["decision"]=="applied" for d in decisions) else "not_applicable"}
+    changed = {item["path"]:item["sha256"] for d in decisions for item in d.get("files",[])}
+    require(changed,"A reuse claim needs a specific implementation revision")
+    approved = check_inputs(root,case)
+    suffixes = {".step",".stp",".sldprt",".sldasm"}
+    original = {item["sha256"].lower() for item in approved if Path(item["path"]).suffix.lower() in suffixes}
+    require(original,"The reviewed case must identify the approved geometry for a reuse comparison")
+    receipts = []
+    for ref in references:
+        path, report = pinned_json(root,ref["path"],ref["sha256"])
+        require(report["schema_version"]==1 and report["task_id"]!=case["task_id"] and
+                report["inputs_verified"] is True and report["native_reopen_verified"] is True and
+                report["numerical_status"]=="met","A second approved part must pass independent regression")
+        model = check_reference(root,report["approved_model"])
+        model_digest = report["approved_model"]["sha256"].lower()
+        require(model.suffix.lower() in suffixes and model_digest not in original,
+                "A reuse regression must use a different approved CAD input")
+        evidence, verification = pinned_json(root,report["verification"]["path"],report["verification"]["sha256"])
+        require(evidence!=path and verification["task_id"]==report["task_id"] and
+                verification["approved_model_sha256"].lower()==model_digest and verification["inputs_verified"] is True and
+                verification["native_reopen_verified"] is True and verification["physical_checks_passed"] is True,
+                "The independent verification does not establish the passing part")
+        _, comparison = pinned_json(root,report["comparison"]["path"],report["comparison"]["sha256"])
+        require(comparison["task_id"]==report["task_id"] and comparison["numerical_status"]=="met" and
+                comparison["independent_verification_sha256"].lower()==report["verification"]["sha256"].lower(),
+                "The regression verdict is not bound to its independent verification")
+        recorded = {Path(item["path"]).resolve().as_posix():item["sha256"].lower() for item in report["implementation"]}
+        require(all(recorded.get(file)==digest for file,digest in changed.items()),
+                "The passing part was not verified with these code and skill files")
+        receipts.append({"path":path.as_posix(),"sha256":ref["sha256"].lower(),"task_id":report["task_id"],
+                         "model_sha256":model_digest})
+    return {"status":"cross_part_verified","reports":receipts}
+
+
 def record_consolidation(args, ledger, case, root):
     require(case["stage"] in ("scored", "blocked"), "Consolidation follows a score or recorded blocker")
     assessment = read_json(args.assessment)
@@ -432,7 +480,8 @@ def record_consolidation(args, ledger, case, root):
     ), "Record successful verification commands and their exit codes")
     require(checks or all(item["decision"] == "no_change" for item in (code, skill)),
             "Applied improvements require a successful verification command")
-    review = {"schema_version": 1, "code": code, "skill": skill, "checks": checks}
+    review = {"schema_version": 1, "code": code, "skill": skill, "checks": checks,
+              "reuse":reuse_evidence(root,case,assessment,(code,skill))}
     if case["stage"] == "scored":
         _, receipt_sha256, score = checked_score(root, case, case["comparison"], case["comparison_sha256"])
         require(score == case["score"], "Scoring status differs from the ledger")
@@ -447,13 +496,14 @@ def record_review_results(args, ledger, case, root):
     record_consolidation(args, ledger, case, root)
 
 
-def update_experiment_tracker(batch):
-    config = batch.parent.parent / "experiment-tracker.json"
-    if not config.is_file():
+def update_experiment_tracker(batch, ledger):
+    configured = ledger.get("experiment_tracker")
+    if configured is None and not (batch.parent.parent / "experiment-tracker.json").is_file():
         return None
     from refresh_workbook import refresh
 
     try:
+        config = batch.parent / configured if configured is not None else batch.parent.parent / "experiment-tracker.json"
         return refresh(config)
     except (KeyError, OSError, TypeError, ValueError, RuntimeError) as error:
         return {"status": "pending", "reason": str(error)}
@@ -516,7 +566,8 @@ def main():
     args = parser.parse_args()
     path = args.batch.resolve(strict=True)
     if args.command == "next":
-        output = next_action(read_json(path))
+        ledger = read_json(path)
+        output = next_action(ledger)
     elif args.command == "check-handoff":
         case = find_case(read_json(path), args.task_id)
         output = check_handoff(path.parent, case, args.result, args.sha256)
@@ -531,7 +582,7 @@ def main():
             if output["action"] == "complete":
                 ledger["workflow_completed_utc"] = timestamp()
     if args.command != "check-handoff":
-        tracker = update_experiment_tracker(path)
+        tracker = update_experiment_tracker(path, ledger)
         if tracker:
             output["excel_refresh"] = tracker
     print(json.dumps(output, ensure_ascii=False))

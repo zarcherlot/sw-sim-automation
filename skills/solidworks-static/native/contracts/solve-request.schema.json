@@ -73,7 +73,8 @@
       "enum": [
         "X",
         "Y",
-        "Z"
+        "Z",
+        "projection"
       ]
     },
     "extreme": {
@@ -98,31 +99,125 @@
     "balance_rel_tol": {
       "type": "number",
       "exclusiveMinimum": 0
+    },
+    "direction": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": {
+        "type": "number"
+      },
+      "description": "Global unit vector for a signed displacement projection."
+    },
+    "model_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{64}$"
     }
   },
   "$defs": {
     "face": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "axis",
-        "side"
-      ],
-      "properties": {
-        "axis": {
-          "enum": [
-            "X",
-            "Y",
-            "Z"
-          ]
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "axis",
+            "side"
+          ],
+          "properties": {
+            "axis": {
+              "enum": [
+                "X",
+                "Y",
+                "Z"
+              ]
+            },
+            "side": {
+              "enum": [
+                "min",
+                "max"
+              ]
+            }
+          }
         },
-        "side": {
-          "enum": [
-            "min",
-            "max"
+        {
+          "type": "object",
+          "required": [
+            "face_ids"
+          ],
+          "properties": {
+            "face_ids": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "component": {
+            "const": "projection"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "direction"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "direction"
           ]
         }
       }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {
+            "properties": {
+              "fixed_face": {
+                "required": [
+                  "face_ids"
+                ]
+              }
+            }
+          },
+          {
+            "properties": {
+              "response_face": {
+                "required": [
+                  "face_ids"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "then": {
+        "required": [
+          "model_sha256",
+          "configuration"
+        ],
+        "properties": {
+          "configuration": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
     }
-  }
+  ]
 }

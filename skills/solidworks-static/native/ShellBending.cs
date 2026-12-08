@@ -12,6 +12,10 @@ public partial class StaticRunner {
         public object geometry;
 
         public Dictionary<int,double[]> Nodes(ICWMesh mesh, double[] coordinates, IBody2 body, out string method) {
+            if (rule.edge_ids!=null) {
+                method="native associations of approved CAD edges";
+                return ShellEdgeNodes(mesh,coordinates,edges);
+            }
             int axis=Axis(rule.axis);
             bool planar=PrismaticAxis(body,axis) && IsPlanarFreeEnd(body,axis,rule.coordinate_mm,rule.band_mm);
             return ShellEndNodes(mesh,coordinates,edges,axis,rule.coordinate_mm,rule.band_mm,planar,out method);
@@ -22,8 +26,9 @@ public partial class StaticRunner {
         public BendingRegionBinding load, probe;
     }
 
-    static BendingRegionBinding BindBendingRegion(IBody2 body, ShellEdgeRegion rule, string role) {
-        var edges=EndEdges(body,Axis(rule.axis),rule.coordinate_mm,rule.band_mm);
+    static BendingRegionBinding BindBendingRegion(IModelDoc2 doc,IBody2 body, ShellEdgeRegion rule, string role) {
+        var edges=rule.edge_ids==null?EndEdges(body,Axis(rule.axis),rule.coordinate_mm,rule.band_mm):
+            ResolveFreeEdges(doc,body,rule.edge_ids);
         var geometry=edges.Select(edge=>{
             var curve=edge.IGetCurve();
             var trim=edge.GetCurveParams3();
@@ -43,21 +48,24 @@ public partial class StaticRunner {
                 role+" edge binding differs: "+edges.Length+" edge(s), "+length+" mm total.");
         // A STEP line may arrive as a spline parameterization. Verify its path by arc length and chord.
         if(role=="load") Require(geometry.Single().straight,"The load region must be a straight free edge.");
-        return new BendingRegionBinding {rule=rule,edges=edges,geometry=new {
-            kind=rule.kind,axis=rule.axis,coordinate_mm=rule.coordinate_mm,band_mm=rule.band_mm,
-            edge_count=edges.Length,length_mm=length,edges=geometry
-        }};
+        var region=new Dictionary<string,object>{{"kind",rule.kind},{"edge_count",edges.Length},{"length_mm",length},{"edges",geometry}};
+        if (rule.edge_ids==null) {
+            region.Add("axis",rule.axis);
+            region.Add("coordinate_mm",rule.coordinate_mm);
+            region.Add("band_mm",rule.band_mm);
+        } else region.Add("edge_ids",rule.edge_ids);
+        return new BendingRegionBinding {rule=rule,edges=edges,geometry=region};
     }
 
-    static BendingBindings ResolveBendingBindings(IBody2 body, ShellBendingRequest request) {
-        var supports=request.restraints.Select((support,index)=>BindBendingRegion(body,support.region,"restraint "+(index+1))).ToArray();
-        var load=BindBendingRegion(body,request.load.region,"load");
+    static BendingBindings ResolveBendingBindings(IModelDoc2 doc,IBody2 body, ShellBendingRequest request) {
+        var supports=request.restraints.Select((support,index)=>BindBendingRegion(doc,body,support.region,"restraint "+(index+1))).ToArray();
+        var load=BindBendingRegion(doc,body,request.load.region,"load");
         var selected=new List<IEdge>();
         foreach(var edge in supports.SelectMany(region=>region.edges).Concat(load.edges)) {
             Require(!selected.Any(other=>sw.IsSame(edge,other)==1),"The same edge is bound to multiple restraint/load entries.");
             selected.Add(edge);
         }
-        return new BendingBindings {supports=supports,load=load,probe=BindBendingRegion(body,request.metric.region,"metric")};
+        return new BendingBindings {supports=supports,load=load,probe=BindBendingRegion(doc,body,request.metric.region,"metric")};
     }
 
     static int BendingRestraintType(string kind) {
@@ -181,7 +189,7 @@ public partial class StaticRunner {
             restraints=fixtures,load=new {name=forceEntry.Name,kind=request.load.kind,native_type=force.ForceType,
                 frame=request.load.frame,distribution=request.load.distribution,force_N=vector,reference_plane=basis.Name,
                 region=bindings.load.geometry},
-            metric=request.metric,probe_region=bindings.probe.geometry,
+            metric=BendingMetricRecord(request),probe_region=bindings.probe.geometry,
             stress=new {quantity="von_mises",unit="MPa",sampling="nodal",averaging="native_nodal_unspecified",
                 region="all_shell_faces",surfaces=new[]{"top","bottom"}}
         };
@@ -203,7 +211,8 @@ public partial class StaticRunner {
         }
         var result=new ShellBendingFields {node_method=method,region_nodes=probe.Count,support_nodes=supports.Count,
             reaction_N=new double[3],reaction_moment_about_origin_Nm=new double[3]};
-        int component=Axis(request.metric.component),error,probeCount=0,supportCount=0,peakNode=0;
+        var direction=BendingMetricDirection(request.metric);
+        int error,probeCount=0,supportCount=0,peakNode=0;
         double maxMotion=-1;
         var displacements=Numbers(study.Results.GetTranslationalDisplacement(request.result_step,null,0,out error));
         Check(error,"Read global shell translations in mm");
@@ -221,8 +230,9 @@ public partial class StaticRunner {
             }
             double[] point;
             if(!probe.TryGetValue(node,out point)) continue;
-            if(probeCount==0 || (request.metric.aggregation=="min" ? u[component]<result.value_mm : u[component]>result.value_mm)) {
-                result.node=node; result.xyz_m=point; result.value_mm=u[component]; result.u_mm=u;
+            double component=u.Zip(direction,(v,d)=>v*d).Sum();
+            if(probeCount==0 || (request.metric.aggregation=="min" ? component<result.value_mm : component>result.value_mm)) {
+                result.node=node; result.xyz_m=point; result.value_mm=component; result.u_mm=u;
             }
             probeCount++;
         }
@@ -260,6 +270,7 @@ public partial class StaticRunner {
         bool owned;
         var doc=OpenPart(level.model,true,out owned);
         try {
+            ActivateShellConfiguration(doc,request.configuration);
             var manager=sim.ActiveDoc.StudyManager;
             Require(owned && manager.StudyCount==1,"Expected one saved shell bending study in an unopened part.");
             manager.ActiveStudy=0;
@@ -269,7 +280,7 @@ public partial class StaticRunner {
             string activeCwr=BoundStudyCwr(study.StaticStudyOptions.ResultFolder,level.model,study.Name,level.cwr);
             VerifyStudyCwr(activeCwr,level.cwr,level.cwr_sha256);
             var body=OneSheet(doc);
-            var bindings=ResolveBendingBindings(body,request);
+            var bindings=ResolveBendingBindings(doc,body,request);
             var definition=ReadBendingDefinition(study,GlobalXY(doc),body,request,bindings,directory);
             var previous=ReadPinned(Path.Combine(directory,"definition.json"),level.definition_sha256);
             Require(SameJson(Json.DeserializeObject(Json.Serialize(definition)),previous),"Shell definition or geometry differs on reopen.");
@@ -290,12 +301,11 @@ public partial class StaticRunner {
         string meshOnly=null;
         var doc=OpenPart(level.model,false,out owned);
         try {
+            ActivateShellConfiguration(doc,request.configuration);
             var manager=sim.ActiveDoc.StudyManager;
-            var configs=((Array)doc.GetConfigurationNames()).Cast<string>().ToArray();
-            Require(owned && manager.StudyCount==0 && configs.Length==1 && configs[0]==request.configuration,
-                    "Shell creation requires the requested sole configuration and a part with no existing study.");
+            Require(owned && manager.StudyCount==0,"Shell creation requires an unopened copy without an existing study.");
             var body=OneSheet(doc);
-            var bindings=ResolveBendingBindings(body,request);
+            var bindings=ResolveBendingBindings(doc,body,request);
             var basis=GlobalXY(doc);
             int error,warnings=0;
             var study=manager.CreateNewStudy3(ShellBendingStudy,0,0,out error);
@@ -377,7 +387,7 @@ public partial class StaticRunner {
                     "The archived shell evidence changed during readback.");
             var result=new {kind=ShellBendingLevelKind,schema_version=1,level_sha256=recordHash,level.model_sha256,level.cwr_sha256,
                 level.definition_sha256,level.request_sha256,study=ShellBendingStudy,request.configuration,request.result_step,
-                level.nodes,level.elements,coordinates="global m",displacement="global mm",request.metric,fields=fields};
+                level.nodes,level.elements,coordinates="global m",displacement="global mm",metric=BendingMetricRecord(request),fields=fields};
             Write(Path.Combine(output,"fields.json"),result);
             return checkListing ? WriteLevelListing(output,level.cwr,recordHash,level.model_sha256,level.cwr_sha256,
                 ShellBendingStudy,request.configuration,level.nodes,level.elements,fields.global_ures_mm,null) : 0;

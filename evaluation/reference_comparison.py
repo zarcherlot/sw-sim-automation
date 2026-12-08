@@ -17,6 +17,15 @@ UNITS = {
     "force": {"N": "1", "kN": "1000", "lbf": "4.4482216152605"},
     "moment": {"N·m": "1", "N m": "1", "N*m": "1", "N*mm": "0.001",
                "lbf·in": "0.1129848290276167"},
+    "frequency": {"Hz": "1", "kHz": "1000", "MHz": "1000000"},
+    "temperature": {"K": "1", "C": "1", "°C": "1", "F": "1", "°F": "1"},
+    "temperature_difference": {"K": "1", "C": "1", "°C": "1", "F": "1", "°F": "1"},
+    "time": {"s": "1", "ms": "0.001", "min": "60"},
+    "power": {"W": "1", "mW": "0.001", "kW": "1000"},
+    "heat_flux": {"W/m^2": "1", "W/m²": "1", "W/mm^2": "1000000"},
+    "energy": {"J": "1", "mJ": "0.001", "kJ": "1000"},
+    "buckling_factor": {"1": "1", "dimensionless": "1"},
+    "strain": {"1": "1", "%": "0.01"},
 }
 
 
@@ -31,27 +40,52 @@ def specified_text(value):
     return isinstance(value, str) and bool(value.strip())
 
 
-def _point_values_si(value, unit_scale, reference_value, reference_scale):
-    observed = Decimal(str(value)) * Decimal(unit_scale)
-    target = Decimal(str(reference_value)) * Decimal(reference_scale)
+def compatible_units(quantity, unit, reference_unit):
+    if not specified_text(quantity) or not specified_text(unit) or not specified_text(reference_unit):
+        return False
+    units = UNITS.get(quantity)
+    # A new quantity can pair in the declared unit without registering a conversion.
+    return unit == reference_unit if units is None else unit in units and reference_unit in units
+
+
+def unit_value(value, quantity, unit, *, from_si=False, interval=False):
+    value = Decimal(str(value))
+    if quantity in {"temperature", "temperature_difference"}:
+        absolute = quantity=="temperature" and not interval
+        if unit in {"F", "°F"}:
+            offset = Decimal("459.67") if absolute else Decimal(0)
+            return value*9/5-offset if from_si else (value+offset)*5/9
+        if absolute and unit in {"C","°C"}:
+            offset = Decimal("273.15")
+            return value-offset if from_si else value+offset
+        return value
+    scale = Decimal(UNITS.get(quantity, {}).get(unit, "1"))
+    return value/scale if from_si else value*scale
+
+
+def _point_values_si(quantity, value, unit, reference_value, reference_unit):
+    observed = unit_value(value,quantity,unit)
+    target = unit_value(reference_value,quantity,reference_unit)
+    if quantity=="temperature" and min(observed,target)<0:
+        raise ValueError("Absolute temperature is below zero kelvin.")
     delta = observed - target
     relative_error = abs(delta / target) if target else None
-    return observed, delta, relative_error
+    return observed, target, delta, relative_error
 
 
 def point_difference(quantity, value, unit, reference_value, reference_unit):
     """Compute a descriptive difference for points already paired by the caller."""
-    units = UNITS.get(quantity, {}) if isinstance(quantity, str) else {}
-    if not all(isinstance(label, str) and label in units for label in (unit, reference_unit)):
+    if not compatible_units(quantity,unit,reference_unit):
         raise ValueError("Incompatible or missing point units.")
     if not finite(value) or not finite(reference_value):
         raise ValueError("Point values must be finite.")
 
     with localcontext() as context:
         context.prec = 50
-        scale = Decimal(units[reference_unit])
-        observed, delta, relative = _point_values_si(value, units[unit], reference_value, scale)
-        converted, difference, absolute = (float(item) for item in (observed / scale, delta / scale, abs(delta) / scale))
+        observed, _, delta, relative = _point_values_si(quantity,value,unit,reference_value,reference_unit)
+        converted = float(unit_value(observed,quantity,reference_unit,from_si=True))
+        difference = float(unit_value(delta,quantity,reference_unit,from_si=True,interval=True))
+        absolute = abs(difference)
     relative_error = float(relative) if relative is not None else None
     if not all(finite(item) for item in (converted, difference, absolute)) or (
         relative_error is not None and not finite(relative_error)
@@ -118,8 +152,7 @@ def point_comparison(observation, reference):
         reference_metric = {}
     actual_unit, reference_unit = actual_metric.get("unit"), reference_metric.get("unit")
     quantity = actual_metric.get("quantity")
-    units = UNITS.get(quantity, {}) if isinstance(quantity, str) else {}
-    if not all(isinstance(unit, str) and unit in units for unit in (actual_unit, reference_unit)):
+    if not compatible_units(quantity,actual_unit,reference_unit):
         issue("metric.unit", "incompatible_or_missing_unit", actual_unit, reference_unit)
     if not finite(observation.get("value")) or observation.get("numerically_valid") is not True:
         issue("observation.value", "numerical_evidence_insufficient")
@@ -151,19 +184,24 @@ def point_comparison(observation, reference):
 
     with localcontext() as context:
         context.prec = 50
-        target = Decimal(str(reference["value"]))
-        target_scale = Decimal(units[reference_unit])
-        observed_si, delta_si, error = _point_values_si(
-            observation["value"], units[actual_unit], target, target_scale)
-        allowed = max(Decimal(str(tolerance["absolute"])), Decimal(str(tolerance["relative"])) * abs(target))
-        margin_si = allowed * target_scale - abs(delta_si)
-        values = [float(x) for x in (observed_si / target_scale, delta_si / target_scale, allowed, margin_si / target_scale)]
+        try:
+            observed_si, target_si, delta_si, error = _point_values_si(
+                quantity,observation["value"],actual_unit,reference["value"],reference_unit)
+        except ValueError as exc:
+            issue("comparison", "invalid_physical_value", str(exc))
+            return result
+        absolute_si = unit_value(tolerance["absolute"],quantity,reference_unit,interval=True)
+        allowed_si = max(absolute_si, Decimal(str(tolerance["relative"])) * abs(target_si))
+        margin_si = allowed_si - abs(delta_si)
+        values = [float(unit_value(observed_si,quantity,reference_unit,from_si=True))] + [
+            float(unit_value(x,quantity,reference_unit,from_si=True,interval=True))
+            for x in (delta_si,allowed_si,margin_si,abs(target_si))]
     relative_error = float(error) if error is not None else None
     if not all(math.isfinite(x) for x in values) or relative_error is not None and not math.isfinite(relative_error):
         issue("comparison", "arithmetic_out_of_range")
         return result
     within = margin_si >= 0
     result.update(compliance="met" if within else "unmet", within_reference=within,
-                  comparison=dict(zip(("value", "delta", "allowed_difference", "margin"), values),
+                  comparison=dict(zip(("value", "delta", "allowed_difference", "margin", "relative_scale_in_reported_units"), values),
                                   target=reference["value"], unit=reference_unit, relative_error_ratio=relative_error))
     return result

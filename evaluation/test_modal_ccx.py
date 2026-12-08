@@ -56,6 +56,46 @@ def native_fixture(root):
 
 
 class ModalFieldOutputTests(unittest.TestCase):
+    def test_oblique_reference_constraint_is_transferred_as_a_global_equation(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            native = root / "native"
+            native_fixture(native)
+            definition_path = native / "definition.json"
+            definition = read(definition_path)
+            definition["boundaries"].append({
+                "State": 0, "Type": 2, "Name": "Oblique", "selected": [{"nodes": [12]}],
+                "reference": {"plane_transform": [.8,.6,0,-.6,.8,0,0,0,1]},
+                "parameters": {"kind": "restraint", "restraint_type": "swsRestraintTypeReferenceGeometry",
+                               "coordinate_type": 1, "translation_enabled": [True,False,False],
+                               "rotation_enabled": [False,False,False], "translation": [0,0,0],
+                               "rotation": [0,0,0]}
+            })
+            write(definition_path, definition)
+            deck = export_deck(native, root / "ccx", {"mode_count": 1})
+            equation, = read(deck.with_name("transfer.json"))["constraint_equations"]["2"]
+            np.testing.assert_allclose(equation, [[1,1.],[2,.75]], atol=1e-12)
+            self.assertIn("*EQUATION\n2\n", deck.read_text(encoding="ascii"))
+            definition["boundaries"][-1]["reference"] = None
+            write(definition_path, definition)
+            with self.assertRaisesRegex(ValueError, "verified Cartesian restraint frame"):
+                export_deck(native, root / "missing-frame", {"mode_count": 1})
+
+    def test_contact_inventory_is_checked_before_deck_creation(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            native = root / "native"
+            native_fixture(native)
+            for filename in ("definition.json", "definition-reopened.json"):
+                path = native / filename
+                definition = read(path)
+                definition["contact"] = dict(global_contact="interacting", sheet_bodies=0, component_overrides=0,
+                                             local_sets=1)
+                write(path, definition)
+            with self.assertRaisesRegex(ValueError, "explicit interaction transfer"):
+                export_deck(native, root / "ccx", {"mode_count": 1})
+            self.assertFalse((root / "ccx").exists())
+
     def test_ascii_geometry_rejects_a_coordinate_with_a_truncated_exponent(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

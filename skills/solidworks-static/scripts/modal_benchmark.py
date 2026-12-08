@@ -69,6 +69,7 @@ def mode_evidence(calc, engine):
             if degree<=3:
                 constraints.setdefault(node,[]).append(degree-1)
     native_ids=transfer["native_ids"]
+    equations = transfer.get("constraint_equations", {})
     field_path=calc/"modal.frd"
     field_encoding=transfer.get("field_encoding","ascii")
     require(field_encoding in ("ascii","binary"),"Unknown modal field encoding.")
@@ -93,6 +94,11 @@ def mode_evidence(calc, engine):
             if str(node) in frames:
                 vector=np.asarray(frames[str(node)]) @ vector
             residual=max(residual,max(abs(vector[axis]) for axis in axes))
+        for node, rows in equations.items():
+            vector = raw[int(node)]
+            for terms in rows:
+                if all(dof <= 3 for dof, _ in terms):
+                    residual = max(residual, abs(sum(value*vector[dof-1] for dof,value in terms)))
         signature[number]={"components":(squares/squares.sum()).tolist(),"translation_constraint_residual":float(residual)/peak,
                            "peak_native_node":native_ids[int(np.argmax(np.linalg.norm(vectors,axis=1)))]}
     return modes,signature

@@ -2,6 +2,18 @@
 
 `grade.py` 使用 Python 3.11+ 标准库，支持首轮手工封存件、原生 `static_run_seal` 版本 1、薄壳边力 `static_shell_bending_seal` 版本 1 和已保存研究的 `saved-static-study/1`。评分方在求解前冻结物理用例和参考资料的字节摘要，收到独立交付的封存 SHA-256 后评分。盲算环境只安装技能子目录。评分资料由评测方保管。
 
+## 对照已独立验封的任意点指标
+
+以 `compare-metrics` 消费协调方生成的版本 1 验封记录。记录含 `task_id`、`case_result` 的绝对路径与 `case_result_sha256`、`input_manifest_sha256`、`inputs_verified`、`native_reopen_verified`、`physical_checks_passed`，及按指标 ID 索引的 `observations`。每个观察值用下方的 `model`、`load_case`、`metric` 字段登记取值口径，并填 `value` 与 `numerically_valid`。例如频率指定模态阶次与振型族，温度探针指定位置、时刻与绝对温度或温差。保留验证记录和参考包各自独立公布的摘要。
+
+```powershell
+python -B evaluation/grade.py compare-metrics --verification $verify --verification-sha256 $verifyHash --reference $reference --reference-sha256 $referenceHash --output $newComparison --review-key $reviewKey
+```
+
+参考包含 `schema_version: 1`、`task_id` 和同指标 ID 的 `metrics`。每个指标登记相同的 `model`、`load_case`、`metric` 及独立 `value`、`source`、`tolerance`。物理检查或配对证据不足时，逐项登记 `indeterminate`。绝对温度的相对误差按开尔文分母计算，绝对容差视为温差。其他已知物理量按自身单位转换，新指标可声明相同单位直接配对。返回码 0、3、4、2 分别对应达标、超差、不可判定、输入或证据错误。参考包和比较报告位于封存尝试之外。
+
+AgentFEM 与 GeoPINONet 解析器用于各自的发布格式。前者按边连通性和批准平面核对支承与载荷；后者按 CAD 摘要、发布源标识、工况与实际面法向配对 CSV。GeoPINONet 同工况验收还需要已固定摘要的原始求解条件、离散覆盖与容差出处。
+
 ## 验封后配对独立参考
 
 用例沿用下面的 `schema_version: 1`、`inputs` 和 `expected`。其中 `criterion` 可省略或置空。独立参考保存在运行目录之外，记录完整口径和容差。`grade.py` 先验封并独立重放数值门禁，从经核对的请求、模型、档位和工况生成观察值，再读取和校验 `--reference` 的摘要。

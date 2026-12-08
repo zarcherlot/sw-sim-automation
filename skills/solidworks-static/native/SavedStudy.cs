@@ -44,7 +44,9 @@ public partial class StaticRunner {
         return new { kind = "face", feature = feature == null ? null : feature.Name,
             surface = sphere == null ? shape : "sphere",
             area_m2 = face.GetArea(), box_m = Numbers(face.GetBox()),
-            normal = planar ? Numbers(face.Normal) : null, persist_ref = reference, sphere };
+            normal = planar ? Numbers(face.Normal) : null,
+            plane_point_m = planar ? Numbers(surface.PlaneParams).Skip(3).Take(3).ToArray() : null,
+            persist_ref = reference, sphere };
     }
 
     static double[] SavedGravityAcceleration(ICWGravity gravity) {

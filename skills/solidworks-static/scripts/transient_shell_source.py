@@ -56,9 +56,8 @@ def shell_sources(mesh, sources, thickness, tolerance, end):
     return supply, report, knots
 
 
-def source_steps(mass, heat, initial, fixed, prescribed, dt, steps, supply, knots, sample_times,
-                 prescribed_at=None, scheme="crank_nicolson"):
-    """Advance at base steps and load knots. Additional probes branch from the preceding committed state."""
+def integration_intervals(dt, steps, knots, sample_times):
+    """Return accepted intervals and sample branches that start from their preceding accepted state."""
     width = time_value(dt)
     end = steps*width
     grid = sorted({i*width for i in range(steps+1)} | knots)
@@ -68,6 +67,17 @@ def source_steps(mass, heat, initial, fixed, prescribed, dt, steps, supply, knot
     anchors = set(grid)
     queries = iter(t for t in samples if t not in anchors)
     sample = next(queries, None)
+    for start, stop in zip(grid, grid[1:]):
+        partial = []
+        while sample is not None and sample < stop:
+            partial.append(sample)
+            sample = next(queries, None)
+        for t in chain(partial, (stop,)):
+            yield start,t,t==stop
+
+
+def source_steps(mass, heat, initial, fixed, prescribed, dt, steps, supply, knots, sample_times,
+                 prescribed_at=None, scheme="crank_nicolson"):
     free = np.setdiff1d(np.arange(len(initial)), fixed)
 
     @lru_cache(maxsize=4)
@@ -75,17 +85,12 @@ def source_steps(mass, heat, initial, fixed, prescribed, dt, steps, supply, knot
         return theta_advance(mass, heat, float(h), SCHEMES[scheme], free, fixed, prescribed)
 
     u = initial
-    for start, stop in zip(grid, grid[1:]):
-        q0 = supply(start)
-        partial = []
-        while sample is not None and sample < stop:
-            partial.append(sample)
-            sample = next(queries, None)
-        for t in chain(partial, (stop,)):
-            h = t - start
-            end_load = supply(t)
-            step_load = end_load if scheme == "backward_euler" else .5*(q0 + end_load)
-            values = None if prescribed_at is None else prescribed_at(t)
-            new, evaluation, rate = advance_for(h)(u, step_load, values)
-            yield float(t), float(h), t == stop, new, evaluation, rate, step_load, float(end_load.sum())
-        u = new
+    for start,t,committed in integration_intervals(dt,steps,knots,sample_times):
+        h = t-start
+        end_load = supply(t)
+        step_load = end_load if scheme=="backward_euler" else .5*(supply(start)+end_load)
+        values = None if prescribed_at is None else prescribed_at(t)
+        new, evaluation, rate = advance_for(h)(u,step_load,values)
+        yield float(t),float(h),committed,new,evaluation,rate,step_load,float(end_load.sum())
+        if committed:
+            u = new

@@ -123,10 +123,64 @@ def axis_of(vector):
     return axis+1
 
 
-def fixture_dofs(definition, xyz, overrides):
-    constraints={}
-    cylinder={}
-    axis_points=None
+def direction_basis(normal):
+    axis = np.asarray(normal, dtype=float)
+    require(axis.shape == (3,) and np.isfinite(axis).all(), "Missing modal restraint normal.")
+    size = np.linalg.norm(axis)
+    require(size > 0, "Zero modal restraint normal.")
+    axis = axis / size
+    tangent = np.cross(axis, np.eye(3)[np.argmin(abs(axis))])
+    tangent /= np.linalg.norm(tangent)
+    return np.stack((axis, tangent, np.cross(axis, tangent)))
+
+
+def reference_basis(reference, coordinate_type, position, flags):
+    if coordinate_type == 1:
+        transform = np.asarray(reference.get("plane_transform"), dtype=float)
+        require(transform.ndim == 1 and len(transform) >= 9 and np.isfinite(transform).all(),
+                "Missing verified Cartesian restraint frame.")
+        basis = transform[:9].reshape(3, 3)
+        require(np.allclose(basis @ basis.T, np.eye(3), rtol=0, atol=1e-7),
+                "Cartesian restraint frame must be orthonormal.")
+        return basis
+    require(coordinate_type == 3, "Modal restraint uses an unsupported coordinate system.")
+    points = np.asarray(reference.get("axis_points_m"), dtype=float)
+    require(points.shape == (2, 3) and np.isfinite(points).all(), "Missing axis for modal restraint.")
+    axis_basis = direction_basis(points[1] - points[0])
+    axis = axis_basis[0]
+    radial = position - points[0]
+    radial -= np.dot(radial, axis) * axis
+    radius = np.linalg.norm(radial)
+    if radius <= 1e-9:
+        require(not any(flags[i] for i in (0, 1, 3, 4)),
+                "A radial or tangential restraint intersects its reference axis.")
+        radial = axis_basis[1]
+    else:
+        radial /= radius
+    return np.stack((radial, np.cross(axis, radial), axis))
+
+
+def independent_rows(directions, width):
+    """Eliminate duplicate constraints and choose distinct, well-scaled dependent DOFs."""
+    rows = np.asarray(directions, dtype=float)[:, :width].copy()
+    pivots = []
+    for index in range(min(rows.shape)):
+        tail = abs(rows[index:])
+        i, pivot = np.unravel_index(tail.argmax(), tail.shape)
+        if tail[i, pivot] < 1e-9:
+            break
+        rows[[index, i + index]] = rows[[i + index, index]]
+        rows[index] /= rows[index, pivot]
+        scale = rows[:, pivot].copy()
+        scale[index] = 0
+        rows -= scale[:, None]*rows[index]
+        pivots.append(int(pivot))
+    rows[abs(rows) < 1e-9] = 0
+    return list(zip(pivots, rows))
+
+
+def fixture_constraints(definition, xyz, overrides, max_dof=6):
+    directions = {}
     for boundary in definition["boundaries"]:
         if boundary["State"]!=0:
             continue
@@ -138,50 +192,100 @@ def fixture_dofs(definition, xyz, overrides):
             supplied=overrides[boundary["Name"]]
             used=[node for node,point in xyz.items() if np.linalg.norm(point-np.asarray(supplied["point_m"]))<2e-7]
             require(len(used)==1,f"Unverified joint location for {boundary['Name']}.")
-            for node in used:
-                constraints.setdefault(node,set()).update(supplied["dofs"])
+            degrees = supplied["dofs"]
+            require(degrees and all(type(dof) is int and 1 <= dof <= 6 for dof in degrees),
+                    "Approved joint overrides must specify valid global DOFs.")
+            for dof in degrees:
+                directions.setdefault((used[0], (dof-1)//3*3), []).append(np.eye(3)[(dof-1)%3])
             continue
         require(boundary["selected"],f"Missing modal restraint selections for {boundary['Name']}.")
         for item in boundary["selected"]:
             nodes=target_nodes(item,xyz)
+            require(nodes and set(nodes) <= xyz.keys(), "A fixture references unknown mesh nodes.")
             if kind=="swsRestraintTypeFixed":
-                dofs=list(range(1,7))
+                directions_at_node = [(i, np.eye(3)[i % 3]) for i in range(6)]
             elif kind=="swsRestraintTypeImmovable":
-                dofs=[1,2,3]
+                directions_at_node = list(enumerate(np.eye(3)))
             else:
                 flags=param["translation_enabled"]+param["rotation_enabled"]
-                require(all(not enabled or abs(value)<1e-12 for enabled,value in
-                            zip(flags,param["translation"]+param["rotation"])),"Nonzero modal restraint.")
+                values = param["translation"]+param["rotation"]
+                require(len(flags)==len(values)==6 and all(type(flag) is bool for flag in flags) and
+                        all(not enabled or abs(value)<1e-12 for enabled,value in zip(flags,values)),
+                        "Invalid or nonzero modal restraint.")
                 if kind in ("swsRestraintTypeFlatFace","swsRestraintTypeSymmetric") and not any(flags):
-                    axis=axis_of(item["geometry"].get("normal"))
-                    dofs=[axis]
+                    normal, tangent, transverse = direction_basis(item["geometry"].get("normal"))
+                    directions_at_node = [(0, normal)]
                     if kind=="swsRestraintTypeSymmetric":
-                        dofs += [i+3 for i in (1,2,3) if i!=axis]
+                        directions_at_node.extend(((3, tangent), (4, transverse)))
                 else:
-                    reference=boundary["reference"] or {}
-                    if param["coordinate_type"]==3:
-                        points=np.asarray(reference.get("axis_points_m"),dtype=float)
-                        require(points.shape==(2,3) and np.isfinite(points).all(),"Missing axis for modal restraint.")
-                        line=points[1]-points[0]
-                        require(np.linalg.norm(line)>1e-9 and axis_of(line/np.linalg.norm(line))==3,
-                                "This modal cylinder axis must be parallel to global Z.")
-                        require(axis_points is None or np.array_equal(axis_points,points),"Multiple modal cylinder axes.")
-                        axis_points=points
-                        for node in nodes:
-                            cylinder.setdefault(node,set()).update(i+1 for i,enabled in enumerate(flags) if enabled)
-                        continue
-                    require(param["coordinate_type"]==1,"Modal restraint uses an unsupported coordinate system.")
-                    basis=np.array(reference.get("plane_transform",np.eye(3).ravel())[:9]).reshape(3,3)
-                    dofs=[axis_of(basis[i%3])+3*(i//3) for i,v in enumerate(flags) if v]
-                    require(dofs,f"Unsupported modal restraint {kind} without component flags.")
+                    require(any(flags), f"Unsupported modal restraint {kind} without component flags.")
+                    reference = boundary.get("reference") or {}
+                    for node in nodes:
+                        basis = reference_basis(reference, param["coordinate_type"], xyz[node], flags)
+                        for i, enabled in enumerate(flags):
+                            if enabled:
+                                directions.setdefault((node, (i//3)*3), []).append(basis[i%3])
+                    continue
             for node in nodes:
-                constraints.setdefault(node,set()).update(dofs)
-    for node, local_dofs in cylinder.items():
-        global_dofs=constraints.setdefault(node,set())
-        require(all((a in global_dofs)==(b in global_dofs) for a,b in ((1,2),(4,5))),
-                "A simultaneous Cartesian restraint is not invariant under the cylindrical transform.")
-        global_dofs.update(local_dofs)
-    return constraints,cylinder,axis_points
+                for i, direction in directions_at_node:
+                    directions.setdefault((node, (i//3)*3), []).append(direction)
+    fixed, equations = {}, {}
+    for (node, start), rows in sorted(directions.items()):
+        width = min(3, max_dof - start)
+        if width <= 0:
+            continue
+        for pivot, row in independent_rows(rows, width):
+            tail = [(start+i+1, float(v)) for i,v in enumerate(row) if i != pivot and v]
+            dof = start+pivot+1
+            if tail:
+                equations.setdefault(node, []).append([(dof, 1.0), *tail])
+            else:
+                fixed.setdefault(node, set()).add(dof)
+    return fixed, equations
+
+
+def fixture_dofs(definition, xyz, overrides):
+    fixed, equations = fixture_constraints(definition, xyz, overrides)
+    require(not equations, "This solver requires axis-aligned restraint subspaces.")
+    return fixed, {}, None
+
+
+def contact_scope(definition):
+    evidence = definition.get("contact")
+    solids = len(definition.get("solid_geometry", ()))
+    active_materials = [row for row in definition["materials"] if row.get("State", 0) == 0]
+    if evidence is None:
+        require(solids <= 1 and len(active_materials) == 1,
+                "Re-export a multiregion modal study to establish its contact scope.")
+        return "legacy_single_region"
+    require(isinstance(evidence, dict) and {"local_sets", "component_overrides", "sheet_bodies", "global_contact"} <= evidence.keys(),
+            "Incomplete modal contact inventory.")
+    require(evidence["global_contact"] in {"free","interacting"} and
+            all(type(evidence[key]) is int and evidence[key]>=0 for key in ("local_sets","component_overrides","sheet_bodies")),
+            "Invalid modal contact inventory.")
+    require(evidence["local_sets"] == 0 and evidence["component_overrides"] == 0,
+            "Contact sets or component overrides require an explicit interaction transfer.")
+    bodies = solids + evidence["sheet_bodies"]
+    require(bodies <= 1 or evidence["global_contact"] == "free",
+            "Interacting bodies require an explicit contact or coupling transfer.")
+    return "no_interactions"
+
+
+def check_legacy_mesh_region(elements, corners):
+    # An old archive cannot establish whether disconnected element regions interacted.
+    adjacent, faces = [set() for _ in elements], {}
+    for index, (_, ids) in enumerate(elements):
+        for face in itertools.combinations(sorted(ids[:corners]), corners-1):
+            other = faces.setdefault(face,index)
+            if other!=index:
+                adjacent[index].add(other)
+                adjacent[other].add(index)
+    pending, seen = [0], {0}
+    while pending:
+        fresh = adjacent[pending.pop()]-seen
+        seen.update(fresh)
+        pending.extend(fresh)
+    require(len(seen)==len(elements),"Re-export the disconnected modal mesh with its native contact inventory.")
 
 
 def section(definition, family):
@@ -211,10 +315,20 @@ def section(definition, family):
 def export_deck(run, output, config):
     field_encoding = config.get("field_encoding", "ascii")
     require(field_encoding in ("ascii", "binary"), "Modal field encoding must be ascii or binary.")
+    receipt = read(run/"modal-run.json")
+    for name, key in (("definition.json", "definition_sha256"),
+                      ("definition-reopened.json", "reopened_definition_sha256")):
+        if key in receipt:
+            require(digest(run/name) == receipt[key], f"The archived {name} fingerprint differs.")
     model=read(run/"definition.json")
     native=read(run/"definition-reopened.json")
     require(all(model[k]==native[k] for k in ("study","configuration","analysis_type","mesh_type","mesh_quality")),
             "The reopened modal study does not match the archived setup.")
+    require(model.get("contact") == native.get("contact"), "The modal contact scope changed on reopen.")
+    scope = contact_scope(model)
+    options = model.get("options", {})
+    require(not options.get("UseSoftSpring2") and not options.get("ThermalResults"),
+            "Soft-spring or thermally prestressed modes need a separate transfer.")
     xyz,items=load_mesh(run)
     family={0:"solid",1:"shell",2:"shell",4:"beam"}.get(model["mesh_type"])
     require(family in ("solid","shell"),f"No tested CalculiX section for {family}.")
@@ -226,6 +340,9 @@ def export_deck(run, output, config):
     element_type={("solid",True):"C3D10",("solid",False):"C3D4",("shell",True):"S6",
                   ("shell",False):"S3",("membrane",True):"CPS6",("membrane",False):"CPS3"}[family,quadratic]
     elements=ordered_elements(xyz,items,family,quadratic)
+    require(elements,"The reopened modal mesh has no elements.")
+    if scope=="legacy_single_region":
+        check_legacy_mesh_region(elements,4 if family=="solid" else 3)
     used=set(node for _,ids in elements for node in ids)
     geometric=config.get("shell_regions")
     support_evidence=[]
@@ -238,8 +355,9 @@ def export_deck(run, output, config):
         young,poisson,density,thickness=(first[k] for k in ("young_Pa","poisson","density_kg_m3","thickness_m"))
     else:
         young,poisson,density,thickness=section(model,family)
-    constraints,cylinder,axis_points=fixture_dofs(model,xyz,config.get("fixtures",{}))
-    require(set(constraints).issubset(used),"A restraint refers to an unused mesh node.")
+    max_dof = {"solid": 3, "membrane": 2, "shell": 6}[family]
+    constraints,equations=fixture_constraints(model,xyz,config.get("fixtures",{}),max_dof)
+    require((constraints.keys() | equations.keys()) <= used,"A restraint refers to an unused mesh node.")
     material_source="saved study"
     if family in ("membrane","shell") and any(
             row.get("material_source")=="shell default material"
@@ -277,36 +395,21 @@ def export_deck(run, output, config):
         else:
             lines += ["*SOLID SECTION,ELSET=BODY,MATERIAL=PART"]
             if family=="membrane": lines.append(f"{thickness:.12g}")
-    max_dof={"solid":3,"membrane":2,"shell":6}[family]
-    local_transforms={}
-    if cylinder:
-        lines.append("*NSET,NSET=CYLINDRICAL_SUPPORT")
-        identifiers=[names[node] for node in sorted(cylinder)]
-        for start in range(0,len(identifiers),12):
-            lines.append(",".join(str(v) for v in identifiers[start:start+12]))
-        lines.extend(["*TRANSFORM,NSET=CYLINDRICAL_SUPPORT,TYPE=C",
-                      ",".join(map(format_ccx_real, axis_points.ravel()))])
-        axis=axis_points[1]-axis_points[0]
-        axis/=np.linalg.norm(axis)
-        for node in sorted(cylinder):
-            radial=xyz[node]-axis_points[0]
-            radial=radial-np.dot(radial,axis)*axis
-            require(np.linalg.norm(radial)>1e-9,"Cylindrical modal restraint touches its reference axis.")
-            radial/=np.linalg.norm(radial)
-            local_transforms[names[node]]=np.stack((radial,np.cross(axis,radial),axis)).tolist()
-    rows=[f"{names[node]},{dof},{dof}" for node,dofs in sorted(constraints.items()) for dof in sorted(dofs) if dof<=max_dof]
+    rows=[f"{names[node]},{dof},{dof}" for node,dofs in sorted(constraints.items()) for dof in sorted(dofs)]
     if rows: lines += ["*BOUNDARY",*rows]
+    for node, constraints_at_node in equations.items():
+        for terms in constraints_at_node:
+            values = ",".join(f"{names[node]},{dof},{format_ccx_real(weight)}" for dof,weight in terms)
+            lines.extend(("*EQUATION", str(len(terms)), values))
     output_keyword = "*NODE OUTPUT" if field_encoding == "binary" else "*NODE FILE"
     output_keyword += ",OUTPUT=2D"
-    if cylinder:
-        output_keyword += ",GLOBAL=YES"
     lines += ["*STEP","*FREQUENCY",str(config["mode_count"]),output_keyword,"U","*END STEP"]
     path.write_text("\n".join(lines)+"\n",encoding="ascii",newline="\n")
     model_source={"family":family,"element_type":element_type,"nodes":len(used),"elements":len(elements),
                   "young_Pa":young,"poisson":poisson,"density_kg_m3":density,"thickness_m":thickness,
                   "material_source":material_source,"native_midplane_z_m":origin_z,
                   "boundary_rows":len(rows),"deck_sha256":digest(path),"native_ids":list(sorted(used)),
-                  "cylindrical_transforms":local_transforms}
+                  "contact_scope":scope,"constraint_equations":{names[node]: eq for node,eq in equations.items()}}
     if geometric:
         model_source.update(regions=[spec for spec,_ in regions],fixture_coverage=support_evidence)
     if field_encoding == "binary":

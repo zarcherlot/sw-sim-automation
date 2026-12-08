@@ -1,6 +1,6 @@
 ---
 name: solidworks-sim-benchmark
-description: 编排本机 SOLIDWORKS Simulation 的算例盲测批次和 Codex 会话接续。负责筛选原始输入、逐件派发、验封评分、自动沉淀通用代码和技能、恢复批次和刷新实验 Excel。单件建模、求解和取场使用 solidworks-static。
+description: 编排 SOLIDWORKS Simulation 算例盲测与 Codex 会话接续。按数据集清单筛选、派发和验封，记录独立评分与跨件回归证据，恢复批次并刷新已配置的实验工作簿。
 ---
 
 # SOLIDWORKS 算例会话编排
@@ -17,8 +17,8 @@ description: 编排本机 SOLIDWORKS Simulation 的算例盲测批次和 Codex �
 
 ## 准备原始输入
 
-1. 根据用户给的列表或数量确定顺序，在 `D:/automation-sw-simulation/benchmark-runs/<批次 ID>/` 保存 `batch.json`。记录数据来源和版本、选择依据、算例顺序、冻结的工况与验收口径、实际技能版本或文件摘要。逐件记录尝试编号、阶段、会话标识、工件路径与摘要、评分和阻塞原因。
-2. CADFEM-Bench v1.9 的本机发布根目录为 `D:/sw-sim-automation-data/10-CADFEM-Bench/cadfem-bench-v1.9`。从 `candidate/tasks.jsonl` 按 ID 读取原始任务。用户委托选件时，以题面、已验证技能能力和批次记录筛选。其他数据集沿用用户提供的根目录及其原始任务清单。
+1. 根据用户给的列表或数量确定顺序。沿用用户或项目配置的批次根目录，在该批次目录保存 `batch.json`，登记数据源、清单路径、版本、冻结工况和实际技能摘要。逐件登记尝试、阶段、会话标识、工件摘要、评分与阻塞原因。
+2. 从该数据集的原始任务清单按 ID 定位算例，CADFEM-Bench 的 `candidate/tasks.jsonl` 是一种发布布局。用户委托选件时，按题面、已验证技能能力和已有批次记录筛选。
 3. 根据原始任务列出的文件准备独立的 `input/` 快照，保存任务条目和输入清单。核对解析后的路径归属、文件长度及发布摘要。输入包含原始几何、面定义、材料、约束、载荷、步号和结果定义。评分资料和其他算例的工件留在协调侧。
 
 ## 启动算例会话
@@ -31,7 +31,7 @@ description: 编排本机 SOLIDWORKS Simulation 的算例盲测批次和 Codex �
 ## 验封、评分和沉淀
 
 1. 盲算回合完成后，主 session 用 `check-handoff` 校验输入及工件，再做原生独立验封并用 `record-verification` 落账。此后运行 `begin-review`，将带唯一 `review_key` 的评测指令通过 `send_message_to_thread` 发给该件仿真 session。核实新回合并用 `record-review` 记下回合 ID，主 session 再进入等待。
-2. 评测回合按给定的验封记录查该件标准答案，核对模型、工况、指标与发布容差，交付达标、超差或不可判定及差距依据。定位误差时保留原盲算工件，在独立目录做具备依据的诊断。根据证据分别审计代码和技能，实施适用于其他算例的改动并跑回归，或写明无需改动的依据。交付 `comparison.json`、`assessment.json` 和验证证据。按用户的明确发布指令推送远端。
+2. 评测回合按验封记录核对独立参考的模型、工况、指标与发布容差，在独立目录诊断误差。优先使用配套仓库的 `compare-metrics` 配对通用指标。发布源档解析器用于相应的归档格式。记录代码与技能改动和实际验证。要登记可跨件复用的改动，用另一件已批准 CAD 在相同修订上通过独立回归并登记证据。交付 `comparison.json`、`assessment.json` 和验证记录。按用户的明确发布指令推送远端。
 3. 主 session 等评测回合结束，核对回合身份和两份交付，用 `finish-review` 与 `record-review-results` 落账。只有该件评分及代码与技能结论均已落账，才由主 session 新建下一件的仿真 session。末件同样完成评测回合后再汇总。已评分的旧批次按 `consolidate` 补齐结论。确定受阻的算例记录实际故障与可用证据，再完成本件可执行的沉淀。环境故障影响整批时保留续跑点。
 4. 本机已配置的 [实验 Excel](references/batch-records.md#实验-excel) 在阶段落账后自动刷新。主 session 根据返回的 `excel_refresh` 确认刷新状态，必要时按返回原因重试。盲算回合沿用该件的独立输入快照。
 

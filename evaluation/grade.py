@@ -5,6 +5,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -143,20 +144,39 @@ def metric_mode(signed, mode, extreme):
 
 def check_request(request, summary, inspection, exp):
     require(summary["unit"] == exp["unit"] == "mm", "Expected mm")
-    require(exp["component"] in ("X", "Y", "Z") and exp["extreme"] in ("min", "max"), "Unknown requested metric")
+    require(exp["component"] in ("X", "Y", "Z", "projection") and exp["extreme"] in ("min", "max"),
+            "Unknown requested metric")
     require(set(exp["material"]) == {"young_pa", "poisson", "density_kg_m3"}, "Incomplete frozen material")
     require(summary["engineering_requirement"] == "not_specified", "Unexpected engineering claim")
     require(len(exp["gravity_m_s2"]) == 3, "Expected a three-component gravity vector")
     for key in ("component", "extreme"):
         require(request[key] == summary[key] == exp[key], f"Wrong {key}")
+    if exp["component"] == "projection":
+        direction = exp["direction"]
+        require(len(direction) == 3 and math.isclose(math.hypot(*direction),1.,abs_tol=1e-8),
+                "The approved metric requires a unit projection direction")
+        vector(request["direction"], direction, "requested projection direction")
+        vector(summary["direction"], direction, "recorded projection direction")
     require(inspection["configuration"] == exp["configuration"] and
             (request.get("configuration") or exp["configuration"]) == exp["configuration"], "Wrong configuration")
     if request.get("configuration"):
         require(summary["configuration"] == exp["configuration"], "Summary configuration mismatch")
     else:
         require(inspection["configurations"] == [exp["configuration"]], "Ambiguous implicit configuration")
+    regions = {}
     for key in ("fixed_face", "response_face"):
-        require(request[key] == {k: exp[key][k] for k in ("axis", "side")}, f"Wrong {key} selector")
+        approved = exp[key]
+        if "face_ids" in approved:
+            ids = approved["face_ids"]
+            require(isinstance(ids,list) and ids and len(set(ids))==len(ids) and
+                    request[key]=={"face_ids":ids} and request["model_sha256"].lower()==inspection["sha256"].lower(),
+                    f"Wrong {key} CAD binding")
+            inventory = inspection["bodies"][0]["faces"]
+            choices = [[f for f in inventory if f.get("face_id")==face_id] for face_id in ids]
+            require(all(len(faces)==1 for faces in choices), f"{key}: CAD IDs do not uniquely resolve in the inspection")
+            regions[key] = [faces[0] for faces in choices]
+        else:
+            require(request[key] == {k: approved[k] for k in ("axis", "side")}, f"Wrong {key} selector")
     vector(request["gravity_m_s2"], exp["gravity_m_s2"], "gravity")
     for key, value in exp["material"].items():
         close(request["material"][key], value, f"requested material.{key}")
@@ -166,6 +186,7 @@ def check_request(request, summary, inspection, exp):
     mesh_sizes = request["mesh_mm"]
     require(len(mesh_sizes) >= 2 and all(number(s, "mesh size") > 0 for s in mesh_sizes) and
             all(a > b for a, b in zip(mesh_sizes, mesh_sizes[1:])), "Mesh plan must strictly refine")
+    return regions
 
 
 def level_files(root, folder, record, declared, legacy, files, row, summary):
@@ -196,7 +217,7 @@ def level_files(root, folder, record, declared, legacy, files, row, summary):
     return part, cwr
 
 
-def measure(row, record, exp, volume_m3, mesh_size):
+def measure(row, record, exp, volume_m3, mesh_size, regions):
     for key in ("solver_code", "mesh_quality", "elements", "nodes"):
         require(type(row[key]) is int, f"{record}: invalid {key}")
     require(row["solver_code"] == 0 and row["mesh_quality"] == 1 and row["elements"] > 0 and row["nodes"] > 0 and
@@ -220,6 +241,19 @@ def measure(row, record, exp, volume_m3, mesh_size):
     vector(row["gravity_m_s2"], exp["gravity_m_s2"], "read-back gravity")
     close(row["volume_m3"], volume_m3, "CAD volume")
     for key, bounds in (("fixed_face", row["fixed_box_m"]), ("response_face", row["response_box_m"])):
+        if key in regions:
+            faces = regions[key]
+            require(row[key+"_ids"] == exp[key]["face_ids"], f"{record}: {key} face identity differs")
+            boxes = [face["box_m"] for face in faces]
+            expected = [min(box[i] for box in boxes) for i in range(3)] + [max(box[i] for box in boxes) for i in range(3,6)]
+            for actual, bound in zip(bounds,expected,strict=True):
+                close(actual,bound,key,absolute=1e-7)
+            area_key = key.replace("_face","_area_m2")
+            close(row[area_key],sum(f["area_m2"] for f in faces),f"{record}: {key} area",relative=1e-7)
+            if key == "response_face":
+                require(any(all(box[i]-1e-7 <= point <= box[i+3]+1e-7 for i,point in enumerate(live["node_xyz_m"]))
+                            for box in boxes), "Control position is outside the approved face bounds")
+            continue
         axis = "XYZ".index(exp[key]["axis"])
         coord = exp[key]["coordinate_m"]
         require(len(bounds) == 6, f"{key}: face bounds")
@@ -258,6 +292,8 @@ def check_submission(seal, legacy, exp, last, change, passed):
         check_change(seal["gates"]["mesh_relative_change"], change, "sealed gate change")
         for key in ("unit", "component", "extreme", "value_mode"):
             require(final[key] == exp[key], f"Sealed {key} mismatch")
+        if exp["component"]=="projection":
+            vector(final["direction"],exp["direction"],"sealed projection direction")
         exact(final["signed_value_mm"], signed, "sealed signed displacement")
         exact(final["value_mm"], value, "sealed reported displacement")
         vector(final["reaction_N"], last["reaction_N"], "sealed reaction")
@@ -294,7 +330,7 @@ def verify_submission(args, case, *, seal=None):
     require(summary["input_sha256"].lower() == inspection["sha256"].lower() == inputs["model"]["sha256"].lower(),
             "Input revision mismatch")
     require(inspection["studies"] == [] and len(inspection["bodies"]) == 1, "Unsupported source study/body count")
-    check_request(request, summary, inspection, exp)
+    regions = check_request(request, summary, inspection, exp)
     mesh_sizes = request["mesh_mm"]
     if summary.get("provenance_sha256") is not None:
         proof = summary_path.parent / "provenance.json"
@@ -319,7 +355,7 @@ def verify_submission(args, case, *, seal=None):
         if i == 1:
             original_solve = original_folder
         require(original_folder == original_solve, f"{record}: mixed run roots")
-        measured = measure(row, record, exp, inspection["bodies"][0]["volume_m3"], mesh_sizes[i-1])
+        measured = measure(row, record, exp, inspection["bodies"][0]["volume_m3"], mesh_sizes[i-1], regions)
         measured.update(level=i, model=str(part.relative_to(root)), cwr=str(cwr.relative_to(root)), cwr_sha256=row["cwr_sha256"])
         signed = measured["signed_value_mm"]
         residual = measured["force_residual_ratio"]
@@ -344,8 +380,11 @@ def verified_observation(case, verified):
     exp = case["expected"]
 
     def face(key, kind):
+        if "face_ids" in exp[key]:
+            return dict(kind="cad_face_region",face_ids=exp[key]["face_ids"])
         return dict(kind=kind, **{field: exp[key][field] for field in ("axis", "side", "coordinate_m")})
 
+    projection = {"direction":exp["direction"]} if exp["component"]=="projection" else {}
     return dict(
         model=dict(sha256=case["inputs"]["model"]["sha256"].lower(), configuration=exp["configuration"],
                    representation="solid"),
@@ -355,7 +394,7 @@ def verified_observation(case, verified):
                        connections=[]),
         metric=dict(quantity="displacement", component=exp["component"], aggregation=exp["extreme"],
                     sampling="nodal", frame="model_global", region=face("response_face", "planar_face"),
-                    surface="not_applicable", value_mode=exp["value_mode"], unit=exp["unit"]),
+                    surface="not_applicable", value_mode=exp["value_mode"], unit=exp["unit"], **projection),
         numerically_valid=verified["numerically_valid"], value=verified["value_mm"],
     )
 
@@ -495,7 +534,8 @@ def verify_saved_submission(args, seal, case):
 
 
 def shell_region(actual, rule, *, straight=False):
-    for key in ("kind", "axis", "coordinate_mm", "band_mm"):
+    identity = ("edge_ids",) if rule["kind"]=="cad_edges" else ("axis","coordinate_mm","band_mm")
+    for key in ("kind", *identity):
         require(actual[key] == rule[key], f"Shell region {key} disagrees with approved rule")
     edges = actual["edges"]
     require(len(edges) == actual["edge_count"] == rule["expected_edge_count"], "Shell region edge count differs")
@@ -504,13 +544,24 @@ def shell_region(actual, rule, *, straight=False):
     require(abs(length - rule["expected_length_mm"]) <= rule["length_tol_mm"], "Shell region length exceeds its tolerance")
     if straight:
         require(len(edges) == 1 and edges[0]["straight"] is True, "Load requires one verified straight free edge")
-    return {key: actual[key] for key in ("kind", "axis", "coordinate_mm", "edge_count", "length_mm")}
+    region = ("edge_ids",) if rule["kind"]=="cad_edges" else ("axis","coordinate_mm")
+    return {key: actual[key] for key in ("kind", *region, "edge_count", "length_mm")}
 
 
 def shell_scope(model_hash, request, definition):
     for key in ("configuration", "analysis_type", "load_step", "result_step", "midsurface_source",
-                "thickness_mm", "thickness_source", "material", "connections", "metric"):
+                "thickness_mm", "thickness_source", "material", "connections"):
         require(definition[key] == request[key], f"Native shell definition differs in {key}")
+    metric=dict(definition["metric"])
+    direction=metric.pop("direction",None)
+    approved_metric=dict(request["metric"])
+    approved_direction=approved_metric.pop("direction",None)
+    require(metric==approved_metric,"Native shell metric definition differs.")
+    if approved_direction is not None:
+        vector(direction,approved_direction,"native shell projection")
+        metric["direction"]=approved_direction
+    else:
+        require(direction is None,"Unexpected native shell projection.")
     require(definition["study"] == "StaticShellBending" and definition["native_analysis_type"] == 0
             and definition["formulation"] == "thin" and definition["offset"] == "middle"
             and definition["shell_definitions"] > 0 and definition["surface_area_m2"] > 0
@@ -535,10 +586,11 @@ def shell_scope(model_hash, request, definition):
     require(load["kind"] == "edge_total_force" and load["native_type"] == 0
             and load["distribution"] == "uniform" and load["frame"] == "model_global" and load["reference_plane"],
             "Native shell load definition differs")
-    force_scope = {key: load[key] for key in ("kind", "frame", "distribution", "force_N")}
+    force_scope = {key: load[key] for key in ("kind", "frame", "distribution")}
     require(all(value == request["load"][key] for key, value in force_scope.items()), "Native shell force differs")
+    vector(load["force_N"],request["load"]["force_N"],"native shell load")
+    force_scope["force_N"]=request["load"]["force_N"]
     force_scope["region"] = shell_region(load["region"], request["load"]["region"], straight=True)
-    metric = dict(definition["metric"])
     require(metric["quantity"] == "displacement" and metric["aggregation"] in {"min", "max"}
             and metric["frame"] == "model_global" and metric["sampling"] == "nodal" and metric["surface"] == "midsurface"
             and metric["value_mode"] == "signed" and metric["unit"] == "mm", "Unsupported shell metric")
@@ -551,6 +603,29 @@ def shell_scope(model_hash, request, definition):
                               ("young_pa", "poisson", "density_kg_m3")}),
         metric=metric,
     )
+
+
+def verify_shell_control_region(readback, rule, region):
+    point = readback["xyz_m"]
+    if rule["kind"] == "free_edge_band":
+        axis = "XYZ".index(rule["axis"])
+        require(abs(1000*point[axis]-rule["coordinate_mm"])<=rule["band_mm"]+1e-5,
+                "Shell control node is outside the approved region")
+        return
+    require(rule["kind"]=="cad_edges" and readback["node_method"]=="native associations of approved CAD edges",
+            "The CAD edge control node must come from a native edge association")
+    shell_region(region,rule)
+    if all(edge["straight"] is True for edge in region["edges"]):
+        for edge in region["edges"]:
+            start,end = edge["start_m"],edge["end_m"]
+            span = [b-a for a,b in zip(start,end,strict=True)]
+            squared_length = sum(x*x for x in span)
+            require(squared_length>0,"Degenerate straight CAD edge")
+            along = sum((p-a)*d for p,a,d in zip(point,start,span,strict=True))/squared_length
+            nearest = [a+min(1.,max(0.,along))*d for a,d in zip(start,span,strict=True)]
+            if math.dist(point,nearest)<=1e-7:
+                return
+        raise ValueError("Shell control node is outside the approved CAD edges")
 
 
 def verify_shell_submission(args, seal, case):
@@ -625,11 +700,16 @@ def verify_shell_submission(args, seal, case):
         signed = number(readback["value_mm"], "shell signed component")
         close(live["value_mm"], signed, "shell live/reopen displacement")
         metric = request["metric"]
-        close(signed, readback["u_mm"]["XYZ".index(metric["component"])], "shell signed component")
-        region = metric["region"]
-        axis = "XYZ".index(region["axis"])
-        require(abs(1000*readback["xyz_m"][axis] - region["coordinate_mm"]) <= region["band_mm"]+1e-5,
-                "Shell control node is outside the approved region")
+        component=metric["component"]
+        if component=="projection":
+            direction=metric["direction"]
+            require(len(direction)==3 and abs(math.hypot(*direction)-1)<1e-8,"Invalid unit direction in shell projection")
+            reconstructed=math.fsum(u*v for u,v in zip(readback["u_mm"],direction,strict=True))
+        else:
+            require(component in ("X","Y","Z") and "direction" not in metric,"Invalid shell displacement component")
+            reconstructed=readback["u_mm"]["XYZ".index(component)]
+        close(signed,reconstructed,"shell signed component")
+        verify_shell_control_region(readback,metric["region"],current["probe_region"])
         vmax = number(readback["global_ures_mm"]["value"], "shell global URES")
         support_motion = number(readback["max_support_translation_mm"], "shell support translation")
         close(live["max_support_translation_mm"], support_motion, "shell live/reopen support translation")
@@ -749,7 +829,75 @@ def grade(args):
     return out
 
 
+def compare_verified_metrics(args):
+    """Score named observations from an independently pinned verification receipt."""
+    verification = args.verification.resolve()
+    proof = read_json(verification,args.verification_sha256)
+    require(proof["schema_version"]==1 and proof["inputs_verified"] is True and proof["native_reopen_verified"] is True,
+            "Expected an independent verification of the inputs and native reopen")
+    task_id = proof["task_id"]
+    sealed = Path(proof["case_result"]).resolve()
+    seal = read_json(sealed,proof["case_result_sha256"])
+    require(seal["task_id"]==task_id and seal["status"]=="sealed" and
+            seal["input_manifest_sha256"].lower()==proof["input_manifest_sha256"].lower() and
+            re.fullmatch(r"[0-9a-fA-F]{64}",proof["input_manifest_sha256"]), "The verification names another sealed input")
+    reference_path = args.reference.resolve()
+    require(reference_path != verification and not reference_path.is_relative_to(sealed.parent) and
+            not args.output.resolve().is_relative_to(sealed.parent), "Reference and comparison must stay outside the sealed attempt")
+    ref = read_json(reference_path,args.reference_sha256)
+    require(ref["schema_version"]==1 and ref["task_id"]==task_id,
+            "The reference package names another case")
+    actual, expected = proof["observations"], ref["metrics"]
+    require(isinstance(actual,dict) and isinstance(expected,dict) and expected and actual.keys()==expected.keys(),
+            "Verified and reference metric IDs differ")
+    verified = proof["physical_checks_passed"] is True
+    results = {key: point_comparison(actual[key] if verified else dict(actual[key],numerically_valid=False),item)
+               for key,item in expected.items()}
+    verdicts = {item["compliance"] for item in results.values()}
+    status = "unmet" if "unmet" in verdicts else "indeterminate" if "indeterminate" in verdicts else "met"
+    return dict(schema_version=1,ok=True,task_id=task_id,review_key=args.review_key,
+                compliance=status,numerical_status=status,independent_verification=verification.as_posix(),
+                independent_verification_sha256=args.verification_sha256.lower(),
+                case_result=sealed.as_posix(),case_result_sha256=proof["case_result_sha256"],
+                reference_sha256=args.reference_sha256.lower(),physical_checks_passed=verified,metrics=results)
+
+
+def write_report(output, out):
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=output.parent, delete=False) as f:
+            tmp = Path(f.name)
+            json.dump(out, f, ensure_ascii=False, allow_nan=False, indent=2)
+        if os.name == "nt":
+            tmp.rename(output)
+        else:
+            os.link(tmp, output)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+    print(json.dumps(out, ensure_ascii=True, allow_nan=False))
+
+
+def compare_main(argv):
+    parser = argparse.ArgumentParser(description=compare_verified_metrics.__doc__)
+    for key in ("verification","reference","output"):
+        parser.add_argument("--"+key,type=Path,required=True)
+    for key in ("verification-sha256","reference-sha256"):
+        parser.add_argument("--"+key,required=True)
+    parser.add_argument("--review-key")
+    args = parser.parse_args(argv)
+    try:
+        out = compare_verified_metrics(args)
+        write_report(args.output,out)
+        return {"unmet":3,"indeterminate":4}.get(out["compliance"],0)
+    except (ValueError, KeyError, TypeError, OSError, AttributeError) as exc:
+        print(str(exc),file=sys.stderr)
+        return 2
+
+
 def main():
+    if sys.argv[1:2] == ["compare-metrics"]:
+        return compare_main(sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("seal", "case", "run-dir", "output"):
         parser.add_argument("--"+key, type=Path, required=True)
@@ -774,22 +922,11 @@ def main():
         if args.reference:
             out["compliance"] = "indeterminate"
         code = 2
-    tmp = None
     try:
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=args.output.parent, delete=False) as f:
-            tmp = Path(f.name)
-            json.dump(out, f, ensure_ascii=False, allow_nan=False, indent=2)
-        if os.name == "nt":
-            tmp.rename(args.output)
-        else:
-            os.link(tmp, args.output)
+        write_report(args.output,out)
     except (OSError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    finally:
-        if tmp is not None:
-            tmp.unlink(missing_ok=True)
-    print(json.dumps(out, ensure_ascii=True, allow_nan=False))
     return code
 
 

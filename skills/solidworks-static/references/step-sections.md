@@ -2,7 +2,7 @@
 
 STEP 带来的几何可以独立量测。先确认单位、形状表示、实体与曲面数、梁轴方向和可识别的截面站位。扫描段的最长包围盒方向有时是截面宽度，可用纵向边、两端及截面重复特征核实梁轴。记录工作坐标和原 STEP 指纹。
 
-安装了 Python 3.11+ 与 `cadquery-ocp-novtk` 或 `cadquery-ocp` 时，可运行技能内的 [截面量测程序](../scripts/step_sections.py)。先省略取截参数查看拓扑，再给出轴向与站位。输出路径应为新文件。
+截面工具使用 Python 3.11+ 和 OCCT 7 系列 Python 绑定（`cadquery-ocp-novtk<8` 或 `cadquery-ocp<8`）。先省略取截参数，用 [截面量测程序](../scripts/step_sections.py) 查看拓扑，再给出轴向与站位。输出路径使用新文件。
 
 ```powershell
 python ./scripts/step_sections.py model.step inventory.json

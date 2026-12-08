@@ -14,6 +14,7 @@ public partial class StaticRunner {
 
     public sealed class ShellEdgeRegion {
         public string kind, axis;
+        public string[] edge_ids;
         public double coordinate_mm, band_mm, expected_length_mm, length_tol_mm;
         public int expected_edge_count;
     }
@@ -29,6 +30,7 @@ public partial class StaticRunner {
     public sealed class ShellBendingMetric {
         public string quantity, component, aggregation, value_mode, sampling, frame, surface, unit;
         public ShellEdgeRegion region;
+        public double[] direction;
     }
     public sealed class ShellBendingRequest {
         public string kind, model, model_sha256, configuration, analysis_type, midsurface_source, thickness_source;
@@ -63,16 +65,41 @@ public partial class StaticRunner {
     }
 
     static void ValidateShellEdgeRegion(Dictionary<string,object> region) {
-        Keys(region,"kind axis coordinate_mm band_mm expected_edge_count expected_length_mm length_tol_mm");
-        Require(TextField(region,"kind")=="free_edge_band","Only free_edge_band shell regions are supported.");
-        Axis(TextField(region,"axis"));
-        Number(region["coordinate_mm"],"coordinate_mm");
+        const string required="kind expected_edge_count expected_length_mm length_tol_mm";
+        var kind=TextField(region,"kind");
+        if (kind=="cad_edges") {
+            Keys(region,required+" edge_ids");
+            Require(CadIds(region["edge_ids"],"edge_ids").Length==Number(region["expected_edge_count"],"expected_edge_count"),
+                    "Edge ID count differs from the approved edge count.");
+        } else {
+            Require(kind=="free_edge_band","Specify a CAD edge region or a free edge band.");
+            Keys(region,required+" axis coordinate_mm band_mm");
+            Axis(TextField(region,"axis"));
+            Number(region["coordinate_mm"],"coordinate_mm");
+            Require(Number(region["band_mm"],"band_mm")>0,"Use a positive edge band width.");
+        }
         Require(region["expected_edge_count"] is int && (int)region["expected_edge_count"]>0,
                 "expected_edge_count must be a positive integer.");
         double length=Number(region["expected_length_mm"],"expected_length_mm");
         double tolerance=Number(region["length_tol_mm"],"length_tol_mm");
-        Require(Number(region["band_mm"],"band_mm")>0 && tolerance>0 && length>tolerance,
-                "Use a positive edge band and a positive length tolerance smaller than the expected length.");
+        Require(tolerance>0 && length>tolerance,
+                "Use a positive length tolerance smaller than the expected length.");
+    }
+
+    static Dictionary<string,object> BendingMetricRecord(ShellBendingRequest request) {
+        var metric=ObjectAt(Json.DeserializeObject(Json.Serialize(request.metric)),"shell metric");
+        if(request.metric.direction==null) metric.Remove("direction");
+        var region=ObjectAt(metric["region"],"shell metric region");
+        if (request.metric.region.edge_ids==null) region.Remove("edge_ids");
+        else foreach (var key in new[]{"axis","coordinate_mm","band_mm"}) region.Remove(key);
+        return metric;
+    }
+
+    static double[] BendingMetricDirection(ShellBendingMetric metric) {
+        if(metric.direction!=null) return metric.direction;
+        var axis=new double[3];
+        axis[Axis(metric.component)]=1.0;
+        return axis;
     }
 
     static ShellBendingRequest ReadShellBendingRequest(Dictionary<string,object> raw) {
@@ -107,16 +134,23 @@ public partial class StaticRunner {
         NumberArray(load["force_N"],"load.force_N",3);
         ValidateShellEdgeRegion(ObjectAt(load["region"],"load.region"));
         var metric=ObjectAt(raw["metric"],"metric");
-        Keys(metric,"quantity component aggregation value_mode sampling frame surface unit region");
+        Keys(metric,"quantity component aggregation value_mode sampling frame surface unit region","direction");
         Require(TextField(metric,"quantity")=="displacement" && TextField(metric,"sampling")=="nodal" &&
                 TextField(metric,"value_mode")=="signed" && TextField(metric,"frame")=="model_global" &&
                 TextField(metric,"surface")=="midsurface" && TextField(metric,"unit")=="mm" &&
                 new[]{"min","max"}.Contains(TextField(metric,"aggregation")),
                 "Use a signed min or max nodal displacement component on the midsurface in global mm.");
-        Axis(TextField(metric,"component"));
+        var component=TextField(metric,"component");
+        if(component=="projection") NumberArray(Field(metric,"direction"),"direction",3);
+        else {
+            Axis(component);
+            Require(!metric.ContainsKey("direction"),"Specify direction only for a shell displacement projection.");
+        }
         ValidateShellEdgeRegion(ObjectAt(metric["region"],"metric.region"));
 
         var r=Json.ConvertToType<ShellBendingRequest>(raw);
+        Require(component!="projection" || Math.Abs(Norm(r.metric.direction)-1)<1e-8,
+                "A shell displacement projection requires a global unit direction.");
         Require(Path.IsPathRooted(r.model) && Path.GetExtension(r.model).Equals(".sldprt",StringComparison.OrdinalIgnoreCase)
                 && SameDigest(r.model_sha256,r.model_sha256),"Use an absolute SLDPRT path and a SHA-256 model fingerprint.");
         Require(r.thickness_mm>0 && r.material.young_pa>0 && r.material.density_kg_m3>0 &&

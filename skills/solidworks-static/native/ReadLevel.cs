@@ -38,19 +38,29 @@ public partial class StaticRunner {
         File.Copy(requestPath, frozen);
         var r = ReadObject(frozen);
         Keys(r, "model model_sha256 cwr cwr_sha256 study configuration expected_subtype mesh_record solver_record",
-            "export_shell_mesh export_2d_mesh");
+            "component_sha256 export_shell_mesh export_2d_mesh export_solid_mesh");
         bool exportShellMesh = NonlinearMeshExportOption(r, "export_shell_mesh");
         bool export2dMesh = NonlinearMeshExportOption(r, "export_2d_mesh");
-        Require(!(exportShellMesh && export2dMesh), "Choose either export_shell_mesh or export_2d_mesh.");
-        string meshEvidenceFile = export2dMesh ? "nonlinear-2d-mesh.json" : "nonlinear-shell-mesh.json";
+        bool exportSolidMesh = NonlinearMeshExportOption(r, "export_solid_mesh");
+        Require(new[] { exportShellMesh, export2dMesh, exportSolidMesh }.Count(value => value) <= 1,
+            "Choose at most one mesh export option.");
+        string meshEvidenceFile = exportSolidMesh ? "nonlinear-solid-mesh.json" :
+            export2dMesh ? "nonlinear-2d-mesh.json" : "nonlinear-shell-mesh.json";
         string model = TextField(r, "model"), cwr = TextField(r, "cwr");
+        string extension = Path.GetExtension(model);
+        bool isAssembly = string.Equals(extension, ".sldasm", StringComparison.OrdinalIgnoreCase);
         Require(Path.IsPathRooted(model) && Path.IsPathRooted(cwr) &&
-            string.Equals(Path.GetExtension(model), ".sldprt", StringComparison.OrdinalIgnoreCase) &&
-            string.Equals(Path.GetExtension(cwr), ".cwr", StringComparison.OrdinalIgnoreCase), "Expected absolute part and CWR paths.");
+            (isAssembly || string.Equals(extension, ".sldprt", StringComparison.OrdinalIgnoreCase)) &&
+            string.Equals(Path.GetExtension(cwr), ".cwr", StringComparison.OrdinalIgnoreCase),
+            "Expected absolute part or assembly and CWR paths.");
         model = Path.GetFullPath(model);
         cwr = Path.GetFullPath(cwr);
         string modelHash = TextField(r, "model_sha256"), cwrHash = TextField(r, "cwr_sha256");
         Require(SameDigest(Hash(model), modelHash) && SameDigest(Hash(cwr), cwrHash), "Approved model or CWR fingerprint differs.");
+        Require(isAssembly == r.ContainsKey("component_sha256"),
+            "Assembly readback requires component_sha256 for the local part files.");
+        var componentFiles = isAssembly ? ModalComponentFiles(r) : null;
+        if (isAssembly) CheckModalFiles(model, modelHash, componentFiles);
         string expected = TextField(r, "expected_subtype");
         Require(expected == "static" || expected == "dynamic", "expected_subtype must be static or dynamic.");
         int expectedCode = (int)(expected == "static" ? swsNonlinearAnalysisSubType_e.swsNonlinearAnalysisSubTypeStatic
@@ -61,14 +71,15 @@ public partial class StaticRunner {
         var meshed = ReadNonlinearStage(meshPin, cwr, cwrHash, 0, "Mesh");
         ReadNonlinearStage(solverPin, cwr, cwrHash, authorizationCode, "RunAnalysis");
 
-        Require(sw.GetOpenDocumentByName(model) == null, "An unopened saved part is required for independent readback.");
+        Require(sw.GetOpenDocumentByName(model) == null, "An unopened saved model is required for independent readback.");
         string previous = sw.IActiveDoc2 == null ? null : sw.IActiveDoc2.GetTitle();
-        bool owned;
-        var doc = OpenPart(model, true, out owned);
+        bool owned = true;
+        int assemblyOpenWarnings = 0;
+        var doc = isAssembly ? OpenModalAssembly(model, true, out assemblyOpenWarnings) : OpenPart(model, true, out owned);
         object evidence;
         object meshEvidence = null;
         try {
-            Require(owned, "Expected a newly opened part.");
+            Require(owned, "Expected a newly opened model.");
             string name = TextField(r, "study"), config = TextField(r, "configuration");
             Require(doc.ConfigurationManager.ActiveConfiguration.Name == config || doc.ShowConfiguration2(config),
                 "Cannot activate configuration " + config);
@@ -82,6 +93,11 @@ public partial class StaticRunner {
             var study = manager.GetStudy(manager.ActiveStudy);
             Require(study.Name == name && study.ConfigurationName == config &&
                     doc.ConfigurationManager.ActiveConfiguration.Name == config, "Active study/configuration mismatch.");
+            var assembly = isAssembly ? new {
+                component_sha256 = componentFiles,
+                instances = ModalAssemblyInstances(doc, componentFiles, null),
+                open_warnings = assemblyOpenWarnings
+            } : null;
             Require(study.AnalysisType == (int)swsAnalysisStudyType_e.swsAnalysisStudyTypeNonlinear,
                 "Expected a nonlinear study, observed AnalysisType=" + study.AnalysisType);
             int subtype = study.NonlinearAnalysisSubType;
@@ -103,8 +119,23 @@ public partial class StaticRunner {
                 mesh_code = 0, run_analysis_code = authorizationCode, mesh_record = meshPin, solver_record = solverPin,
                 results_object_present = resultsPresent, use_large_displacement = options.UseLargeDisplacement2,
                 use_large_strain = options.UseLargeStrain2, solver = options.SolverType,
-                sw_version = sw.RevisionNumber(), simulation_version = sim.VersionNumber };
-            if (exportShellMesh || export2dMesh) {
+                sw_version = sw.RevisionNumber(), simulation_version = sim.VersionNumber, assembly };
+            if (exportSolidMesh) {
+                Require(study.MeshType == (int)swsMeshType_e.swsMeshTypeSolid &&
+                    mesh.Quality == (int)swsMeshQuality_e.swsMeshQualityHigh && !mesh.IsMeshFailed2,
+                    "export_solid_mesh requires a valid high-quality solid mesh.");
+                string meshDirectory = Path.Combine(directory, "mesh-reopened");
+                Directory.CreateDirectory(meshDirectory);
+                string nodeTable = Path.Combine(meshDirectory, "nodes.csv");
+                string elementTable = Path.Combine(meshDirectory, "tet10.csv");
+                ExportTet10Tables(mesh, ReadTet10NodeTable(mesh), nodeTable, elementTable);
+                meshEvidence = new { schema_version = 1, source = "reopened_native_mesh", authorization_record = "nonlinear-block.json",
+                    model, model_sha256 = modelHash, cwr, cwr_sha256 = cwrHash, study = name, configuration = config,
+                    mesh_type = study.MeshType, mesh_quality = mesh.Quality, nodes, elements,
+                    element_slots = 10, coordinate_unit = "mm",
+                    node_table = new { path = "mesh-reopened/nodes.csv", sha256 = Hash(nodeTable) },
+                    connectivity = new { path = "mesh-reopened/tet10.csv", sha256 = Hash(elementTable) } };
+            } else if (exportShellMesh || export2dMesh) {
                 int meshType = study.MeshType;
                 if (export2dMesh) {
                     // The Simulation 2026 COM enum omits this observed 2D Simplification mesh type.
@@ -128,7 +159,8 @@ public partial class StaticRunner {
             if (owned) sw.CloseDoc(doc.GetTitle());
             if (previous != null) { int error = 0; sw.ActivateDoc3(previous, false, 0, ref error); }
         }
-        Require(SameDigest(Hash(model), modelHash) && SameDigest(Hash(cwr), cwrHash), "Part or CWR changed during readback.");
+        Require(SameDigest(Hash(model), modelHash) && SameDigest(Hash(cwr), cwrHash), "Model or CWR changed during readback.");
+        if (isAssembly) CheckModalFiles(model, modelHash, componentFiles);
         if (meshEvidence != null) Write(Path.Combine(directory, meshEvidenceFile), meshEvidence);
         Write(Path.Combine(directory, "nonlinear-block.json"), evidence);
         Console.WriteLine(Json.Serialize(evidence));

@@ -282,11 +282,22 @@ def solve(node_bytes, element_bytes, request):
     ids, xyz, tet, precision = read_tables(node_bytes, element_bytes)
     tri, owners, sides = exterior(tet, with_owners=True)
     faces = bind_faces(ids, xyz, tri, request["faces"], tol)
-    bases = [f for f in faces.values() if f.kind == "temperature"]
-    require(len(bases) == 1, "Expected one isothermal base node set")
     require(request["average_face"] in faces, "Unknown face for area averaging")
     measured = faces[request["average_face"]]
-    base = bases[0]
+    prescribed = [face for face in faces.values() if face.kind == "temperature"]
+    films = [face for face in faces.values() if face.kind == "convection"]
+    require(prescribed or films, "Prescribe a temperature or a positive convection boundary.")
+    offset = (prescribed or films)[0].temperature
+    memberships = np.zeros(len(ids), dtype=int)
+    theta = np.zeros(len(ids))
+    for face in prescribed:
+        rise = face.temperature - offset
+        shared = face.nodes[memberships[face.nodes] > 0]
+        require(np.all(theta[shared] == rise), f"Conflicting prescribed temperatures on shared nodes of {face.name}.")
+        theta[face.nodes] = rise
+        memberships[face.nodes] += 1
+    free = memberships == 0
+    fixed = np.flatnonzero(~free)
     cond, volume, min_det = conduction(xyz, tet, k)
     if "cad_volume_m3" in request:
         cad = number(request["cad_volume_m3"], "cad_volume_m3")
@@ -294,16 +305,12 @@ def solve(node_bytes, element_bytes, request):
 
     system = cond
     rhs = np.zeros(len(ids))
-    for f in faces.values():
-        if f.kind == "convection":
-            system = system + local_matrix(f.tri, f.h*f.mass, len(ids))
-            np.add.at(rhs, f.tri, f.h*(f.temperature-base.temperature)*f.weights)
-    # Temperature rise relative to the root keeps the prescribed rows exactly zero.
-    free = np.ones(len(ids), dtype=bool)
-    free[base.nodes] = False
-    theta = np.zeros(len(ids))
+    for f in films:
+        system = system + local_matrix(f.tri, f.h*f.mass, len(ids))
+        np.add.at(rhs, f.tri, f.h*(f.temperature-offset)*f.weights)
     if free.any():
-        theta[free] = spsolve(system[free][:, free], rhs[free])
+        rhs_free = rhs[free] - system[free][:, fixed] @ theta[fixed]
+        theta[free] = spsolve(system[free][:, free], rhs_free)
     require(np.isfinite(theta).all(), "No finite temperature solution")
     sigma = number(request.get("sigma_W_m2_K4", float(Stefan_Boltzmann)), "sigma_W_m2_K4")
     require(sigma > 0, "Expected a positive Stefan-Boltzmann constant in SI")
@@ -311,9 +318,9 @@ def solve(node_bytes, element_bytes, request):
     residual = system @ theta - rhs
     if radiation is not None:
         theta, residual, powers, quad_K, convergence = solve_radiation(
-            system, rhs, theta, base.nodes, np.flatnonzero(free), base.temperature, radiation)
-    temperature = base.temperature + theta
-    base_in = float(residual[base.nodes].sum())
+            system, rhs, theta, fixed, np.flatnonzero(free), offset, radiation)
+    temperature = offset + theta
+    base_in = float(residual[fixed].sum())
     face_results = {}
     convection_out = fixed_film = 0.
     radiation_out = fixed_radiation = 0.
@@ -324,7 +331,7 @@ def solve(node_bytes, element_bytes, request):
         variance = np.einsum("ei,eij,ej->", centered, f.mass, centered)/f.area
         flow = shared = 0.
         if f.kind == "convection":
-            excess = delta + (base.temperature - f.temperature)
+            excess = delta + (offset - f.temperature)
             flow = float(f.h*np.sum(f.weights*excess))
             film_rows = f.h*np.einsum("eij,ej->ei", f.mass, excess)
             shared = float(film_rows[~free[f.tri]].sum())
@@ -333,7 +340,7 @@ def solve(node_bytes, element_bytes, request):
         surface_T = temperature[f.nodes]
         mean_flux, fourier_out = surface_fourier(xyz, tet, owners, sides, f, theta, k)
         face_results[f.name] = dict(type=f.kind, tri6_faces=len(f.tri), node_count=len(f.nodes), area_m2=f.area,
-            area_mean_K=base.temperature+mean_rise, node_mean_K=float(surface_T.mean()),
+            area_mean_K=offset+mean_rise, node_mean_K=float(surface_T.mean()),
             node_min_K=float(surface_T.min()), node_max_K=float(surface_T.max()),
             area_standard_deviation_K=float(np.sqrt(max(0., variance))), convection_out_W=flow,
             convection_on_fixed_rows_W=shared, fourier_out_W=fourier_out, area_mean_flux_global_W_m2=mean_flux)
@@ -341,13 +348,17 @@ def solve(node_bytes, element_bytes, request):
             group = radiation.groups[f.name]
             net = float(powers[group].sum())
             coupled = radiation.coefficients[group]
-            fixed_share = float((radiation.basis[group].T @ powers[group])[base.nodes].sum())
+            fixed_share = float((radiation.basis[group].T @ powers[group])[fixed].sum())
             radiation_out += net
             fixed_radiation += fixed_share
             face_results[f.name].update(ambient_K=f.temperature, emissivity=f.emissivity, view_factor=f.view_factor,
                 emission_to_ambient_W=float(coupled @ quad_K[group]**4),
                 absorption_from_ambient_W=float(coupled.sum()*f.temperature**4),
                 radiation_net_out_W=net, radiation_on_fixed_rows_W=fixed_share)
+        if f.kind == "temperature":
+            unique = f.nodes[memberships[f.nodes] == 1]
+            face_results[f.name].update(prescribed_temperature_K=f.temperature,
+                exclusive_reaction_in_W=float(residual[unique].sum()), shared_prescribed_nodes=len(f.nodes)-len(unique))
     weights = np.zeros(len(ids))
     np.add.at(weights, measured.tri, measured.weights)
     result = dict(schema_version=1, method="independent isoparametric Tet10 steady conduction",
@@ -355,7 +366,8 @@ def solve(node_bytes, element_bytes, request):
         min_absolute_quadrature_detJ_m3=min_det, coordinate_precision=precision,
         average_face=measured.name, area_mean_temperature_K=face_results[measured.name]["area_mean_K"],
         conductivity_W_mK=k, faces=face_results, base_reaction_in_W=base_in,
-        base_conduction_rows_W=float((cond @ theta)[base.nodes].sum()), film_on_fixed_rows_W=fixed_film,
+        base_conduction_rows_W=float((cond @ theta)[fixed].sum()), film_on_fixed_rows_W=fixed_film,
+        prescribed_reaction_in_W=base_in, shared_prescribed_reaction_in_W=float(residual[memberships > 1].sum()),
         convection_out_W=convection_out, radiation_net_out_W=radiation_out, radiation_on_fixed_rows_W=fixed_radiation,
         balance_in_minus_out_W=base_in-convection_out-radiation_out,
         max_free_residual_W=float(np.max(np.abs(residual[free]), initial=0.)))

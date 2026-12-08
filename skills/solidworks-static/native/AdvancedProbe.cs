@@ -306,6 +306,22 @@ public partial class StaticRunner {
         return rows.ToArray();
     }
 
+    static object ModalContacts(IModelDoc2 doc, ICWStudy study) {
+        var manager = study.ContactManager;
+        int type, option;
+        manager.GetGlobalContact(out type,out option);
+        int overrides = 0;
+        for (int i=0; i<manager.ContactComponentCount; i++) {
+            var component = manager.GetContactComponentAt(i);
+            Require(component != null, "Cannot establish an assembly contact override.");
+            if (!component.GlobalContact2) overrides++;
+        }
+        var sheets = ((IPartDoc)doc).GetBodies2(1,false) as Array;
+        return new { global_contact = type == (int)swsContactType_e.swsContactTypeFreeOrInsulated ? "free" : "interacting",
+            global_type = type, global_option = option, local_sets = manager.ContactSetCount,
+            component_overrides = overrides, sheet_bodies = sheets == null ? 0 : sheets.Length };
+    }
+
     static object ModalDefinition(IModelDoc2 doc, ICWStudy study, ICWFrequencyStudyOptions options, bool strictSelections) {
         var materials=new System.Collections.Generic.List<object>();
         if(study.MeshType==0 || study.MeshType==3) {
@@ -352,7 +368,8 @@ public partial class StaticRunner {
             mesh_type=study.MeshType,mesh_quality=study.Mesh.Quality,materials,solid_geometry=solidGeometry,
             options=new{options.NoOfFrequencies,options.UseSoftSpring2,options.UseLowerBoundFrequency2,options.LowerBoundFrequency,
                 options.UpperBoundFrequency,options.FrequencyCapOption,options.ThermalResults},
-            reference_axes=ReadModelReferenceAxes(doc),boundaries=ModalBoundaries(doc,study,strictSelections)};
+             contact=ModalContacts(doc,study),reference_axes=ReadModelReferenceAxes(doc),
+             boundaries=ModalBoundaries(doc,study,strictSelections)};
     }
 
     static object ModalShellOptions(ICWStudy study, ICWFrequencyStudyOptions options) {
@@ -425,6 +442,7 @@ public partial class StaticRunner {
         string cwr;
         object live;
         string liveDefinition=Path.Combine(directory,"definition.json");
+        string reopenedIdentity=Path.Combine(directory,"definition-reopened.json");
         string closedDefinition=Path.Combine(directory,shellPrestress?"definition-reopened-shell.json":"definition-reopened-solid.json");
         string liveShellOptions=Path.Combine(directory,"shell-options.json");
         string closedShellOptions=Path.Combine(directory,"shell-options-reopened.json");
@@ -471,15 +489,17 @@ public partial class StaticRunner {
             }
             if (shellPrestress) Write(closedShellOptions,ModalShellOptions(study,options));
             reopened=ArchiveModalMesh(study.Mesh,Path.Combine(directory,"mesh-reopened"));
-            Write(Path.Combine(directory,"definition-reopened.json"),new {study=study.Name,configuration=study.ConfigurationName,
-                analysis_type=study.AnalysisType,mesh_type=study.MeshType,mesh_quality=study.Mesh.Quality});
+            Write(reopenedIdentity,new {study=study.Name,configuration=study.ConfigurationName,
+                analysis_type=study.AnalysisType,mesh_type=study.MeshType,mesh_quality=study.Mesh.Quality,
+                contact=ModalContacts(doc,study)});
         } finally { if(owned) sw.CloseDoc(doc.GetTitle()); }
         Require(SameJson(Json.DeserializeObject(Json.Serialize(live)),Json.DeserializeObject(Json.Serialize(reopened))),
                 "Saved native modal mesh differs on reopen.");
         Require(SameDigest(Hash(model),digest)&&SameDigest(Hash(copy),modelHash)&&SameDigest(Hash(cwr),cwrHash),
                 "Native modal model or CWR changed during readback.");
         var summary=new {study=name,configuration,analysis_type=1,mesh_scale=scale,native_solver_invoked=false,
-            source_sha256=digest,model=Path.GetFileName(copy),model_sha256=modelHash,cwr=Path.GetFileName(cwr),cwr_sha256=cwrHash,reopened};
+            source_sha256=digest,model=Path.GetFileName(copy),model_sha256=modelHash,cwr=Path.GetFileName(cwr),cwr_sha256=cwrHash,
+            definition_sha256=Hash(liveDefinition),reopened_definition_sha256=Hash(reopenedIdentity),reopened};
         var receipt=ObjectAt(Json.DeserializeObject(Json.Serialize(summary)),"modal receipt");
         if (solidPrestress || shellPrestress)
             receipt.Add(shellPrestress?"shell_prestress":"solid_prestress",new {

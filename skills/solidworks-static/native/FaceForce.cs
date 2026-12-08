@@ -27,7 +27,7 @@ public partial class StaticRunner {
     }
 
     sealed class FaceForceTarget {
-        public string surface;
+        public string surface, face_id;
         public double area_mm2, radius_mm;
         public bool concave;
         public double[] centroid_mm, outward_normal, axis_direction, axis_point_mm;
@@ -58,6 +58,12 @@ public partial class StaticRunner {
 
     static FaceForceTarget ReadFaceForceTarget(object raw, string field, bool typed) {
         var data = ObjectAt(raw, field);
+        if (typed && data.ContainsKey("face_id")) {
+            Keys(data,"face_id");
+            var id=TextField(data,"face_id");
+            DecodeCadId(id);
+            return new FaceForceTarget { face_id=id };
+        }
         string surface = typed ? TextField(data, "surface") : "plane";
         Require(surface == "plane" || surface == "cylinder", field + ": expected a plane or cylinder.");
         string common = (typed ? "surface " : "") + "area_mm2 centroid_mm ";
@@ -157,6 +163,16 @@ public partial class StaticRunner {
 
     static Tuple<IFace2, object> BindFaceForceTarget(IModelDoc2 doc, IFace2[] faces, FaceForceTarget target,
                                                       FaceForceTolerances tolerance, string role) {
+        if (target.face_id!=null) {
+            var face=ResolveFaceId(doc,faces,target.face_id);
+            var surface=face.IGetSurface();
+            bool planar=surface.IsPlane();
+            var binding=new {face_id=target.face_id,surface=planar?"plane":surface.IsCylinder()?"cylinder":"other",
+                area_mm2=face.GetArea()*1e6,centroid_mm=TrimmedFaceCentroid(face,planar),
+                outward_normal=planar?Numbers(face.Normal):null,
+                centroid_method="mass properties of a temporary sheet of the trimmed face"};
+            return Tuple.Create(face,(object)binding);
+        }
         var matches = new List<Tuple<IFace2, object>>();
         foreach (var face in faces) {
             var surface = face.IGetSurface();
@@ -270,7 +286,6 @@ public partial class StaticRunner {
             vector = PlanarNormalResultant(force.NormalForceOrTorqueValue, Numbers(face.Normal), Numbers(item.GetDirection()));
             Require(vector != null, "Invalid saved normal force direction on " + item.Name);
         } else {
-            Require(surface.IsPlane() || surface.IsCylinder(), "Expected a plane or cylinder on " + item.Name);
             bool fx, fy, fz, mx, my, mz;
             double x, y, z, ignoredX, ignoredY, ignoredZ;
             force.GetForceComponentValues2(out fx, out fy, out fz, out x, out y, out z);

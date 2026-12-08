@@ -71,6 +71,31 @@ def cube(raw=False, rotated=False):
 
 
 class SteadySolidThermal(unittest.TestCase):
+    def test_two_prescribed_faces_on_the_same_rotated_part(self):
+        nodes, elems, request, xyz = cube(rotated=True)
+        tip = next(face for face in request["faces"] if face["id"] == "x1")
+        tip.pop("h_W_m2K")
+        tip.update(type="temperature", temperature_K=tip.pop("ambient_K"))
+        report, ids, field, _, _ = solve(nodes, elems, request)
+        np.testing.assert_allclose(field, [320 - 50*xyz[node][0] for node in ids], atol=1e-11, rtol=0)
+        self.assertAlmostEqual(report["faces"]["x0"]["exclusive_reaction_in_W"], 200)
+        self.assertAlmostEqual(report["faces"]["x1"]["exclusive_reaction_in_W"], -200)
+        self.assertAlmostEqual(report["balance_in_minus_out_W"], 0)
+        adjacent = next(face for face in request["faces"] if face["id"] == "y0")
+        adjacent.update(type="temperature", temperature_K=295.)
+        with self.assertRaisesRegex(ValueError, "Conflicting prescribed temperatures"):
+            solve(nodes, elems, request)
+
+    def test_film_can_anchor_temperature_without_a_prescribed_face(self):
+        nodes, elems, request, _ = cube(raw=True)
+        base = next(face for face in request["faces"] if face["id"] == "x0")
+        base.update(type="insulated")
+        base.pop("temperature_K")
+        report, _, field, _, _ = solve(nodes, elems, request)
+        np.testing.assert_allclose(field, 270., atol=1e-11, rtol=0)
+        self.assertAlmostEqual(report["prescribed_reaction_in_W"], 0.)
+        self.assertAlmostEqual(report["balance_in_minus_out_W"], 0.)
+
     def test_existing_static_table_reader_keeps_mm_ids_and_edge_order(self):
         nodes, elems, _, lookup = cube()
         with tempfile.TemporaryDirectory() as tmp:

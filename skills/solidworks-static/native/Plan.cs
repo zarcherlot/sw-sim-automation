@@ -14,6 +14,16 @@ public partial class StaticRunner {
     }
     static Dictionary<string,object> MatchFace(Dictionary<string,object> spec,string key,Dictionary<string,object> body) {
         var rule=ObjectAt(Field(spec,key),key);
+        if (rule.ContainsKey("face_ids")) {
+            var ids = FaceIds(rule,key);
+            var inspected = ((IList)Field(body,"faces")).Cast<object>().Select(item => ObjectAt(item,"face")).ToArray();
+            var geometry = ids.Select(id => {
+                var matches = inspected.Where(f => f.ContainsKey("face_id") && object.Equals(f["face_id"],id)).ToArray();
+                Require(matches.Length == 1,key+": a CAD face ID did not uniquely match the inspection.");
+                return matches[0];
+            }).ToArray();
+            return new Dictionary<string,object>{{"face_ids",ids},{"geometry",geometry}};
+        }
         Keys(rule,"axis","side at_mm");
         string axis=TextField(rule,"axis");
         int a=Axis(axis);
@@ -59,7 +69,8 @@ public partial class StaticRunner {
     static void CreatePlan(string file,string inspectionFile,string destination) {
         string specDigest=Hash(file), inspectionDigest=Hash(inspectionFile);
         var spec=ReadObject(file); var inspection=ReadObject(inspectionFile);
-        Keys(spec,"source_ref material fixed_face response_face gravity_m_s2 component extreme mesh_mm mesh_rel_tol balance_rel_tol value_mode","configuration documents");
+        Keys(spec,"source_ref material fixed_face response_face gravity_m_s2 component extreme mesh_mm mesh_rel_tol balance_rel_tol value_mode",
+             "configuration documents direction");
         var inputs=new Dictionary<string,object>();
         var model=FingerprintedInput(TextField(inspection,"model"));
         Require(SameDigest((string)model["sha256"],TextField(inspection,"sha256")),"Model changed since inspection.");
@@ -81,15 +92,26 @@ public partial class StaticRunner {
         var fixedFace=MatchFace(spec,"fixed_face",body);
         var responseFace=MatchFace(spec,"response_face",body);
         Require(!SameJson(fixedFace,responseFace),"fixed_face and response_face coincide.");
+        bool explicitIds = fixedFace.ContainsKey("face_ids") || responseFace.ContainsKey("face_ids");
+        if (explicitIds) {
+            var selected = new[]{fixedFace,responseFace}.Select(f => f.ContainsKey("face_ids")
+                ? (string[])f["face_ids"] : new[]{TextField(ObjectAt(f["geometry"],"face"),"face_id")}).ToArray();
+            Require(!selected[0].Intersect(selected[1],StringComparer.Ordinal).Any(),
+                    "Fixed and measurement regions select the same CAD face.");
+        }
         var material=ObjectAt(Field(spec,"material"),"material");
         Keys(material,"name young_modulus poisson density");
         var youngUnits=new Dictionary<string,double>{{"Pa",1},{"MPa",1e6},{"GPa",1e9}};
         var densityUnits=new Dictionary<string,double>{{"kg/m3",1},{"g/cm3",1000}};
         var request=new Dictionary<string,object> {{"model",model["path"]},{"configuration",configuration},
             {"material",new Dictionary<string,object>{{"name",TextField(material,"name")},{"young_pa",Quantity(material,"young_modulus",youngUnits)},
-                {"poisson",Number(Field(material,"poisson"),"poisson")},{"density_kg_m3",Quantity(material,"density",densityUnits)}}},
-            {"fixed_face",new Dictionary<string,object>{{"axis",fixedFace["axis"]},{"side",fixedFace["side"]}}},
-            {"response_face",new Dictionary<string,object>{{"axis",responseFace["axis"]},{"side",responseFace["side"]}}}};
+                {"poisson",Number(Field(material,"poisson"),"poisson")},{"density_kg_m3",Quantity(material,"density",densityUnits)}}}};
+        foreach (var selection in new[]{Tuple.Create("fixed_face",fixedFace),Tuple.Create("response_face",responseFace)})
+            request.Add(selection.Item1,selection.Item2.ContainsKey("face_ids")
+                ? new Dictionary<string,object>{{"face_ids",selection.Item2["face_ids"]}}
+                : new Dictionary<string,object>{{"axis",selection.Item2["axis"]},{"side",selection.Item2["side"]}});
+        if (explicitIds) request.Add("model_sha256",model["sha256"]);
+        if (spec.ContainsKey("direction")) request.Add("direction",spec["direction"]);
         foreach(var key in new[]{"gravity_m_s2","component","extreme","mesh_mm","mesh_rel_tol","balance_rel_tol"})
             request.Add(key,spec[key]);
         var r=ReadRequest(request);
@@ -100,7 +122,7 @@ public partial class StaticRunner {
         Directory.CreateDirectory(stage);
         try {
             var output=Path.Combine(stage,"plan.json");
-            Write(output,r);
+            Write(output,request);
             var provenance=new {kind="static_plan",schema_version=1,source_ref=sourceRef,spec_sha256=specDigest,
                 inspection_sha256=inspectionDigest,request_sha256=Hash(output),inputs=inputs,value_mode=mode,original_spec=spec,
                 matched_faces=new {fixed_face=fixedFace,response_face=responseFace}};

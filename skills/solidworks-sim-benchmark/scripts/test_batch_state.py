@@ -318,6 +318,18 @@ class BatchStateTests(unittest.TestCase):
         write(result, handoff)
         receipt = self.run_cli("check-handoff", "fixture-1", result, digest(result))
         self.assertEqual(receipt["verified_files"], 5)
+        compact = {"root":"approved_input","path":skill.name,"sha256":digest(skill)}
+        handoff["toolchain"]["frozen_skill"] = compact
+        write(result,handoff)
+        self.assertIn("Invalid root",self.run_cli("check-handoff","fixture-1",result,digest(result),code=2))
+        compact["root"] = "frozen_skill"
+        write(result,handoff)
+        self.assertEqual(self.run_cli("check-handoff","fixture-1",result,digest(result))["verified_files"],5)
+        compact["bytes"] = skill.stat().st_size+1
+        write(result,handoff)
+        self.assertIn("Handoff runtime file differs",self.run_cli("check-handoff","fixture-1",result,digest(result),code=2))
+        del compact["bytes"]
+        write(result,handoff)
         write(skill, {"frozen": False})
         error = self.run_cli("check-handoff", "fixture-1", result, digest(result), code=2)
         self.assertIn("Handoff artifact differs", error)
@@ -353,6 +365,44 @@ class BatchStateTests(unittest.TestCase):
         ledger = json.loads(self.ledger.read_text(encoding="utf-8"))
         saved = ledger["cases"][0]["consolidation"]["code"]["files"][0]
         self.assertEqual(saved["sha256"], digest(changed))
+        self.assertEqual(ledger["cases"][0]["consolidation"]["reuse"],{"status":"case_only"})
+
+    def test_cross_part_reuse_binds_distinct_cad_verdict_and_implementation(self):
+        self.setup_ledger(self.scored_case())
+        changed = write(self.root/"implementation.json",{"selector":"CAD ID"})
+        side = Path(self.second["input_directory"])/"part.step"
+        model = {"path":str(side),"sha256":digest(side)}
+        verification = write(self.root/"other-verification.json",dict(task_id=self.second["task_id"],
+                             approved_model_sha256=digest(side),inputs_verified=True,
+                             native_reopen_verified=True,physical_checks_passed=True))
+        comparison = self.score(self.second,verification)
+        proof = dict(schema_version=1,task_id=self.second["task_id"],approved_model=model,inputs_verified=True,
+                     native_reopen_verified=True,numerical_status="met",
+                     verification={"path":str(verification),"sha256":digest(verification)},
+                     comparison={"path":str(comparison),"sha256":digest(comparison)},
+                     implementation=[{"path":str(changed),"sha256":digest(changed)}])
+        report = self.root/"regression.json"
+
+        def consolidate(expected=0):
+            write(report,proof)
+            return self.run_cli("record-consolidation","fixture-1",self.assessment(
+                code={"decision":"applied","reason":"Region binding handles arbitrary coordinates.","files":[str(changed)]},
+                checks=[{"command":"repeatable simulation","exit_code":0}],
+                part_regressions=[{"path":str(report),"sha256":digest(report)}]),code=expected)
+
+        self.assertIn("different approved CAD",consolidate(2))
+        side.write_bytes(b"second approved geometry")
+        model["sha256"] = digest(side)
+        self.assertIn("verification does not establish",consolidate(2))
+        write(verification,dict(task_id=self.second["task_id"],approved_model_sha256=digest(side),
+                                inputs_verified=True,native_reopen_verified=True,physical_checks_passed=True))
+        proof["verification"]["sha256"] = digest(verification)
+        self.assertIn("verdict is not bound",consolidate(2))
+        self.score(self.second,verification)
+        proof["comparison"]["sha256"] = digest(comparison)
+        consolidate()
+        ledger = json.loads(self.ledger.read_text(encoding="utf-8"))
+        self.assertEqual(ledger["cases"][0]["consolidation"]["reuse"]["status"],"cross_part_verified")
 
 
 if __name__ == "__main__":

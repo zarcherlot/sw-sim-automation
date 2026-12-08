@@ -85,7 +85,8 @@ class EnthalpyStorage:
         raise ValueError("The implicit enthalpy step did not converge.")
 
 
-def enthalpy_response(mesh, heat, req, fixed, prescribed, probes, weighted, read_flux):
+def enthalpy_response(mesh, heat, req, fixed, prescribed, probes, weighted, read_flux, intervals,
+                      *, supply=None, prescribed_at=None):
     initial,dt = req["initial_C"], req["step_s"]
     store = EnthalpyStorage(mesh,heat,req["density_kg_m3"],req["thickness_m"],initial,
                             req["specific_heat_table_J_kgK"],req.get("enthalpy_quadrature_refinement",1))
@@ -98,49 +99,74 @@ def enthalpy_response(mesh, heat, req, fixed, prescribed, probes, weighted, read
     if weighted is not None:
         history[0]["probe_C"] = initial
     gamma = 1.-1./np.sqrt(2.)
-    outlet = gradient_out = prior_storage = 0.
+    outlet = gradient_out = prior_storage = generated = 0.
+    zero = np.zeros(len(field))
+    if supply is None:
+        supply = lambda time: zero
+    if prescribed_at is not None:
+        values = prescribed_at(0)
+        if np.any(values):
+            field,old_h,_,impulse,_,_ = store.stage(field,old_h,0.,fixed,values,free)
+            prior_storage = float(store.mass @ ((old_h-store.h0) @ store.weights))
+            outlet = -float(impulse[fixed].sum())
+            history[0]["initial_boundary_impulse_into_J"] = -outlet
     max_free = max_rate_balance = max_energy = 0.
-    for step in range(1,req["steps"]+1):
+    accepted = 0
+    for start,stop,committed in intervals:
+        width = float(stop-start)
+        end_load = supply(stop)
+        end_values = prescribed if prescribed_at is None else prescribed_at(stop)
         stage_ranges = None
-        if req["scheme"]=="sdirk2" and step>1:
-            stage,_,stage_T,_,n1,p1 = store.stage(field,old_h,gamma*dt,fixed,prescribed,free)
-            carried_heat = (1.-gamma)*dt*(heat @ stage)
-            field,old_h,T,residual,n2,polynomial = store.stage(stage,old_h,gamma*dt,fixed,prescribed,free,carried_heat)
+        if req["scheme"]=="sdirk2" and accepted>0:
+            stage_time=float(start)+gamma*width
+            stage_load=supply(stage_time)
+            stage_values=prescribed if prescribed_at is None else prescribed_at(stage_time)
+            stage,_,stage_T,_,n1,p1 = store.stage(field,old_h,gamma*width,fixed,stage_values,free,-gamma*width*stage_load)
+            carried_heat = (1.-gamma)*width*(heat@stage-stage_load)-gamma*width*end_load
+            new,new_h,T,residual,n2,polynomial = store.stage(stage,old_h,gamma*width,fixed,end_values,free,carried_heat)
             stage_ranges = {"nodal_C":[initial+stage.min(),initial+stage.max()],
                             "quadrature_C":[stage_T.min(),stage_T.max()],"polynomial_C":p1.tolist()}
-            gradient_field = (1.-gamma)*stage+gamma*field
+            gradient_field = (1.-gamma)*stage+gamma*new
+            input_power = float((1.-gamma)*stage_load.sum()+gamma*end_load.sum())
             updates = [n1,n2]
         else:
-            field,old_h,T,residual,n,polynomial = store.stage(field,old_h,dt,fixed,prescribed,free)
-            gradient_field = field
+            new,new_h,T,residual,n,polynomial = store.stage(field,old_h,width,fixed,end_values,free,-width*end_load)
+            gradient_field = new
+            input_power = float(end_load.sum())
             updates = [n]
-        edge_flux = read_flux(field)
+        edge_flux = read_flux(new)
         gradient = sum(v["outward_power_W"] for v in edge_flux.values())
-        quadrature_flux = edge_flux if gradient_field is field else read_flux(gradient_field)
-        gradient_out += dt*sum(v["outward_power_W"] for v in quadrature_flux.values())
-        reaction = float(residual[fixed].sum())/dt
-        outlet -= dt*reaction
-        storage = float(store.mass @ ((old_h-store.h0) @ store.weights))
-        rate = (storage-prior_storage)/dt
-        prior_storage = storage
-        free_error = float(np.max(abs(residual[free]),initial=0.))/dt
+        quadrature_flux = edge_flux if gradient_field is new else read_flux(gradient_field)
+        flux_energy = gradient_out + width*sum(v["outward_power_W"] for v in quadrature_flux.values())
+        reaction = float(residual[fixed].sum())/width
+        energy_out = outlet-width*reaction
+        energy_in = generated+width*input_power
+        storage = float(store.mass @ ((new_h-store.h0) @ store.weights))
+        rate = (storage-prior_storage)/width
+        free_error = float(np.max(abs(residual[free]),initial=0.))/width
         max_free = max(max_free,free_error)
-        max_rate_balance = max(max_rate_balance,abs(rate-reaction))
-        max_energy = max(max_energy,abs(outlet+storage))
-        row = dict(time_s=step*dt,storage_change_J=storage,prescribed_out_J=outlet,
+        imbalance=energy_in-energy_out-storage
+        max_rate_balance = max(max_rate_balance,abs(rate-reaction-input_power))
+        max_energy = max(max_energy,abs(imbalance))
+        row = dict(time_s=float(stop),state="integration_endpoint" if committed else "exact_partial_step",
+                   storage_change_J=storage,prescribed_out_J=energy_out,generated_J=energy_in,
                    volume_mean_C=float(store.mass @ (T @ store.weights)/store.mass.sum()),
-                   prescribed_reaction_into_W=reaction,storage_discrete_rate_W=rate,balance_W=rate-reaction,
-                   energy_balance_J=-outlet-storage,max_free_residual_W=free_error,newton_updates=updates,
+                   prescribed_reaction_into_W=reaction,storage_discrete_rate_W=rate,balance_W=rate-reaction-input_power,
+                   source_quadrature_W=input_power,energy_balance_J=imbalance,max_free_residual_W=free_error,newton_updates=updates,
                    endpoint_prescribed_edges=edge_flux,gradient_power_into_W=-gradient,
-                   integrated_outward_gradient_J=gradient_out,
-                   nodal_range_C=[initial+field.min(),initial+field.max()],quadrature_range_C=[T.min(),T.max()],
+                   integrated_outward_gradient_J=flux_energy,
+                   nodal_range_C=[initial+new.min(),initial+new.max()],quadrature_range_C=[T.min(),T.max()],
                    polynomial_range_C=polynomial.tolist(),internal_stage_ranges=stage_ranges,
-                   probe_temperatures_C={key:initial+float(np.dot(w,field[rows])) for key,(rows,w,_) in probes.items()})
+                   probe_temperatures_C={key:initial+float(np.dot(w,new[rows])) for key,(rows,w,_) in probes.items()})
         if weighted is not None:
-            row["probe_C"] = initial+float(weighted @ field)
+            row["probe_C"] = initial+float(weighted @ new)
         history.append(row)
+        if committed:
+            field,old_h = new,new_h
+            outlet,generated,gradient_out,prior_storage = energy_out,energy_in,flux_energy,storage
+            accepted += 1
     result = dict(source="independent transient Tri6 finite-element enthalpy solution",scheme=req["scheme"],
-                  first_step="backward_euler",step_s=dt,steps=req["steps"],history=history,
+                  first_step="backward_euler",step_s=dt,steps=req["steps"],integrated_steps=accepted,history=history,
                   storage_law="Integral of piecewise-linear specific heat, with uniform density",
                   material_knots_C_J_kgK=np.column_stack((store.law.t,store.law.values)).tolist(),
                   enthalpy_relative_to_initial_J_kg=(store.law.integrals-store.h0).tolist(),

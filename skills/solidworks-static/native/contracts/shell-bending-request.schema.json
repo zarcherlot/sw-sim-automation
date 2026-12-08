@@ -53,9 +53,13 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["quantity", "component", "aggregation", "value_mode", "sampling", "frame", "surface", "unit", "region"],
+      "if": {"properties": {"component": {"const": "projection"}}},
+      "then": {"required": ["direction"]},
+      "else": {"not": {"required": ["direction"]}},
       "properties": {
         "quantity": {"const": "displacement"},
-        "component": {"$ref": "#/$defs/axis"},
+        "component": {"enum": ["X", "Y", "Z", "projection"]},
+        "direction": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
         "aggregation": {"enum": ["min", "max"]},
         "value_mode": {"const": "signed"},
         "sampling": {"const": "nodal"},
@@ -77,18 +81,34 @@
     "fraction": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
     "axis": {"enum": ["X", "Y", "Z"]},
     "edge_region": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["kind", "axis", "coordinate_mm", "band_mm", "expected_edge_count", "expected_length_mm", "length_tol_mm"],
-      "properties": {
-        "kind": {"const": "free_edge_band"},
-        "axis": {"$ref": "#/$defs/axis"},
-        "coordinate_mm": {"type": "number"},
-        "band_mm": {"$ref": "#/$defs/positive"},
-        "expected_edge_count": {"type": "integer", "minimum": 1},
-        "expected_length_mm": {"$ref": "#/$defs/positive"},
-        "length_tol_mm": {"$ref": "#/$defs/positive", "description": "Smaller than expected_length_mm."}
-      }
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "axis", "coordinate_mm", "band_mm", "expected_edge_count", "expected_length_mm", "length_tol_mm"],
+          "properties": {
+            "kind": {"const": "free_edge_band"},
+            "axis": {"$ref": "#/$defs/axis"},
+            "coordinate_mm": {"type": "number"},
+            "band_mm": {"$ref": "#/$defs/positive"},
+            "expected_edge_count": {"type": "integer", "minimum": 1},
+            "expected_length_mm": {"$ref": "#/$defs/positive"},
+            "length_tol_mm": {"$ref": "#/$defs/positive", "description": "Smaller than expected_length_mm."}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "expected_edge_count", "expected_length_mm", "length_tol_mm", "edge_ids"],
+          "properties": {
+            "kind": {"const": "cad_edges"},
+            "expected_edge_count": {"type": "integer", "minimum": 1},
+            "expected_length_mm": {"$ref": "#/$defs/positive"},
+            "length_tol_mm": {"$ref": "#/$defs/positive", "description": "Smaller than expected_length_mm."},
+            "edge_ids": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "minLength": 1}}
+          }
+        }
+      ]
     }
   }
 }

@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from refresh_workbook import VERDICTS, ledger_experiment, metric_result
+from refresh_workbook import VERDICTS, collect, ledger_experiment, metric_result
 
 
 class MetricVerdictTests(unittest.TestCase):
@@ -32,6 +32,32 @@ class MetricVerdictTests(unittest.TestCase):
         self.assertEqual(row["reference"], 230.0)
         self.assertEqual(row["errorDenominator"], 190.0)
         self.assertEqual(row["relativeTolerance"], 0.05)
+
+    def test_verified_temperature_uses_absolute_scale_with_celsius_reporting(self):
+        observation = {"value":293.15,"metric":{"unit":"K"}}
+        reference = {"value":19,"metric":{"unit":"C"}}
+        score = {"compliance":"met","observation":observation,"reference":reference,
+                 "comparison":{"target":19,"value":20,"unit":"C","allowed_difference":2,
+                               "relative_scale_in_reported_units":292.15}}
+        row = metric_result("thermometer",score,{},"thermal",VERDICTS["met"])
+        self.assertEqual((row["actual"],row["reference"],row["errorDenominator"]),(20,19,292.15))
+        unpaired = metric_result("thermometer",dict(score,comparison=None,compliance="indeterminate"),
+                                 {},"thermal",VERDICTS["indeterminate"])
+        self.assertEqual((unpaired["actual"],unpaired["reference"],unpaired["unit"]),(293.15,None,"K"))
+        self.assertTrue(unpaired["skipRelativeComparison"])
+
+    def test_explicit_catalog_and_ledger_have_independent_layouts(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            catalog = root/"register"/"parts.jsonl"
+            ledger = root/"runs"/"checkpoint.json"
+            source_root = root/"cad"
+            contents = {catalog: b'{"task_id":"part","status":"active"}\n',
+                        ledger: json.dumps({"batch_id":"batch","source_root":"../cad",
+                                            "cases":[{"task_id":"part","stage":"prepared"}]}).encode()}
+            model = collect(dict(dataset="source",source_root=source_root),catalog,contents,[],[ledger])
+            self.assertEqual(model["overview"][0]["attempts"],1)
+            self.assertEqual(model["overview"][0]["batch"],"batch")
 
 
 class PublicationMetricTests(unittest.TestCase):
@@ -141,6 +167,27 @@ class SupplementalReviewTests(unittest.TestCase):
 
 
 class NativeMeshEvidenceTests(unittest.TestCase):
+    def test_independent_frequencies_use_their_own_mesh_evidence(self):
+        with TemporaryDirectory() as folder:
+            directory = Path(folder).resolve()
+            verification = directory/"verification.json"
+            verification.write_text(json.dumps({"native_result_scope":"mesh only","method":"CalculiX 2.23",
+                "native_reopen_verified":True,
+                "studies":[{"id":"saved","fine_mesh_relative_change":.1}],
+                "metrics":[{"study_id":"saved","key":key,"unit":"Hz","value":value,
+                            "fine_mesh_relative_change":change,"levels":[{"size_mm":3.0}]}
+                           for key,value,change in [("f1",10,.005),("f2",20,.007)]]}),encoding="utf-8")
+            case = {"task_id":"sample","stage":"verified","verification":verification.name,
+                    "verification_sha256":hashlib.sha256(verification.read_bytes()).hexdigest()}
+            rows = ledger_experiment({"batch_id":"sample-batch"},directory/"batch.json",case)["results"]
+            self.assertEqual([row["actual"] for row in rows],[10,20])
+            self.assertEqual([row["meshChange"] for row in rows],[.005,.007])
+            self.assertTrue(all("已重开核对" in row["note"] and "CalculiX 2.23" in row["note"] for row in rows))
+            pending = {"task_id":"sample","stage":"prepared",
+                       "frozen_conditions":{"native_result_scope":"mesh only","solver_method":"CalculiX 2.23"}}
+            row = ledger_experiment({"batch_id":"sample-batch"},directory/"batch.json",pending)["results"][0]
+            self.assertIn("计划重开",row["note"])
+
     def test_nonfrequency_mesh_evidence_reports_actual_solver_scope(self):
         with TemporaryDirectory() as folder:
             directory = Path(folder).resolve()

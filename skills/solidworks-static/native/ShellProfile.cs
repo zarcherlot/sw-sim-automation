@@ -6,7 +6,7 @@ using SolidWorks.Interop.cosworks;
 
 public partial class StaticRunner {
     public sealed class ShellArchiveKey {
-        public string model, model_sha256, cwr, cwr_sha256, request_sha256, study;
+        public string model, model_sha256, cwr, cwr_sha256, request_sha256, study, configuration;
         public int nodes, elements, mesh_type;
     }
 
@@ -17,6 +17,7 @@ public partial class StaticRunner {
     }
 
     static double[] LocalShellDisplacement(double[] u, double[][] basis) {
+        if (basis==null) return null;
         return basis.Select(axis => axis[0]*u[0] + axis[1]*u[1] + axis[2]*u[2]).ToArray();
     }
 
@@ -40,21 +41,27 @@ public partial class StaticRunner {
         Require(SameDigest(Hash(requestPath), key.request_sha256) && SameDigest(Hash(model), key.model_sha256),
                 "Shell request or model fingerprint differs.");
         var request = Json.Deserialize<ShellRequest>(File.ReadAllText(requestPath));
-        int axis = Axis(request.axis);
         double g = Norm(request.gravity_m_s2);
-        Require(g > 0 && request.end_band_mm > 0, "Invalid frozen shell gravity or end band.");
+        Require(g > 0, "Invalid frozen shell gravity.");
         var direction = request.gravity_m_s2.Select(v => v/g).ToArray();
-        var longitudinal = new double[3];
-        longitudinal[axis] = Math.Sign(request.free_mm-request.fixed_mm);
-        var transverse = new[] {longitudinal[1]*direction[2]-longitudinal[2]*direction[1],
-            longitudinal[2]*direction[0]-longitudinal[0]*direction[2],
-            longitudinal[0]*direction[1]-longitudinal[1]*direction[0]};
-        var basis = new[]{longitudinal, direction, transverse};
+        double[][] basis=null;
+        if (request.free_edge_ids==null) {
+            Require(request.end_band_mm>0,"Invalid frozen end band.");
+            var longitudinal = new double[3];
+            longitudinal[Axis(request.axis)] = Math.Sign(request.free_mm-request.fixed_mm);
+            var transverse = new[] {longitudinal[1]*direction[2]-longitudinal[2]*direction[1],
+                longitudinal[2]*direction[0]-longitudinal[0]*direction[2],
+                longitudinal[0]*direction[1]-longitudinal[1]*direction[0]};
+            basis=new[]{longitudinal,direction,transverse};
+        }
         Require(sw.GetOpenDocumentByName(model) == null, "Close the shell work copy before reading the archived result.");
         string previousTitle = sw.IActiveDoc2 == null ? null : sw.IActiveDoc2.GetTitle();
         bool owned;
         var doc = OpenPart(model, true, out owned);
         try {
+            Require(request.configuration==null || key.configuration==request.configuration,
+                    "Frozen shell request and recorded configuration differ.");
+            if(key.configuration!=null) ActivateShellConfiguration(doc,key.configuration);
             var manager = sim.ActiveDoc.StudyManager;
             Require(owned && manager.StudyCount == 1, "Expected one study in the independently reopened shell model.");
             manager.ActiveStudy = 0;
@@ -66,10 +73,8 @@ public partial class StaticRunner {
             string activeCwr = BoundStudyCwr(study.StaticStudyOptions.ResultFolder, model, study.Name, cwr);
             VerifyStudyCwr(activeCwr, cwr, key.cwr_sha256);
             var body=OneSheet(doc);
-            var edges=EndEdges(body,axis,request.free_mm,request.end_band_mm);
-            bool plane=PrismaticAxis(body,axis) && IsPlanarFreeEnd(body,axis,request.free_mm,request.end_band_mm);
             string method;
-            var tips=ShellEndNodes(study.Mesh,ShellMeshNodes(study.Mesh),edges,axis,request.free_mm,request.end_band_mm,plane,out method);
+            var tips=GravityRegionNodes(study.Mesh,ShellMeshNodes(study.Mesh),doc,body,request,false,out method);
             var rows = new List<ShellEndDisplacement>();
             int error;
             var u = Numbers(study.Results.GetTranslationalDisplacement(1,null,0,out error));
@@ -111,8 +116,9 @@ public partial class StaticRunner {
             var summary = new {record_sha256=recordHash, cwr_sha256=key.cwr_sha256, model_sha256=key.model_sha256,
                 study=study.Name, configuration=study.ConfigurationName, static_step=1,
                 nodes=key.nodes, elements=key.elements, coordinates="global m", displacement="global mm",
-                gravity_unit_vector=direction, free_end_coordinate_mm=request.free_mm, axis=request.axis,
-                direction_basis_global=new {longitudinal=longitudinal,gravity=direction,longitudinal_cross_gravity=transverse},
+                gravity_unit_vector=direction, free_end_coordinate_mm=basis==null?(double?)null:request.free_mm, axis=request.axis,
+                free_edge_ids=request.free_edge_ids,
+                direction_basis_global=basis==null?null:new {longitudinal=basis[0],gravity=direction,longitudinal_cross_gravity=basis[2]},
                 free_end_node_method=method, free_end_node_count=rows.Count, free_end_min_along_gravity=lowest, free_end_max_along_gravity=highest,
                 global_min_along_gravity=GlobalShellVector(study.Mesh,u,lowerIndex,lower,basis),
                 global_max_along_gravity=GlobalShellVector(study.Mesh,u,upperIndex,upper,basis),

@@ -6,7 +6,7 @@ from steady_shell_thermal import edge_shape, load_mesh, sampling_points, select_
 from steady_solid_thermal import local_matrix, number
 from transient_p1_thermal import SCHEMES, boundary_facets, constrained_factor, implicit_steps, main, read_probe, require
 from transient_shell_enthalpy import enthalpy_response
-from transient_shell_source import shell_sources, source_curve, source_steps, time_value
+from transient_shell_source import integration_intervals, shell_sources, source_curve, source_steps, time_value
 from triangle_shape import shape
 
 
@@ -143,7 +143,6 @@ def solve(node_bytes, element_bytes, req, probe_bytes=None):
     boundaries, laws, temperature_knots = temperature_boundaries(req["boundaries"], end_time)
     timed = sourced or bool(laws)
     if tabulated_cp:
-        require(not timed, "Tabulated specific heat supports constant edge temperatures and insulated natural edges.")
         supported_schemes = ("backward_euler", "sdirk2")
     else:
         cp = number(req["specific_heat_J_kgK"], "specific_heat_J_kgK")
@@ -185,8 +184,11 @@ def solve(node_bytes, element_bytes, req, probe_bytes=None):
         return {name: surface_flux(field, op, thickness, cover[name]["CAD_area_m2"]) for name, op in ends.items()}
 
     if tabulated_cp:
-        result, ids, field = enthalpy_response(mesh, heat, req, fixed, prescribed, probes, weighted, read_flux)
-        result.update(geometry=geometry, boundaries=cover, probes=probe_info)
+        supply, source_info, knots = shell_sources(mesh,req["heat_sources"],thickness,tol,end_time) if sourced else (None,{},set())
+        intervals = integration_intervals(dt,steps,knots | temperature_knots,req.get("sample_times_s",[]))
+        result, ids, field = enthalpy_response(mesh,heat,req,fixed,prescribed,probes,weighted,read_flux,intervals,
+                                               supply=supply,prescribed_at=prescribed_at)
+        result.update(geometry=geometry,boundaries=cover,probes=probe_info,heat_sources=source_info)
         return result, ids, field
     mass = shell_capacity(mesh, rho*cp, thickness)
     storage = np.asarray(mass.sum(axis=0)).ravel()

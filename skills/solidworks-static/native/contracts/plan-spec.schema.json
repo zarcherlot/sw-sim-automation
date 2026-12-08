@@ -116,7 +116,8 @@
       "enum": [
         "X",
         "Y",
-        "Z"
+        "Z",
+        "projection"
       ]
     },
     "extreme": {
@@ -148,45 +149,99 @@
         "negative_magnitude",
         "positive_magnitude"
       ]
+    },
+    "direction": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": {
+        "type": "number"
+      },
+      "description": "Global unit vector for a signed displacement projection."
     }
   },
   "$defs": {
     "face": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "axis"
-      ],
-      "anyOf": [
+      "oneOf": [
         {
+          "type": "object",
+          "additionalProperties": false,
           "required": [
-            "side"
-          ]
+            "axis"
+          ],
+          "anyOf": [
+            {
+              "required": [
+                "side"
+              ]
+            },
+            {
+              "required": [
+                "at_mm"
+              ]
+            }
+          ],
+          "properties": {
+            "axis": {
+              "enum": [
+                "X",
+                "Y",
+                "Z"
+              ]
+            },
+            "side": {
+              "enum": [
+                "min",
+                "max"
+              ]
+            },
+            "at_mm": {
+              "type": "number"
+            }
+          }
         },
         {
+          "type": "object",
           "required": [
-            "at_mm"
-          ]
+            "face_ids"
+          ],
+          "properties": {
+            "face_ids": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "additionalProperties": false
         }
-      ],
-      "properties": {
-        "axis": {
-          "enum": [
-            "X",
-            "Y",
-            "Z"
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "component": {
+            "const": "projection"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "direction"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "direction"
           ]
-        },
-        "side": {
-          "enum": [
-            "min",
-            "max"
-          ]
-        },
-        "at_mm": {
-          "type": "number"
         }
       }
     }
-  }
+  ]
 }

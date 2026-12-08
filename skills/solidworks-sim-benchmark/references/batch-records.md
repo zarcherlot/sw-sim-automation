@@ -54,11 +54,13 @@ python -B $batchTool --batch $ledger record-review-results $taskId $comparisonJs
 
 ## 沉淀记录
 
+退出码成功的普通检查仅支撑本件或脚本测试。若 `assessment.json` 提供 `part_regressions`，每项用 `path` 和 `sha256` 指向独立的零件回归报告。报告写入版本 1、实际 `task_id`、`approved_model`、`verification`、`comparison` 文件引用及执行时的 `implementation` 文件摘要。将验封、评分、报告和批准 CAD 归档到当前台账目录下。登记 `inputs_verified`、`native_reopen_verified` 和通过的 `numerical_status`。独立验封应固定 `approved_model_sha256` 并确认物理检查，评分要绑定同一验封摘要。台账比较批准 CAD 与改动文件的摘要，满足要求才登记 `cross_part_verified`。只有本案测试时登记 `case_only`。
+
 给每件保存 `task_id`、当前 `review_key` 和 `code`、`skill` 两项。每项包含 `decision`（`applied` 或 `no_change`）和有证据的 `reason`。已实施的项添加 `files` 列表，使用实际修改文件的绝对路径。顶层 `checks` 记录实际运行的 `command`、`exit_code` 和可选的结果说明。工具把结论、修改文件的摘要和验证结果写入台账，并按实际完成状态推进。没有通用改动时，分别写清判断依据。
 
 ## 实验 Excel
 
-`benchmark-runs/experiment-tracker.json` 配置发布目录、工作簿位置和已核实的旧实验。`batch_state.py` 在提交阶段记录后刷新同一份 Excel。盲算验封后可查看已核验的实机值，`record-review-results` 成功后补齐参考结果、评测和沉淀。总览按发布算例统计并显示最近一次进度，实验结果保留各批次、各工况和指标的记录。
+`experiment-tracker.json` 配置发布清单、工作簿和已核实的旧实验。可用 `source_root` 指定发布根目录，用 `batch_ledgers` 指定台账路径列表，路径相对于配置文件解析。台账状态落盘后刷新已配置的工作簿。总览显示发布清单和最近进度，实验结果保留各批次、工况和指标。台账可用 `experiment_tracker` 指定相对台账目录或绝对路径的配置文件。
 
 `excel_refresh.status` 为 `updated` 时返回工作簿路径。`pending` 表示工作簿读取、构建或替换失败，返回原因，已提交的台账记录仍然有效。文件解除占用后再执行 `next` 即会补刷。台账和工作簿已同步时，`next` 直接返回当前行动。需要单独重建时，将技能目录和批次根目录的绝对路径分别设为 `$skillDir` 和 `$runsDir`。
 
@@ -74,7 +76,7 @@ NAFEMS 官方结果表同时列出 `Reference` 与 `SOLIDWORKS Simulation` 时�
 
 若 `case-result.json` 附带顶层 `input_files`，原样复制批次批准的 `input-manifest.json` 中 `files` 清单。已有交付采用 `approved_input_files` 时，同样逐项对照批准清单；两者并存时分别核验。验封读取批准输入目录，封存工件使用尝试目录内的相对路径。
 
-需要给独立数据集保存工作簿时，将该数据集的 `experiment-tracker.json` 放在其各批次目录的上一级。发布文件可选用 `source_register` 登记，值为相对于此配置文件的 JSON 路径。其 `records` 数组每行写 `filename`、可打开的 `source`、`specimen`、`status`、`quantity`、`note`，按原始证据选填数值 `value`、上界 `upper` 及 `unit`。刷新时「发布证据」表保留图读值、测量单位、无对应几何的报告及配对缺项。算例总数按已登记的算例清单统计。
+台账省略 `experiment_tracker` 时，工具在批次目录的上一级查找 `experiment-tracker.json`。发布文件可用 `source_register` 登记，值为相对于配置文件的 JSON 路径。其 `records` 数组每行写 `filename`、可打开的 `source`、`specimen`、`status`、`quantity`、`note`，按原始证据选填 `value`、上界 `upper` 及 `unit`。刷新时「发布证据」表保留图读值、单位、无对应几何的报告及配对缺项。算例总数按已登记的算例清单统计。
 
 发布入口的补充复验完成后，可在原算例记录中写入 `supplemental_release`。其中 `path` 和 `sha256` 指向独立收据，`verified_utc` 保存实际复验时间。收据需要匹配 `task_id`、`case_result_sha256`，并以 `passed: true` 记录实测通过。台账新增一行发布复验，保留原工况和各指标的评分。
 

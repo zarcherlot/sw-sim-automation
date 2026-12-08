@@ -1,4 +1,4 @@
-"""Recover a centered Z-extruded open sheet with a constant line-and-arc section."""
+"""Recover an open sheet with a constant line-and-arc section in an approved frame."""
 import argparse
 import json
 import math
@@ -7,18 +7,18 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
-from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
+from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex, BRepBuilderAPI_Transform
 from OCP.BRepExtrema import BRepExtrema_DistShapeShape
 from OCP.BRepGProp import BRepGProp
 from OCP.GeomAbs import GeomAbs_Circle, GeomAbs_Cylinder, GeomAbs_Line, GeomAbs_Plane
 from OCP.GProp import GProp_GProps
-from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_SHELL, TopAbs_SOLID
+from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
 from OCP.TopoDS import TopoDS
-from OCP.gp import gp_Dir, gp_Pln, gp_Pnt
+from OCP.gp import gp_Dir, gp_Pln, gp_Pnt, gp_Trsf
 
 import check_shell_ends
 from check_shell_ends import fingerprint, write
-from step_sections import bounds, intersection, items, read_step
+from step_sections import bounds, intersection, items
 
 
 def ordered_chain(curves,tolerance):
@@ -99,18 +99,39 @@ def maximum_sample_to_trimmed_curves(a,b):
     return worst
 
 
+def section_frame(axis, section_x, origin, mid):
+    if axis is None and section_x is None and origin is None and mid == 0:
+        return None, None
+    if (axis is None) != (section_x is None):
+        raise ValueError("Specify both the extrusion axis and the section x direction")
+    x, z = (1.,0.,0.) if section_x is None else section_x, (0.,0.,1.) if axis is None else axis
+    origin = (0.,0.,0.) if origin is None else origin
+    if (not all(math.isfinite(value) for value in (*x,*z,*origin)) or
+        abs(math.hypot(*x)-1)>1e-8 or abs(math.hypot(*z)-1)>1e-8 or
+        abs(sum(a*b for a,b in zip(x,z)))>1e-8):
+        raise ValueError("Use perpendicular unit directions and a finite origin")
+    y = [z[1]*x[2]-z[2]*x[1],z[2]*x[0]-z[0]*x[2],z[0]*x[1]-z[1]*x[0]]
+    center = [a+mid*b for a,b in zip(origin,z)]
+    local = gp_Trsf()
+    local.SetValues(*(value for row in (x,y,z) for value in (*row,-sum(a*b for a,b in zip(row,center)))))
+    return dict(origin_mm=center,section_x=list(x),extrusion_axis=list(z)),local
+
+
 def execute(args):
     lo,hi=args.stations_mm
     if not all(math.isfinite(x) for x in [lo,hi,args.tol_mm,args.join_mm,args.band_mm,args.length_tol_mm]):
         raise ValueError("All station coordinates and tolerances must be finite")
-    if not hi>lo or min(args.tol_mm,args.join_mm,args.band_mm,args.length_tol_mm)<=0 or abs(lo+hi)>2*args.tol_mm:
-        raise ValueError("This builder requires positive tolerances and Z end stations symmetric about global XY")
+    if not hi>lo or min(args.tol_mm,args.join_mm,args.band_mm,args.length_tol_mm)<=0:
+        raise ValueError("Use increasing axial stations and positive tolerances")
+    span=hi-lo
+    mid=lo+span/2
+    frame, to_local=section_frame(args.axis,args.section_x,args.origin_mm,mid)
     source=args.step.resolve(strict=True)
-    original=read_step(source)
-    if items(original,TopAbs_SOLID) or len(items(original,TopAbs_SHELL))!=1:
-        raise ValueError("Expected one open sheet without solid bodies")
+    original=check_shell_ends.read_sheet(source)
+    if to_local is not None:
+        original=BRepBuilderAPI_Transform(original,to_local,True).Shape()
     box=bounds(original)
-    if abs(box[2]-lo)>args.band_mm or abs(box[5]-hi)>args.band_mm:
+    if abs(box[2]+span/2)>args.band_mm or abs(box[5]-span/2)>args.band_mm:
         raise ValueError("Source axial extent differs from the specified end stations")
     for face in items(original,TopAbs_FACE):
         surface=BRepAdaptor_Surface(TopoDS.Face_s(face))
@@ -119,12 +140,12 @@ def execute(args):
         if surface.GetType()==GeomAbs_Cylinder and abs(surface.Cylinder().Axis().Direction().Z())>1-1e-9:
             continue
         raise ValueError("Found a surface outside the scope of a straight line-and-arc extrusion")
-    profile=analytic_profile(original,lo+0.137*(hi-lo),args.join_mm)
+    profile=analytic_profile(original,-span/2+0.137*span,args.join_mm)
     root=args.output.resolve()
     root.mkdir(parents=True,exist_ok=False)
     request=root/"profile.json"
     source_hash=fingerprint(source)
-    write(request,{"source":str(source),"source_sha256":source_hash,"span_mm":hi-lo,"segments":profile})
+    write(request,{"source":str(source),"source_sha256":source_hash,"span_mm":span,"segments":profile,"frame":frame})
     native=root/"native"
     with (root/"native.log").open("wb") as log:
         code=subprocess.run(["pwsh","-NoProfile","-File",str(args.tool),"-Action","rebuild-prism",
@@ -136,18 +157,36 @@ def execute(args):
     roundtrip=Path(evidence["exported_step"])
     if fingerprint(roundtrip)!=evidence["exported_step_sha256"] or evidence["source_sha256"]!=source_hash:
         raise ValueError("Round-trip geometry or its source fingerprint differs")
-    rebuilt=read_step(roundtrip)
+    rebuilt=check_shell_ends.read_sheet(roundtrip)
+    if to_local is not None:
+        rebuilt=BRepBuilderAPI_Transform(rebuilt,to_local,True).Shape()
     stations=[]
     for fraction in (0.02,0.25,0.5,0.75,0.98):
-        z=lo+(hi-lo)*fraction
+        z=-span/2+span*fraction
         a,b=section(original,z),section(rebuilt,z)
-        stations.append({"z_mm":z,"max_sample_to_opposite_curve_mm":max(maximum_sample_to_trimmed_curves(a,b),
-                                                                          maximum_sample_to_trimmed_curves(b,a))})
+        if not items(a,TopAbs_EDGE) or not items(b,TopAbs_EDGE):
+            raise ValueError("A comparison station does not intersect both sheets")
+        stations.append({"z_mm" if frame is None else "axial_offset_mm":z+mid,
+                         "max_sample_to_opposite_curve_mm":max(maximum_sample_to_trimmed_curves(a,b),
+                                                              maximum_sample_to_trimmed_curves(b,a))})
     area_original,area_rebuilt=area_mm2(original),area_mm2(rebuilt)
-    edges_ok=check_shell_ends.run(SimpleNamespace(step=source,model=Path(evidence["model"]),output=root/"ends",
-        model_sha256=evidence["model_sha256"],axis="Z",stations_mm=[lo,hi],band_mm=args.band_mm,
-        point_tol_mm=args.tol_mm,length_tol_mm=args.length_tol_mm,wait_seconds=args.wait_seconds,tool=args.tool))==0
-    span=hi-lo
+    model=Path(evidence["model"])
+    if to_local is None:
+        edges_ok=check_shell_ends.run(SimpleNamespace(step=source,model=model,output=root/"ends",
+            model_sha256=evidence["model_sha256"],axis="Z",stations_mm=[lo,hi],band_mm=args.band_mm,
+            point_tol_mm=args.tol_mm,length_tol_mm=args.length_tol_mm,wait_seconds=args.wait_seconds,tool=args.tool))==0
+    else:
+        first,first_long=check_shell_ends.split_boundaries(check_shell_ends.free_edges(original),"Z",[-span/2,span/2],args.band_mm)
+        second,second_long=check_shell_ends.split_boundaries(check_shell_ends.free_edges(rebuilt),"Z",[-span/2,span/2],args.band_mm)
+        boundary_pairs=[*zip(first,second), ({"station_mm":None,"edges":first_long},{"station_mm":None,"edges":second_long})]
+        checks=[check_shell_ends.compare(a,b,args.length_tol_mm,args.tol_mm) for a,b in boundary_pairs]
+        write(root/"boundary-comparison.json",checks)
+        inspect=root/"reopened"
+        subprocess.run(["pwsh","-NoProfile","-File",str(args.tool),"-Action","inspect","-InputFile",str(model),
+                        "-OutputDirectory",str(inspect),"-NativeWaitSeconds",str(args.wait_seconds)],check=True,capture_output=True)
+        reopened=json.loads((inspect/"inspection.json").read_text(encoding="utf-8-sig"))
+        edges_ok=(reopened["sha256"]==evidence["model_sha256"] and len(reopened["sheets"])==1 and
+                  not reopened["bodies"] and evidence["frame"]==frame and all(x["measured_boundaries_match"] for x in checks))
     area_errors=[abs(area_rebuilt-area_original),abs(evidence["surface_area_m2"]*1e6-area_original)]
     good=(edges_ok and max(area_errors)<=args.length_tol_mm*span
           and max(row["max_sample_to_opposite_curve_mm"] for row in stations)<=args.tol_mm
@@ -155,7 +194,7 @@ def execute(args):
     write(root/"verification.json",{"accepted":good,"source_sha256":source_hash,"model_sha256":evidence["model_sha256"],
           "area_step_mm2":area_original,"area_roundtrip_mm2":area_rebuilt,"area_native_mm2":evidence["surface_area_m2"]*1e6,
           "area_tolerance_mm2":args.length_tol_mm*span,"sample_tolerance_mm":args.tol_mm,
-          "end_boundaries_match":edges_ok,"stations":stations})
+          "end_boundaries_match":edges_ok,"stations":stations,"frame":frame})
     print("Reconstruction verified." if good else "Reconstruction differs; see verification.json.")
     return 0 if good else 3
 
@@ -165,6 +204,9 @@ if __name__=="__main__":
     parser.add_argument("step",type=Path)
     parser.add_argument("output",type=Path)
     parser.add_argument("--stations-mm",type=float,nargs=2,required=True)
+    parser.add_argument("--axis",type=float,nargs=3,help="Global extrusion unit vector")
+    parser.add_argument("--section-x",type=float,nargs=3,help="Global unit direction of the section x axis")
+    parser.add_argument("--origin-mm",type=float,nargs=3,help="Global position of the axial zero station")
     parser.add_argument("--tol-mm",type=float,required=True)
     parser.add_argument("--join-mm",type=float,required=True)
     parser.add_argument("--band-mm",type=float,required=True)

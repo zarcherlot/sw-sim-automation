@@ -1,4 +1,10 @@
 """Regression for descriptive force and moment deviations and strict scoring."""
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 import unittest
 
 if __package__:
@@ -18,6 +24,16 @@ class ReferencePointDifference(unittest.TestCase):
         self.assertEqual(result["delta"], -1.0)
         self.assertEqual(result["absolute_delta"], 1.0)
         self.assertIsNone(result["relative_error_ratio"])
+
+    def test_temperature_values_and_tolerance_intervals_use_distinct_conversions(self):
+        absolute = point_difference("temperature", 20.0, "C", 68.0, "°F")
+        self.assertEqual(absolute["delta"], 0.)
+        warmed = point_difference("temperature_difference", 10.0, "K", 18.0, "°F")
+        self.assertEqual(warmed["delta"], 0.)
+        self.assertAlmostEqual(point_difference("temperature", 294.15, "K", 20, "C")["relative_error_ratio"],
+                               1/293.15)
+        with self.assertRaisesRegex(ValueError,"zero kelvin"):
+            point_difference("temperature",-274,"C",1,"K")
 
     def test_dimension_mismatch_and_nonfinite_rejected(self):
         with self.assertRaisesRegex(ValueError, "units"):
@@ -52,6 +68,61 @@ class ReferencePointDifference(unittest.TestCase):
 
         reference["metric"]["value_mode"] = "magnitude"
         self.assertEqual(point_comparison(observation, reference)["compliance"], "indeterminate")
+
+    def test_score_named_frequency_and_temperature_with_independent_receipt(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            attempt = root/"attempt"
+            attempt.mkdir()
+
+            def write(path, record):
+                path.write_text(json.dumps(record), encoding="utf-8")
+                return hashlib.sha256(path.read_bytes()).hexdigest()
+
+            task, manifest = "part-29", "a"*64
+            seal = attempt/"result.json"
+            sealed = write(seal,dict(task_id=task,status="sealed",input_manifest_sha256=manifest))
+            model = dict(sha256="b"*64,configuration="Revision",representation="solid")
+            cases = dict(analysis_type="linear_modal",result_step=1,material="verified material",
+                         restraints=["support"],loads=[],connections=[])
+            metric = dict(quantity="frequency",component="1",aggregation="mode",
+                          sampling="eigensystem",frame="model_global",region="model",
+                          surface="not_applicable",value_mode="signed")
+            freq = dict(model=model,load_case=cases,metric=dict(metric,unit="kHz"), value=.125,numerically_valid=True)
+            temperature = dict(model=model, load_case=dict(cases,analysis_type="steady_thermal"),
+                               metric=dict(metric,quantity="temperature",component="scalar",aggregation="point",
+                                           sampling="nodal",unit="C"),value=21,numerically_valid=True)
+            verification, reference, output = (root/f"{name}.json" for name in ("verification","reference","comparison"))
+            proof = dict(schema_version=1,task_id=task,input_manifest_sha256=manifest,
+                         case_result=str(seal),case_result_sha256=sealed,
+                         inputs_verified=True,native_reopen_verified=True,physical_checks_passed=True,
+                         observations={"mode_1":freq,"sensor":temperature})
+            source = dict(schema_version=1,task_id=task,metrics={
+                "mode_1":dict(freq,metric=dict(freq["metric"],unit="Hz"),value=125,source="spectral reference",
+                              tolerance=dict(unit="Hz",absolute=0,relative=0,source="spectral regression")),
+                "sensor":dict(temperature,metric=dict(temperature["metric"],unit="F"),value=68,source="thermometer",
+                              tolerance=dict(unit="F",absolute=1.8,relative=0,source="sensor regression"))})
+            reference_sha = write(reference,source)
+
+            def run(verified_sha, destination=output):
+                return subprocess.run([sys.executable,"-X","utf8","-B",str(Path(__file__).with_name("grade.py")),"compare-metrics",
+                                       "--verification",str(verification),"--verification-sha256",verified_sha,
+                                       "--reference",str(reference),"--reference-sha256",reference_sha,
+                                       "--output",str(destination)],capture_output=True,encoding="utf-8")
+
+            verified_sha = write(verification,proof)
+            scored = run(verified_sha)
+            self.assertEqual(scored.returncode,0,scored.stderr)
+            report = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(report["numerical_status"],"met")
+            self.assertEqual(report["metrics"]["sensor"]["comparison"]["delta"],1.8)
+            self.assertEqual(run(verified_sha).returncode,2)
+            proof["physical_checks_passed"] = False
+            failed_sha = write(verification,proof)
+            self.assertEqual(run(verified_sha,root/"forged.json").returncode,2)
+            physical_failure = root/"insufficient.json"
+            self.assertEqual(run(failed_sha,physical_failure).returncode,4)
+            self.assertEqual(json.loads(physical_failure.read_text(encoding="utf-8"))["numerical_status"],"indeterminate")
 
 
 if __name__ == "__main__":
