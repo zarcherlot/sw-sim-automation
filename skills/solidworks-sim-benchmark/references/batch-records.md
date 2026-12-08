@@ -60,7 +60,7 @@ python -B $batchTool --batch $ledger record-review-results $taskId $comparisonJs
 
 ## 实验 Excel
 
-`experiment-tracker.json` 配置发布清单、工作簿和已核实的旧实验。可用 `source_root` 指定发布根目录，用 `batch_ledgers` 指定台账路径列表，路径相对于配置文件解析。批次台账按已核实的 `source_root` 或 `source_catalog_sha256` 关联发布。两项均提供时分别核对。旧台账应依据原发布证据补齐身份才能进入总览。台账状态落盘后刷新已配置的工作簿。总览显示发布清单和最近进度，实验结果保留各批次、工况和指标。台账可用 `experiment_tracker` 指定相对台账目录或绝对路径的配置文件。
+`experiment-tracker.json` 配置发布清单、工作簿和已核实的旧实验。可用 `source_root` 指定发布根目录，用 `batch_ledgers` 指定台账路径列表，路径相对于配置文件解析。省略发布根时采用 `candidate/tasks.jsonl` 上两级目录。为每个发布保留独立的发布根目录，使清单字节相同的发布仍可区分。台账的 `source_root` 相对于 `batch.json` 解析，须与工作簿配置的发布根一致。台账同时提供 `source_catalog_sha256` 时再核对清单摘要。仅有相同清单摘要的旧台账由刷新结果的 `unbound_ledgers` 保留为待确认，须按原发布证据补齐 `source_root` 后才能计入。已确认发布根的旧台账仍可关联。台账状态落盘后刷新已配置的工作簿。总览显示发布清单和最近进度，实验结果保留各批次、工况和指标。台账可用 `experiment_tracker` 指定相对台账目录或绝对路径的配置文件。
 
 `excel_refresh.status` 为 `updated` 时返回工作簿路径。`pending` 表示工作簿读取、构建或替换失败，返回原因，已提交的台账记录仍然有效。文件解除占用后再执行 `next` 即会补刷。台账和工作簿已同步时，`next` 直接返回当前行动。需要单独重建时，将技能目录和批次根目录的绝对路径分别设为 `$skillDir` 和 `$runsDir`。
 

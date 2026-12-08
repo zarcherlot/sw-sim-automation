@@ -60,25 +60,43 @@ class MetricVerdictTests(unittest.TestCase):
             self.assertEqual(model["overview"][0]["batch"],"batch")
 
 
-    def test_legacy_same_name_cannot_attach_to_a_different_release(self):
+    def test_identical_catalogs_with_different_approved_cad_require_release_root(self):
         with TemporaryDirectory() as folder:
             root = Path(folder).resolve()
-            catalog = root/"v2"/"register"/"parts.jsonl"
             ledger = root/"runs"/"batch.json"
-            raw = b'{"task_id":"part","status":"active"}\n'
-            content = {"dataset":"shared","batch_id":"release-one",
-                       "cases":[{"task_id":"part","stage":"prepared"}]}
-            config = dict(dataset="shared",source_root=root/"v2")
-            for binding, attempts in (
-                ({},0), ({"source_root":"../v1"},0),
-                ({"source_catalog_sha256":"f"*64},0),
-                ({"source_catalog_sha256":hashlib.sha256(raw).hexdigest()},1),
-                ({"source_catalog_sha256":hashlib.sha256(raw).hexdigest(),"source_root":"../v1"},0),
+            raw = b'{"task_id":"part","status":"active","inputs":[{"path":"part.step","role":"cad"}]}\n'
+            catalogs = []
+            cad_digests = []
+            for release, geometry in (("v1", b"fixture STEP geometry 10x10x10"),
+                                      ("v2", b"fixture STEP geometry 20x10x10")):
+                catalog = root/release/"candidate"/"tasks.jsonl"
+                catalog.parent.mkdir(parents=True)
+                catalog.write_bytes(raw)
+                cad = catalog.parent/"part.step"
+                cad.write_bytes(geometry)
+                cad_digests.append(hashlib.sha256(cad.read_bytes()).hexdigest())
+                catalogs.append(catalog)
+            self.assertNotEqual(*cad_digests)
+            self.assertEqual(catalogs[0].read_bytes(), catalogs[1].read_bytes())
+
+            content = {"dataset": "shared", "batch_id": "release-one",
+                       "cases": [{"task_id": "part", "stage": "prepared"}]}
+            digest = hashlib.sha256(raw).hexdigest()
+            for binding, expected_attempts, pending in (
+                ({}, (0, 0), True),
+                ({"source_catalog_sha256": digest}, (0, 0), True),
+                ({"source_root": "../v1"}, (1, 0), False),
+                ({"source_root": "../v1", "source_catalog_sha256": digest.upper()}, (1, 0), False),
+                ({"source_root": "../v2", "source_catalog_sha256": digest}, (0, 1), False),
+                ({"source_root": "../v1", "source_catalog_sha256": "f"*64}, (0, 0), False),
             ):
                 with self.subTest(binding=binding):
-                    ledgers = {catalog:raw, ledger:json.dumps(dict(content,**binding)).encode()}
-                    result = collect(config,catalog,ledgers,[],[ledger])
-                    self.assertEqual(result["overview"][0]["attempts"],attempts)
+                    for catalog, attempts in zip(catalogs, expected_attempts):
+                        sources = {catalog: catalog.read_bytes(), ledger: json.dumps(content | binding).encode()}
+                        result = collect({"dataset": "shared"}, catalog, sources, [], [ledger])
+                        self.assertEqual(result["overview"][0]["attempts"], attempts)
+                        self.assertEqual(result["unbound_ledgers"], [
+                            {"path": ledger.as_posix(), "reason": "missing_release_root"}] if pending else [])
 
 
 class PublicationMetricTests(unittest.TestCase):

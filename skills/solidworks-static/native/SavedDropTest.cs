@@ -31,21 +31,32 @@ public partial class StaticRunner {
                     stress_strain_curve=stressStrain};
     }
 
-    static object SavedDropDefinition(ICWStudy study) {
+    static object SavedDropDefinition(ICWStudy study, string sourceDigest, Dictionary<string,object> evidence,
+                                      object evidenceFile) {
         var options=study.DropTestStudyOptions;
         var result=study.DropTestResultOptions;
         var setup=study.DropTestSetup;
         Require(options!=null && result!=null && setup!=null,"The saved drop study has no complete setup.");
         object impact;
+        int dropType, targetOrientation;
+        bool flipGravity, flipVelocity;
         setup.DropTestSetupBeginEdit();
         try {
-            impact=new {setup.DropType,setup.DropHeightType,setup.DropHeight,setup.DropHeightUnit,setup.Velocity,setup.VelocityUnit,
-                setup.FlipVelocityDirection2,setup.Gravity,setup.GravityUnit,setup.FlipGravityDirection2,
-                setup.TargetOrientationType,setup.TargetStiffnessType,setup.FrictionCoefficient,
+            dropType=setup.DropType; targetOrientation=setup.TargetOrientationType;
+            flipGravity=setup.FlipGravityDirection2; flipVelocity=setup.FlipVelocityDirection2;
+            impact=new {source="ICWDropTestSetup",DropType=dropType,setup.DropHeightType,setup.DropHeight,setup.DropHeightUnit,
+                setup.Velocity,setup.VelocityUnit,FlipVelocityDirection2=flipVelocity,setup.Gravity,setup.GravityUnit,
+                FlipGravityDirection2=flipGravity,TargetOrientationType=targetOrientation,setup.TargetStiffnessType,setup.FrictionCoefficient,
                 setup.StiffnessUnit,setup.NormalStiffness,setup.TangentialStiffness,setup.MassDensity,
-                setup.TargetThickness,setup.ThicknessUnit,setup.CriticalDampingRatio,
-                direction_and_target_selections="requires_independent_geometry_binding"};
+                setup.TargetThickness,setup.ThicknessUnit,setup.CriticalDampingRatio};
         } finally { Check(setup.DropTestSetupEndEdit(),"Read saved drop setup"); }
+        bool velocityAtImpact=dropType==(int)swsDropType_e.swsDropType_VelocityAtImpact;
+        bool normalToGravity=targetOrientation==(int)swsDropTargetOrientationType_e.swsDropTargetOrientationType_NormalToGravity;
+        Require(velocityAtImpact || dropType==(int)swsDropType_e.swsDropType_DropHeight,"Unsupported saved drop type.");
+        Require(normalToGravity || targetOrientation==(int)swsDropTargetOrientationType_e.swsDropTargetOrientationType_ParallelToRefPlane,
+                "Unsupported saved target orientation.");
+        var geometry=BindDropGeometry(evidence,evidenceFile,sourceDigest,study.Name,study.ConfigurationName,
+                                      velocityAtImpact,normalToGravity,flipGravity,flipVelocity);
         var materials=new List<object>();
         var solids=study.SolidManager;
         for (int i=0;i<solids.ComponentCount;i++) {
@@ -59,7 +70,7 @@ public partial class StaticRunner {
         }
         Require(materials.Count>0,"No active solid materials in the drop-test study.");
         return new {study=study.Name,configuration=study.ConfigurationName,study.AnalysisType,study.MeshType,
-            options.LargeDisplacement2,options.ResultFolder,impact,materials,
+            options.LargeDisplacement2,options.ResultFolder,impact,geometry_binding=geometry,materials,
             storage=new {solve_after_impact_s=result.SolutionTimeAfterImpact,start_saving_s=result.SaveResultsStartingTime,
                          plot_count=result.NoOfPlots,graph_step_count=result.NoOfGraphSteps}};
     }
@@ -77,6 +88,7 @@ public partial class StaticRunner {
         double[] times;
         try { times=Numbers(results.GetTimeOrFrequencyAtEachStep2(false,out error)); }
         catch(COMException ex) { error=ex.ErrorCode; times=new double[0]; }
+        int nativeClockCode=error;
         int count=results.GetMaximumAvailableSteps();
         bool hasNativeClock=error==0 && IsDropClock(times,count);
         string clockSource="native_displacement_steps", clockDigest=null;
@@ -116,7 +128,7 @@ public partial class StaticRunner {
             string sha=ExportTet10NodalField(Path.Combine(directory,name),"id,ux_mm,uy_mm,uz_mm",positions,values,5,1,2,3);
             frames.Add(new {step,time_s=times[i],path=name,sha256=sha});
         }
-        return new {clock="physical_seconds",clock_source=clockSource,clock_receipt_sha256=clockDigest,native_clock_return_code=error,
+        return new {clock="physical_seconds",clock_source=clockSource,clock_receipt_sha256=clockDigest,native_clock_return_code=nativeClockCode,
                     frame="model_global",nodes=NativeFileReference(directory,"mesh/nodes.csv"),
                     elements=NativeFileReference(directory,"mesh/elements.csv"),mesh=tables,frames};
     }
@@ -125,7 +137,8 @@ public partial class StaticRunner {
         string frozen=Path.Combine(directory,"request.json");
         File.Copy(requestPath,frozen);
         var request=ReadObject(frozen);
-        Keys(request,"model model_sha256 study configuration",rerun ? "nominal_mesh_mm" : "cwr cwr_sha256 saved_step_times mesh_only");
+        Keys(request,"model model_sha256 study configuration",rerun ? "nominal_mesh_mm geometry_evidence"
+             : "cwr cwr_sha256 saved_step_times mesh_only geometry_evidence");
         object meshOption;
         bool hasMeshOption=request.TryGetValue("mesh_only",out meshOption);
         Require(!hasMeshOption || meshOption is bool,"mesh_only must be Boolean.");
@@ -135,6 +148,8 @@ public partial class StaticRunner {
         string name=TextField(request,"study"), configuration=TextField(request,"configuration");
         Require(Path.IsPathRooted(source) && string.Equals(Path.GetExtension(source),".sldprt",StringComparison.OrdinalIgnoreCase)
                 && SameDigest(Hash(source),expected),"Expected the approved drop-test SLDPRT and its SHA-256.");
+        object geometryFile;
+        var geometry=ArchiveDropGeometryEvidence(request,directory,out geometryFile);
         bool resultRequested=request.ContainsKey("cwr");
         Require(resultRequested==request.ContainsKey("cwr_sha256") && (resultRequested || (!meshOnly && approvedTimes==null))
                 && !(meshOnly && approvedTimes!=null),"Supply the archived CWR and its SHA-256 for mesh or saved times.");
@@ -152,7 +167,7 @@ public partial class StaticRunner {
                 Require(study.MeshType==(int)swsMeshType_e.swsMeshTypeSolid,"Drop-test rerun requires a solid mesh.");
                 study.DropTestStudyOptions.ResultFolder=directory;
                 Require(SameModalPath(study.DropTestStudyOptions.ResultFolder,directory),"Drop-test result folder differs.");
-                Write(Path.Combine(directory,"definition-live.json"),SavedDropDefinition(study));
+                Write(Path.Combine(directory,"definition-live.json"),SavedDropDefinition(study,expected,geometry,geometryFile));
                 var mesh=RemeshArchivedShell(study,request,1.0,directory);
                 Write(Path.Combine(directory,"mesh.json"),mesh);
                 Check(mesh.code,"Mesh saved drop study");
@@ -185,7 +200,7 @@ public partial class StaticRunner {
         object definition, displacement=null, reopenedMesh=null;
         try {
             var study=SelectStudyByIdentity(doc,DropKind,name,configuration);
-            definition=SavedDropDefinition(study);
+            definition=SavedDropDefinition(study,expected,geometry,geometryFile);
             Write(Path.Combine(directory,"drop-definition.json"),definition);
             if (cwr!=null) {
                 string active=BoundStudyCwr(study.DropTestStudyOptions.ResultFolder,model,name,cwr);
@@ -200,6 +215,6 @@ public partial class StaticRunner {
         Write(Path.Combine(directory,"drop-study.json"),new {schema_version=1,study=name,configuration,model,model_sha256=modelDigest,
             source_sha256=expected,cwr,cwr_sha256=cwrDigest,native_solver_invoked=rerun,
             result_scope=displacement!=null?"reopened_nodal_displacements":(reopenedMesh!=null?"reopened_mesh_only":"definition_only"),
-            definition=NativeFileReference(directory,"drop-definition.json"),mesh=reopenedMesh,displacement});
+            definition=NativeFileReference(directory,"drop-definition.json"),geometry_evidence=geometryFile,mesh=reopenedMesh,displacement});
     }
 }

@@ -82,11 +82,83 @@ class ReferencePointDifference(unittest.TestCase):
         reference = dict(common, source="Independent temperature history",
                          tolerance=dict(absolute=0.,relative=0.,unit="C",source="Point tolerance"))
         self.assertEqual(point_comparison(actual, reference)["compliance"], "indeterminate")
-        actual["load_case"] = dict(common["load_case"], time_s=.02)
-        reference["load_case"] = dict(common["load_case"], time_s=.2)
+        actual["load_case"] = dict(common["load_case"], time_s=.02, time_origin="heating_start")
+        reference["load_case"] = dict(common["load_case"], time_s=.2, time_origin="heating_start")
         self.assertEqual(point_comparison(actual, reference)["issues"][0]["field"], "load_case.time_s")
         reference["load_case"]["time_s"] = .02
         self.assertEqual(point_comparison(actual, reference)["compliance"], "met")
+
+    def test_time_domain_cli_checks_origins_and_aligns_actual_seconds(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            attempt = root/"attempt"
+            attempt.mkdir()
+
+            def write(name, record):
+                path = root/name
+                raw = json.dumps(record).encode()
+                path.write_bytes(raw)
+                return str(path), hashlib.sha256(raw).hexdigest()
+
+            task, manifest = "transient-part", "a"*64
+            seal, seal_hash = write("attempt/result.json", dict(task_id=task, status="sealed",
+                                                               input_manifest_sha256=manifest))
+            scope = dict(model=dict(sha256="b"*64, configuration="Base", representation="solid"),
+                         metric=dict(quantity="displacement", component="X", aggregation="point", sampling="nodal",
+                                     frame="model_global", region="probe", surface="external", value_mode="signed",
+                                     unit="mm"), value=1)
+            case = dict(result_step=2, material="elastic", restraints=[], loads=["impact"], connections=[])
+            drop = dict(analysis_type="DropTest", time_s=.020)
+            solver_clock = dict(drop, time_origin="solver_start")
+            contact_clock = dict(drop, time_origin="first_geometric_contact")
+            alignment = dict(origin="first_geometric_contact", origin_time_s=.005,
+                             source="Geometric contact measured on the archived solver clock")
+            aligned = dict(solver_clock, time_s=.025, time_alignment=alignment)
+            timed_modal = dict(analysis_type="ModalTimeHistory", time_s=.020, time_origin="load_onset")
+            frequency = dict(analysis_type="LinearDynamic", analysis_subtype="HarmonicResponse")
+            cases = (
+                ("camel-no-time", {"analysis_type": "ModalTimeHistory"}, {"analysis_type": "ModalTimeHistory"},
+                 "load_case.time_s"),
+                ("snake-no-time", {"analysis_type": "modal_time_history"}, {"analysis_type": "modal_time_history"},
+                 "load_case.time_s"),
+                ("drop-no-origin", drop, drop, "load_case.time_origin"),
+                ("drop-unknown-origin", dict(drop, time_origin="unknown"), dict(drop, time_origin="unknown"),
+                 "load_case.time_origin"),
+                ("different-origins", solver_clock, contact_clock, "load_case.time_origin"),
+                ("time-history-aliases-different-steps", timed_modal,
+                 dict(timed_modal, analysis_type="modal_time_history", result_step=7), None),
+                ("verified-offset", aligned, contact_clock, None),
+                ("wrong-time-after-offset", dict(aligned, time_s=.020), contact_clock, "load_case.time_s"),
+                ("offset-without-source", dict(aligned, time_alignment=dict(alignment, source="")), contact_clock,
+                 "load_case.time_alignment"),
+                ("inconsistent-event-time", aligned, dict(aligned, time_alignment=dict(alignment, origin_time_s=.006)),
+                 "load_case.time_alignment"),
+                ("frequency-without-clock", frequency, frequency, None),
+                ("frequency-requires-same-step", frequency, dict(frequency, result_step=3), "load_case.result_step"),
+            )
+            for name, actual, expected, issue in cases:
+                with self.subTest(name=name):
+                    verification, verified_sha = write("verification.json", dict(
+                        schema_version=1, task_id=task, case_result=seal, case_result_sha256=seal_hash,
+                        input_manifest_sha256=manifest, inputs_verified=True, native_reopen_verified=True,
+                        physical_checks_passed=True,
+                        observations={"probe": dict(scope, load_case=case | actual, numerically_valid=True)}))
+                    reference, reference_sha = write("reference.json", dict(schema_version=1, task_id=task, metrics={
+                        "probe": dict(scope, load_case=case | expected, source="Independent reference",
+                                      tolerance=dict(absolute=0, relative=0, unit="mm", source="Point tolerance"))}))
+                    output = root/f"{name}.json"
+                    run = subprocess.run([sys.executable, "-X", "utf8", "-B", str(Path(__file__).with_name("grade.py")),
+                                          "compare-metrics", "--verification", verification, "--verification-sha256", verified_sha,
+                                          "--reference", reference, "--reference-sha256", reference_sha, "--output", str(output)],
+                                         capture_output=True, encoding="utf-8")
+                    self.assertEqual(run.returncode, 4 if issue else 0, run.stderr)
+                    report = json.loads(output.read_text(encoding="utf-8"))["metrics"]["probe"]
+                    self.assertEqual(report["compliance"], "indeterminate" if issue else "met")
+                    if issue:
+                        self.assertIn(issue, {item["field"] for item in report["issues"]})
+                    if name == "verified-offset":
+                        self.assertEqual(report["time_pairing"]["origin"], "first_geometric_contact")
+                        self.assertAlmostEqual(report["time_pairing"]["observation_time_s"], .020)
 
     def test_score_named_frequency_and_temperature_with_independent_receipt(self):
         with TemporaryDirectory() as directory:

@@ -95,20 +95,85 @@ def point_difference(quantity, value, unit, reference_value, reference_unit):
                 delta=difference, absolute_delta=absolute, relative_error_ratio=relative_error)
 
 
+def analysis_label(value):
+    return re.sub(r"[\s_-]+", "", value).lower() if specified_text(value) else ""
+
+
 def uses_physical_time(load_case):
-    # Analysis labels can use spaces, hyphens, or the usual machine-readable underscores.
-    labels = (load_case.get("analysis_type", ""), load_case.get("analysis_subtype", ""))
-    words = set(re.findall(r"[a-z]+", " ".join(str(label).lower() for label in labels)))
-    if words & {"transient", "impact", "drop"}:
+    names = load_case.get("analysis_type"), load_case.get("analysis_subtype")
+    labels = tuple(map(analysis_label, names))
+    if any(term in label for label in labels for term in (
+            "transient", "impact", "drop", "timehistory", "historytime", "timeresponse", "timedomain")):
         return True
-    if words & {"harmonic", "frequency", "random", "psd", "spectral", "spectrum"}:
+    if any(term in label for label in labels for term in (
+            "harmonic", "frequency", "random", "psd", "spectral", "spectrum", "sinusoidal")):
         return False
-    return ("dynamic" in words or
-            ("time" in words and bool(words & {"history", "response", "domain"})) or
-            ("response" in words and bool(words & {"step", "curve"})))
+    if any(term in label for label in labels for term in (
+            "dynamic", "stepresponse", "responsestep", "curveresponse", "responsecurve", "creep")):
+        return True
+    words = set(re.findall(r"[a-z]+", " ".join(name.lower() for name in names if specified_text(name))))
+    return (("time" in words and bool(words & {"history", "response", "domain"}))
+            or ("response" in words and bool(words & {"step", "curve"})))
 
 
-def pair_field(actual, reference, field, issue):
+def same_time(actual, reference):
+    return math.isclose(actual, reference, rel_tol=0,
+                        abs_tol=max(1e-12, 8 * max(math.ulp(actual), math.ulp(reference))))
+
+
+def physical_origin(value):
+    label = analysis_label(value)
+    return (bool(label) and value == value.strip()
+            and label not in {"unknown", "unspecified", "none", "na", "n/a", "notapplicable"})
+
+
+def clock_point(load_case):
+    origin, time = load_case.get("time_origin"), load_case.get("time_s")
+    if "time_alignment" not in load_case:
+        return origin, time, 0
+    alignment = load_case["time_alignment"]
+    if (not isinstance(alignment, dict) or alignment.keys() != {"origin", "origin_time_s", "source"}
+            or not physical_origin(alignment["origin"]) or not specified_text(alignment["source"])
+            or not finite(alignment["origin_time_s"])):
+        return None
+    aligned_origin, offset = alignment["origin"], alignment["origin_time_s"]
+    if aligned_origin == origin and offset != 0:
+        return None
+    aligned_time = time - offset
+    return (aligned_origin, aligned_time, offset) if finite(aligned_time) else None
+
+
+def pair_physical_time(actual, reference, issue):
+    times = actual.get("time_s"), reference.get("time_s")
+    origins = actual.get("time_origin"), reference.get("time_origin")
+    valid_times = all(finite(time) for time in times)
+    valid_origins = all(physical_origin(origin) for origin in origins)
+    if not valid_times:
+        issue("load_case.time_s", "missing_or_invalid_time", *times)
+    if not valid_origins:
+        issue("load_case.time_origin", "missing_or_invalid_time_origin", *origins)
+    if not valid_times or not valid_origins:
+        return
+
+    left, right = clock_point(actual), clock_point(reference)
+    if left is None or right is None:
+        issue("load_case.time_alignment", "invalid_time_alignment",
+              actual.get("time_alignment"), reference.get("time_alignment"))
+        return
+    if origins[0] == origins[1]:
+        if left[0] == right[0] and not same_time(left[2], right[2]):
+            issue("load_case.time_alignment", "inconsistent_event_time", left[2], right[2])
+            return
+        left, right = (origins[0], times[0], 0), (origins[1], times[1], 0)
+    if left[0] != right[0]:
+        issue("load_case.time_origin", "scope_mismatch", left[0], right[0])
+    elif not same_time(left[1], right[1]):
+        issue("load_case.time_s", "scope_mismatch", left[1], right[1])
+    else:
+        return dict(origin=left[0], observation_time_s=left[1], reference_time_s=right[1])
+
+
+def pair_field(actual, reference, field, issue, *, timed=False):
     if actual is None or reference is None:
         reason = "missing_scope" if actual is None and reference is None else (
             "missing_observation" if actual is None else "missing_reference")
@@ -121,13 +186,16 @@ def pair_field(actual, reference, field, issue):
     elif field == "load_case.result_step":
         if not all(type(v) is int and v > 0 for v in (actual, reference)):
             issue(field, "invalid_step", actual, reference)
-        elif actual != reference:
+        elif actual != reference and not timed:
+            issue(field, "scope_mismatch", actual, reference)
+    elif timed and field in {"load_case.analysis_type", "load_case.analysis_subtype"}:
+        label = analysis_label(actual)
+        if not label or label != analysis_label(reference):
             issue(field, "scope_mismatch", actual, reference)
     elif field == "load_case.time_s":
         if not all(finite(v) for v in (actual, reference)):
             issue(field, "invalid_time", actual, reference)
-        elif not math.isclose(actual, reference, rel_tol=0,
-                              abs_tol=max(1e-12, 8 * max(math.ulp(actual), math.ulp(reference)))):
+        elif not same_time(actual, reference):
             issue(field, "scope_mismatch", actual, reference)
     elif isinstance(actual, dict) and isinstance(reference, dict):
         if not actual and not reference:
@@ -148,6 +216,7 @@ def pair_field(actual, reference, field, issue):
 def point_comparison(observation, reference):
     """Only evaluate deviations after scope, units, numerical validity and tolerance are known."""
     issues = []
+    time_pairing = None
 
     def issue(field, reason, actual=None, expected=None):
         issues.append(dict(field=field, reason=reason, observation=actual, reference=expected))
@@ -160,10 +229,12 @@ def point_comparison(observation, reference):
         fields = actual.keys() | expected.keys() | set(required)
         if group == "metric":
             fields.discard("unit")
-        if group == "load_case" and (uses_physical_time(actual) or uses_physical_time(expected)):
-            fields.add("time_s")
+        timed = group == "load_case" and (uses_physical_time(actual) or uses_physical_time(expected))
+        if timed:
+            fields.difference_update({"time_s", "time_origin", "time_alignment"})
+            time_pairing = pair_physical_time(actual, expected, issue)
         for field in sorted(fields):
-            pair_field(actual.get(field), expected.get(field), f"{group}.{field}", issue)
+            pair_field(actual.get(field), expected.get(field), f"{group}.{field}", issue, timed=timed)
 
     actual_metric = observation.get("metric") or {}
     reference_metric = reference.get("metric") or {}
@@ -200,6 +271,8 @@ def point_comparison(observation, reference):
 
     result = dict(compliance="indeterminate", within_reference=None, issues=issues,
                   observation=observation, reference=reference, comparison=None)
+    if time_pairing is not None:
+        result["time_pairing"] = time_pairing
     if issues:
         return result
 

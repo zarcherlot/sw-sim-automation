@@ -343,17 +343,19 @@ def collect(config, catalog, sources, history, ledgers):
             tasks[identifier] = task
     require(tasks, "Candidate catalog is empty")
     experiments = defaultdict(list)
-    release = Path(config["source_root"]).resolve() if config.get("source_root") else catalog.parent.parent
+    release = Path(config.get("source_root") or catalog.parent.parent).resolve()
     catalog_digest = sha256(sources[catalog]).hexdigest()
+    unbound_ledgers = []
     for path in ledgers:
         batch = json.loads(sources[path])
         declared_digest = batch.get("source_catalog_sha256")
         declared_root = batch.get("source_root")
-        if declared_digest is None and not declared_root:
+        if declared_digest is not None and (not isinstance(declared_digest, str) or declared_digest.lower() != catalog_digest):
             continue
-        if declared_digest is not None and (not isinstance(declared_digest,str) or declared_digest.lower()!=catalog_digest):
+        if not isinstance(declared_root, str) or not declared_root.strip():
+            unbound_ledgers.append({"path": path.as_posix(), "reason": "missing_release_root"})
             continue
-        if declared_root and (path.parent / declared_root).resolve()!=release:
+        if (path.parent / declared_root).resolve() != release:
             continue
         for case in batch["cases"]:
             require(case["task_id"] in tasks, f"Case absent from the release catalog: {case['task_id']}")
@@ -377,7 +379,7 @@ def collect(config, catalog, sources, history, ledgers):
     overview.sort(key=lambda row: (group[row["status"]], -(row["time"] or 0), row["id"]))
     results.sort(key=lambda row: (-(row["time"] or 0), row["id"]))
     return {"dataset": config["dataset"], "catalog": catalog.as_uri(), "updated": excel_time(datetime.now(timezone.utc)),
-            "overview": overview, "results": results}
+            "overview": overview, "results": results, "unbound_ledgers": unbound_ledgers}
 
 
 @contextmanager
@@ -519,7 +521,8 @@ def refresh(config_path, *, force=False, previews=None):
             except PermissionError as error:
                 raise PermissionError(f"无法替换 Excel，请检查文件是否正被占用：{outfile}") from error
         stamp.write_text(revision, encoding="ascii")
-    return {"status": "updated", "path": outfile.as_posix(), "cases": len(model["overview"]), "result_rows": len(model["results"])}
+    return {"status": "updated", "path": outfile.as_posix(), "cases": len(model["overview"]),
+            "result_rows": len(model["results"]), "unbound_ledgers": model["unbound_ledgers"]}
 
 
 if __name__ == "__main__":

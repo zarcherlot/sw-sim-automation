@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Approved saved drop-test geometry evidence",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "model_sha256", "study", "configuration", "frame", "source", "gravity", "target"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "model_sha256": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
+    "study": {"type": "string", "minLength": 1},
+    "configuration": {"type": "string", "minLength": 1},
+    "frame": {"const": "model_global"},
+    "source": {"type": "string", "minLength": 1, "description": "Source of the independently checked saved selections and plane pose."},
+    "gravity": {"$ref": "#/$defs/direction"},
+    "velocity": {"$ref": "#/$defs/direction", "description": "Required for Velocity at impact. Omit for Drop height."},
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["point_m", "normal"],
+      "properties": {
+        "point_m": {"$ref": "#/$defs/vector"},
+        "normal": {"$ref": "#/$defs/vector", "description": "Unit normal pointing toward the incident body."}
+      }
+    }
+  },
+  "$defs": {
+    "vector": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+    "direction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reference_direction", "reversed"],
+      "properties": {
+        "reference_direction": {"$ref": "#/$defs/vector", "description": "Unit direction of the selected reference before reversal."},
+        "reversed": {"type": "boolean", "description": "Saved direction reversal flag."}
+      }
+    }
+  }
+}

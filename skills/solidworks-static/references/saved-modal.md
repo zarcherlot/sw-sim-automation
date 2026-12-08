@@ -140,7 +140,7 @@ python -X utf8 -B $modalBenchmark $inputDirectory $newOutput pressure-psd projec
 - `probe-advanced` 运行一次明确批准的授权或能力检查。试算记录保留 `RunAnalysis` 返回值、调用前后 CWR 摘要和程序版本。已经取得错误 22 后，网格出口使用 `export-modal-mesh`。
 - `export-modal-mesh` 只在批准零件的副本上划分网格，保存并重开同一份 CWR。对照原生节点和连接表的摘要。材料、约束、选面和读回前后的研究身份都有记录。
 - 求解前核对现场和重开的全局交互、局部接触集、部件覆盖设置和参与体数。通用线弹性移交接受无待转译交互的零件。对多体粘结、接触、耦合、软弹簧或热预载，应选用适配的专项入口并提供证据。旧归档仅在单材料区且网格内单连通的条件下可重放，`contact_scope` 记载证据等级。
-- 选用 CalculiX 的研究需提供批准的 `solver_sha256`。可用 `solver_path` 指定可执行文件，缺省用运行时的 `solver/ccx_static.exe`。只含 `beam` 的求解或验封仅使用 NumPy、SciPy 和批准的原生网格。梁的截面面积和绕轴极惯量均与源 CAD 的单位密度质量属性核对。显式提供的等效极惯量和截面尺寸也要经过核对。独立验封输出的 `observations` 按指标 ID 标记，可直接送入配套仓库的 `compare-metrics`。
+- 选用 CalculiX 的研究需提供批准的 `solver_sha256`。可用 `solver_path` 指定可执行文件，缺省用运行时的 `solver/ccx_static.exe`。只含 `beam` 的求解或验封仅使用 NumPy、SciPy 和批准的原生网格。直梁的方截面轮廓从批准 CAD 或图纸确认。代码用源 CAD 的单位密度质量属性与线网格中线核对面积、等效周长、极惯量和两向弯曲主惯量。将质心惯量张量移到梁轴的正交基后，用两向差值消除共同的轴向长度项。单个方形或近方形圆角管可按卡片启用 `cad_section` 使用实测等效面积和惯量，两向弯曲仍须满足近等惯量门槛。扭转沿用相应方截面的近似公式。其他截面需使用有对应轮廓、主轴、惯量及扭转常数的模型。独立验封输出的 `observations` 按指标 ID 标记，可直接送入配套仓库的 `compare-metrics`。
 
 ## 装配实体频率研究
 

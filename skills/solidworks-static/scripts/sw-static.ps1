@@ -95,6 +95,7 @@ try {
         $sources += Join-Path $native 'SavedShell.cs'
         $sources += Join-Path $native 'SavedThermalShell.cs'
         $sources += Join-Path $native 'SavedDropTest.cs'
+        $sources += Join-Path $native 'DropGeometry.cs'
         $sources += Join-Path $native 'SavedShellBuckling.cs'
         $sources += Join-Path $native 'AdvancedProbe.cs'
         $sources += Join-Path $native 'ModalAssembly.cs'

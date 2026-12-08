@@ -10,7 +10,11 @@
 python -B evaluation/grade.py compare-metrics --verification $verify --verification-sha256 $verifyHash --reference $reference --reference-sha256 $referenceHash --output $newComparison --review-key $reviewKey
 ```
 
-参考包含 `schema_version: 1`、`task_id` 和同指标 ID 的 `metrics`。每个指标登记相同的 `model`、`load_case`、`metric` 及独立 `value`、`source`、`tolerance`。瞬态、冲击或跌落记录须在双方 `load_case.time_s` 写实际物理时刻。物理检查或配对证据不足时，逐项登记 `indeterminate`。绝对温度的相对误差按开尔文分母计算，绝对容差视为温差。其他已知物理量按自身单位转换，新指标可声明相同单位直接配对。返回码 0、3、4、2 分别对应达标、超差、不可判定、输入或证据错误。参考包和比较报告位于封存尝试之外。
+参考包含 `schema_version: 1`、`task_id` 和同指标 ID 的 `metrics`。每个指标登记相同的 `model`、`load_case`、`metric` 及独立 `value`、`source`、`tolerance`。物理检查或配对证据不足时，逐项登记 `indeterminate`。绝对温度的相对误差按开尔文分母计算，绝对容差视为温差。其他已知物理量按自身单位转换，新指标可声明相同单位直接配对。返回码 0、3、4、2 分别对应达标、超差、不可判定、输入或证据错误。参考包和比较报告位于封存尝试之外。
+
+瞬态热、模态时程、冲击、跌落等时域点值须在双方 `load_case` 登记实际样本秒值 `time_s` 和物理零点的稳定标识 `time_origin`。例如 `solver_start` 与 `first_geometric_contact` 是两个事件。`ModalTimeHistory`、`modal_time_history` 等大小写和分隔符变体按同一时域标签处理。双方仍须登记各自正整数 `result_step`，时域允许不同步索引对应同一实际时刻。静力和频域沿用步号配对。
+
+双方以同一物理事件为零点时，直接配对实际秒值。零点不同时，将已核实的事件时刻和来源随已固定摘要的回执或参考包登记在 `load_case.time_alignment`。例如本地时钟以求解起点为零，已核实几何首碰发生于该时钟的 0.005 s，可登记 `{"origin":"first_geometric_contact","origin_time_s":0.005,"source":"实际首碰量测及其出处"}`。评分从本地 `time_s` 减去 `origin_time_s`，再按共同事件及换算后的实时时刻配对。`time_pairing` 记录实际用于比较的零点及两侧秒值。事件时刻须来自该工况的核验证据。
 
 AgentFEM 与 GeoPINONet 解析器用于各自的发布格式。前者按边连通性和批准平面核对支承与载荷；后者按 CAD 摘要、发布源标识、工况与实际面法向配对 CSV。GeoPINONet 同工况验收还需要已固定摘要的原始求解条件、离散覆盖与容差出处。
 

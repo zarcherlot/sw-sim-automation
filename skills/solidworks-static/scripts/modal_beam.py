@@ -48,7 +48,8 @@ def beam_matrices(length, young, shear, density, area, inertia, torsion):
     return stiffness, mass
 
 
-def cad_section_inertias(bodies, points, rows, area, inertia, relative_tolerance):
+def cad_section_inertias(bodies, points, rows, area, cad_area, inertia, perimeter, *,
+                         inertia_tolerance, perimeter_tolerance):
     starts = np.array([points[row[1]] for row in rows])
     ends = np.array([points[row[2]] for row in rows])
     vectors = ends - starts
@@ -57,7 +58,7 @@ def cad_section_inertias(bodies, points, rows, area, inertia, relative_tolerance
     result = []
     for body in bodies:
         measured = np.asarray(body.get("unit_density_mass_properties"), dtype=float)
-        require(measured.shape == (12,) and np.isfinite(measured).all() and measured[3] > 0,
+        require(measured.shape == (12,) and np.isfinite(measured).all() and measured[3] > 0 and measured[4] > 0,
                 "Re-export CAD mass properties for every solid beam body.")
         delta = measured[:3] - starts
         along = np.einsum("ij,ij->i", delta, directions)
@@ -68,13 +69,25 @@ def cad_section_inertias(bodies, points, rows, area, inertia, relative_tolerance
                 "The CAD beam centroid needs a unique straight neutral axis in the mesh.")
         xx, yy, zz, xy, zx, yz = measured[6:]
         tensor = np.array([[xx, xy, zx], [xy, yy, yz], [zx, yz, zz]])
-        axis = axes[0]
-        # The polar area moment is the sum of the two transverse area moments.
-        # Using the axial mass moment avoids the length-squared contribution in transverse moments.
-        measured_inertia = float(axis @ tensor @ axis) / (2 * measured[3] / area)
-        require(math.isclose(inertia, measured_inertia, rel_tol=relative_tolerance),
+        axis, transverse_y, transverse_z = beam_basis(axes[0])
+        length = measured[3] / area
+        polar = float(axis @ tensor @ axis) / length
+        require(math.isclose(2 * inertia, polar, rel_tol=inertia_tolerance),
                 "CAD polar inertia disagrees with the specified square section.")
-        result.append(measured_inertia)
+        # The common longitudinal contribution cancels in the transverse eigenvalue gap.
+        # Recover both section moments from that gap and their sum, the polar moment.
+        transverse = np.stack([transverse_y, transverse_z])
+        block = transverse @ tensor @ transverse.T
+        gap = math.hypot(block[0, 0] - block[1, 1], 2 * block[0, 1]) / length
+        principal = ((polar - gap) / 2, (polar + gap) / 2)
+        require(gap <= .025 * polar and all(math.isclose(inertia, value, rel_tol=inertia_tolerance)
+                                            for value in principal),
+                "CAD principal bending inertias disagree with the specified square section.")
+        lateral_area = measured[4] - 2 * cad_area
+        equivalent_perimeter = lateral_area / (measured[3] / cad_area)
+        require(math.isclose(perimeter, equivalent_perimeter, rel_tol=perimeter_tolerance),
+                "CAD lateral surface area disagrees with the specified square section perimeter.")
+        result.append(polar / 2)
     return result
 
 
@@ -106,6 +119,7 @@ def native_line_data(native, config):
     area = width**2 - bore**2
     inertia = (width**4 - bore**4) / 12
     torsion = .1406*width**4 if bore == 0 else (width-bore)/2*((width+bore)/2)**3
+    perimeter = 4 * (width + bore)
     # Solid CAD volume checks that line connectivity and the published section describe the same bodies.
     cad_area = math.fsum(item["volume_m3"] for item in definition["solid_geometry"]) / math.fsum(lengths)
     area_tolerance = config.get("cad_area_tolerance", .025)
@@ -114,8 +128,9 @@ def native_line_data(native, config):
             f"Beam nominal section area {area:.9g} disagrees with CAD volume/length {cad_area:.9g}.")
     use_measured = config.get("cad_section", False)
     require(type(use_measured) is bool, "cad_section must be Boolean.")
-    cad_inertias = cad_section_inertias(definition["solid_geometry"], points, rows, area, inertia,
-                                       .18 if use_measured else .025)
+    cad_inertias = cad_section_inertias(definition["solid_geometry"], points, rows, area, cad_area, inertia,
+                                       perimeter, inertia_tolerance=.18 if use_measured else .025,
+                                       perimeter_tolerance=area_tolerance)
     if use_measured:
         require(len(cad_inertias) == 1, "Measured section override expects one prismatic CAD body.")
         area, inertia = cad_area, cad_inertias[0] * cad_area / area
@@ -192,6 +207,13 @@ def fixed_degrees(definition, points, rows, config):
     return degrees
 
 
+def beam_basis(tangent):
+    helper = np.eye(3)[np.argmin(np.abs(tangent))]
+    normal = np.cross(tangent, helper)
+    normal /= np.linalg.norm(normal)
+    return np.stack([tangent, np.cross(normal, tangent), normal])
+
+
 def assemble(points, rows, constants, *, element_matrices=beam_matrices):
     numbers = {key: index for index, key in enumerate(points)}
     indices, columns, stiffness, mass = [], [], [], []
@@ -199,11 +221,7 @@ def assemble(points, rows, constants, *, element_matrices=beam_matrices):
         a, b = row[1:3]
         direction = points[b] - points[a]
         length = np.linalg.norm(direction)
-        tangent = direction / length
-        helper = np.eye(3)[np.argmin(np.abs(tangent))]
-        normal = np.cross(tangent, helper)
-        normal /= np.linalg.norm(normal)
-        basis = np.stack([tangent, np.cross(normal, tangent), normal])
+        basis = beam_basis(direction / length)
         transform = np.kron(np.eye(4), basis)
         k, m = element_matrices(length, *constants)
         degrees = [numbers[i]*6+j for i in (a,b) for j in range(6)]

@@ -12,6 +12,7 @@ from unittest.mock import patch
 try:
     import numpy as np
     import scipy
+    from scipy.special import ellipe
 except ImportError:
     raise unittest.SkipTest("Plane-frame modal regressions require NumPy and SciPy.")
 
@@ -24,6 +25,8 @@ from modal_ccx import digest, read, write
 AXES = ((1, 0), (0, 1), (-1, 0), (0, -1))
 Z = 0.2
 WIDTH = 0.02
+AREA = WIDTH**2
+SECTION_INERTIA = WIDTH**4/12
 E = 2e11
 DENSITY = 8000.0
 REFERENCE_TYPE = "swsRestraintTypeReferenceGeometry"
@@ -77,13 +80,13 @@ def make_native(folder, segments, config):
                                         "translation": [0, 0, 0], "rotation": [0, 0, 0]}})
     material = {"model_type": 0, "properties_SI": {key: {"value": value, "temperature_curve": False}
                 for key, value in (("EX", E), ("NUXY", 0.3), ("DENS", DENSITY))}}
-    inertia = WIDTH**4/12
-    transverse = inertia + WIDTH**2/12
+    transverse = SECTION_INERTIA + AREA/12
     solids = []
     for x, y in AXES:
-        props = [.5*x,.5*y,Z,WIDTH**2,0.,WIDTH**2,
-                 2*inertia if x else transverse,2*inertia if y else transverse,transverse,0.,0.,0.]
-        solids.append({"volume_m3":WIDTH**2,"unit_density_mass_properties":props})
+        props = [.5*x, .5*y, Z, AREA, 4*WIDTH + 2*AREA, AREA,
+                 2*SECTION_INERTIA if x else transverse, 2*SECTION_INERTIA if y else transverse,
+                 transverse, 0., 0., 0.]
+        solids.append({"volume_m3": AREA, "unit_density_mass_properties": props})
     write(folder/"definition.json", {"mesh_type": 4, "solid_geometry": solids,
                                     "materials": [{"BeamType": 0, "BeamEnd1ConnectionType": 0, "BeamEnd2ConnectionType": 0,
                                                    "material": material}], "boundaries": fixtures})
@@ -103,6 +106,90 @@ class PlaneBeamModesTests(unittest.TestCase):
             write(definition_file, definition)
             with self.assertRaisesRegex(ValueError, "polar inertia"):
                 native_line_data(native, config)
+
+    def test_equal_area_and_polar_inertia_ellipse_has_wrong_bending_inertias(self):
+        with TemporaryDirectory() as folder:
+            native = Path(folder)
+            config = settings()
+            make_native(native, 2, config)
+            definition_file = native/"definition.json"
+            definition = read(definition_file)
+            product = AREA/math.pi
+            sum_squares = 8*SECTION_INERTIA/AREA
+            a = (math.sqrt(sum_squares + 2*product) + math.sqrt(sum_squares - 2*product))/2
+            b = product/a
+            iy, iz = AREA*b*b/4, AREA*a*a/4
+            self.assertAlmostEqual(math.pi*a*b, AREA, places=15)
+            self.assertAlmostEqual(iy + iz, 2*SECTION_INERTIA, places=15)
+            self.assertAlmostEqual(iy*1e12, 9375.57, places=2)
+            self.assertAlmostEqual(iz*1e12, 17291.10, places=2)
+
+            for angle in (0, math.pi/4):
+                with self.subTest(angle=angle):
+                    # At 45 degrees the transverse diagonal entries agree, while the products split the principal values.
+                    cosine, sine = math.cos(angle), math.sin(angle)
+                    yy = AREA/12 + cosine**2*iy + sine**2*iz
+                    zz = AREA/12 + sine**2*iy + cosine**2*iz
+                    yz = cosine*sine*(iy-iz)
+                    perimeter = 4*a*ellipe(1 - (b/a)**2)
+                    definition["solid_geometry"][0]["unit_density_mass_properties"] = [
+                        .5, 0, Z, AREA, perimeter + 2*AREA, AREA, iy+iz, yy, zz, 0, 0, yz]
+                    definition_file.unlink()
+                    write(definition_file, definition)
+                    with self.assertRaisesRegex(ValueError, "principal bending inertias"):
+                        native_line_data(native, config)
+
+    def test_equal_principal_inertias_do_not_validate_a_circular_section(self):
+        with TemporaryDirectory() as folder:
+            native = Path(folder)
+            config = settings()
+            make_native(native, 2, config)
+            definition_file = native/"definition.json"
+            definition = read(definition_file)
+            sum_squares = 4*SECTION_INERTIA/AREA
+            outer = math.sqrt((sum_squares + AREA/math.pi)/2)
+            inner = math.sqrt((sum_squares - AREA/math.pi)/2)
+            # This annulus matches the square's area and both bending moments.
+            definition["solid_geometry"][0]["unit_density_mass_properties"][4] = 2*math.pi*(outer + inner) + 2*AREA
+            definition_file.unlink()
+            write(definition_file, definition)
+            with self.assertRaisesRegex(ValueError, "square section perimeter"):
+                native_line_data(native, config)
+
+    def test_rotated_square_members_keep_the_section_constants(self):
+        with TemporaryDirectory() as folder:
+            native = Path(folder)
+            config = settings()
+            make_native(native, 4, config)
+            *_, constants, _ = native_line_data(native, config)
+            rotation = np.array([[.6, -.8, 0], [.48, .36, -.8], [.64, .48, .6]])
+            translation = np.array([.3, -.7, 1.4])
+            mesh = native/"mesh-reopened/nodes.csv"
+            with mesh.open(newline="", encoding="utf-8") as stream:
+                header, *nodes = csv.reader(stream)
+            with mesh.open("w", newline="", encoding="utf-8") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(header)
+                for node, *coordinates in nodes:
+                    writer.writerow([node, *(rotation @ np.asarray(coordinates, dtype=float) + translation)])
+            receipt_file = native/"modal-run.json"
+            receipt = read(receipt_file)
+            receipt["reopened"]["nodes_sha256"] = digest(mesh)
+            receipt_file.unlink()
+            write(receipt_file, receipt)
+
+            definition_file = native/"definition.json"
+            definition = read(definition_file)
+            for body in definition["solid_geometry"]:
+                properties = body["unit_density_mass_properties"]
+                xx, yy, zz, xy, zx, yz = properties[6:]
+                tensor = rotation @ np.array([[xx, xy, zx], [xy, yy, yz], [zx, yz, zz]]) @ rotation.T
+                properties[:3] = (rotation @ properties[:3] + translation).tolist()
+                properties[6:] = [*tensor.diagonal(), tensor[0, 1], tensor[2, 0], tensor[1, 2]]
+            definition_file.unlink()
+            write(definition_file, definition)
+            *_, rotated_constants, _ = native_line_data(native, config)
+            np.testing.assert_allclose(rotated_constants, constants, rtol=1e-12)
 
     def test_benchmark_keeps_full_order_and_cross_mesh_subspaces(self):
         config = settings()
