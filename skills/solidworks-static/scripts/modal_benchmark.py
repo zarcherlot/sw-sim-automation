@@ -114,21 +114,37 @@ def request_data(card, inputs, study, scale):
     return payload
 
 
-def solve_level(series, calculation, engine):
+def calculation_engine(study):
+    engine = study["calculation"].get("engine", "ccx")
+    require(engine in ("beam", "ccx"), f"Unknown independent modal engine {engine!r}.")
+    return engine
+
+
+def approved_solver(card, inputs):
+    entry = card.get("solver_path")
+    solver = (inputs / entry).resolve() if entry else CCX
+    require(solver.is_file(), f"CalculiX is missing at {solver}. Supply solver_path and its approved SHA-256.")
+    require(digest(solver)==card.get("solver_sha256","").lower(),"Pinned CalculiX executable differs.")
+    return solver
+
+
+def solve_level(series, calculation, engine, solver=None):
     native, output=series/"native", series/engine
     if engine=="beam":
         solve_beam(native,output,calculation)
     else:
-        solve(native,output,calculation,CCX)
+        solve(native,output,calculation,solver if solver is not None else CCX)
     modes,signatures=mode_evidence(output,engine)
     write(series/"mode-evidence.json",{"modes":modes,"signatures":signatures})
 
 
 def compute(inputs, attempt, scales, selected):
     card=read(inputs/"task.json")
-    require(digest(CCX)==card["solver_sha256"],"Pinned CalculiX executable differs.")
-    study_ids={s.get("id",s["name"]) for s in card["studies"]}
-    require(set(selected)<=study_ids,"Requested modal study is not approved.")
+    studies = {s.get("id", s["name"]): s for s in card["studies"]}
+    require(len(studies)==len(card["studies"]) and set(selected)<=studies.keys(),
+            "Requested modal study is not uniquely approved.")
+    chosen = [studies[sid] for sid in selected] if selected else list(studies.values())
+    solver = approved_solver(card, inputs) if any(calculation_engine(study)=="ccx" for study in chosen) else None
     attempt.mkdir(parents=True,exist_ok=True)
     journal=attempt/"runs.json"
     runs=read(journal) if journal.exists() else []
@@ -151,7 +167,7 @@ def compute(inputs, attempt, scales, selected):
                 series.mkdir()
                 request=series/"request.json"
                 write(request,request_data(card,inputs,study,scale))
-                engine=study["calculation"].get("engine","ccx")
+                engine=calculation_engine(study)
                 try:
                     native_mesh(request,series/"native",series/"native-command.json")
                 except (ValueError, subprocess.SubprocessError) as exc:
@@ -159,7 +175,7 @@ def compute(inputs, attempt, scales, selected):
                     break
                 record={"study_id":sid,"scale":scale,"engine":engine,
                         "series":series.relative_to(attempt).as_posix()}
-                pending.append((record,pool.submit(solve_level,series,study["calculation"],engine)))
+                pending.append((record,pool.submit(solve_level,series,study["calculation"],engine,solver)))
             if errors:
                 break
         for record,future in pending:
@@ -174,6 +190,9 @@ def compute(inputs, attempt, scales, selected):
 
 
 def measured(card, runs, attempt):
+    keys = [target["key"] for target in card["metrics"]]
+    require(keys and all(isinstance(key,str) and key.strip() for key in keys) and len(set(keys))==len(keys),
+            "Declare unique nonempty modal metric IDs.")
     calculations = {study.get("id", study["name"]): study["calculation"] for study in card["studies"]}
     all_runs={}
     for row in runs:
@@ -200,11 +219,13 @@ def measured(card, runs, attempt):
     for target in card["metrics"]:
         series=[]
         sid=target["study_id"]
+        mode_ids=target["modes"]
+        require(mode_ids and len(set(mode_ids)) == len(mode_ids),
+                f"{target['key']} requires one or more unique full-spectrum mode numbers.")
         xy_shapes = []
         for (ident,scale),data in sorted(all_runs.items(),key=lambda row:-row[0][1]):
             if sid!=ident:
                 continue
-            mode_ids=target["modes"]
             freqs=[]
             vectors=[]
             for i in mode_ids:
@@ -256,10 +277,57 @@ def seal(inputs, attempt):
     files=[as_ref(f,attempt) for f in sorted(attempt.rglob("*")) if f.is_file()]
     output=attempt/"case-result.json"
     require(not output.exists(),"Result is already sealed.")
+    identity = {key:card[key] for key in ("design_revision","run_id") if key in card}
+    require(len(identity) in (0,2) and all(isinstance(value,str) and value for value in identity.values()),
+            "Approve both design_revision and run_id when using multi-case evaluation.")
     write(output,{"schema_version":1,"task_id":card["task_id"],"status":"sealed","input_manifest_sha256":digest(manifest),
                   "input_files":read(manifest)["files"],"native_runs":runs,"artifacts":files,"measurements":metrics,
-                  "method":card["solver_method"]})
+                  "method":card["solver_method"],**identity})
     print(json.dumps({"case_result":output.as_posix(),"sha256":digest(output)}))
+
+
+def scope_fields(value):
+    if isinstance(value, dict):
+        return {key: scope_fields(item) for key,item in value.items() if item is not None}
+    if isinstance(value, list):
+        return [scope_fields(item) for item in value]
+    return value
+
+
+def verified_observations(card, metrics, definitions, physical_checks_passed):
+    observations = {}
+    for row in metrics:
+        definition = definitions[row["study_id"]]
+        representation = {0:"solid",1:"shell",2:"shell",3:"mixed",4:"beam"}[definition["mesh_type"]]
+        boundaries = [b for b in definition["boundaries"] if b["State"] == 0]
+        physical_boundaries = [
+            {"name": b["Name"], "parameters": b["parameters"],
+             "reference": b.get("reference"), "entities": [s.get("geometry") for s in b["selected"]]}
+            for b in boundaries
+        ]
+        ids = row["levels"][-1]["modes"]
+        scoped = bool(definition["materials"]) and all(
+            isinstance(b["parameters"],dict) and b["selected"] and all(s.get("geometry") for s in b["selected"])
+            for b in boundaries)
+        physical = physical_checks_passed and scoped and row["mesh_gate"] and (
+            row["translation_constraint_gate"] and row.get("xy_subspace_gate",True))
+        observations[row["key"]] = {
+            "model": {"sha256": card["model_sha256"], "configuration": definition["configuration"],
+                      "study": definition["study"], "representation": representation},
+            "load_case": {"analysis_type": "linear_modal", "result_step": 1,
+                          "material": scope_fields(definition["materials"]), "restraints": scope_fields(physical_boundaries),
+                          "loads": [], "connections": scope_fields(definition.get("contact"))},
+            "metric": {"quantity":"frequency","component":"mode_frequency",
+                       "aggregation":"mode" if len(ids)==1 else "arithmetic_mean","sampling":"eigensystem",
+                       "frame":"model_global","region":"whole_model","surface":"not_applicable","value_mode":"magnitude",
+                       "unit":"Hz","mode_numbers":ids,
+                       "mode_family":"xy" if "xy_orders" in row["levels"][-1] else "full_spectrum"},
+            "value":row["value"],
+            "numerically_valid":physical,
+            "checks":dict.fromkeys(("G0.metric_and_conditions_defined","G1.study_readback_matches",
+                                   "G2.mesh_and_solve_ok","G2.reopened_value_matches"),"pass") if physical else {},
+        }
+    return observations
 
 
 def verify(inputs, attempt, reported, thread, output):
@@ -267,29 +335,55 @@ def verify(inputs, attempt, reported, thread, output):
     result=attempt/"case-result.json"
     manifest=inputs/"input-manifest.json"
     sealed=read(result)
-    require(digest(result)==reported and sealed["task_id"]==card["task_id"] and digest(manifest)==sealed["input_manifest_sha256"],
-            "Seal or case identity differs.")
+    require(digest(result)==reported and sealed["status"]=="sealed" and sealed["task_id"]==card["task_id"]
+            and digest(manifest)==sealed["input_manifest_sha256"],"Seal or case identity differs.")
+    identity = {key:sealed[key] for key in ("design_revision","run_id") if key in sealed}
+    require(identity=={key:card[key] for key in ("design_revision","run_id") if key in card},
+            "Sealed modal run identity differs from the approved task.")
+    approved_inputs=set()
     for entry in read(manifest)["files"]:
         path=pinned(entry,inputs)
         require(path.stat().st_size==entry["bytes"],"Approved input length differs.")
-    require(digest(CCX)==card["solver_sha256"],"Pinned CalculiX executable differs.")
-    for entry in sealed["artifacts"]:
-        pinned(entry,attempt)
+        approved_inputs.add(path)
+    require({(inputs/"task.json").resolve(),(inputs/card["model"]).resolve()} <= approved_inputs,
+            "The modal input manifest must approve the task card and source CAD.")
+    selected_ids={run["study_id"] for run in sealed["native_runs"]}
+    if any(calculation_engine(study)=="ccx" for study in card["studies"]
+           if study.get("id",study["name"]) in selected_ids):
+        approved_solver(card,inputs)
+    artifacts = {pinned(entry,attempt) for entry in sealed["artifacts"]}
+    require(not output.resolve().is_relative_to(attempt.resolve()), "Place the independent receipt outside the sealed attempt.")
+    definitions={}
     for run in sealed["native_runs"]:
         approved=[s for s in card["studies"] if s.get("id",s["name"])==run["study_id"]]
         require(len(approved)==1,"Unknown or ambiguous study.")
         study=approved[0]
         loc=(attempt/run["series"]).resolve()
         require(loc.is_relative_to(attempt),"Unapproved modal output path.")
-        engine=study["calculation"].get("engine","ccx")
+        engine=calculation_engine(study)
         require(run["engine"]==engine,"Independent solver differs from the approved mode.")
         native,calc=loc/"native",loc/engine
+        required_files = [native/"request.json",native/"modal-run.json",native/"definition.json",native/"mesh.json",
+                          calc/"spectrum.json",loc/"mode-evidence.json"]
+        required_files.extend(native/folder/name for folder in ("mesh-live","mesh-reopened")
+                              for name in ("nodes.csv","elements.csv"))
+        if engine=="ccx":
+            required_files.extend(calc/name for name in ("modal.inp","modal.frd","modal.dat","transfer.json","ccx.stdout"))
+        elif "shape_points_m" in study["calculation"]:
+            required_files.append(calc/"xy-shapes.json")
+        require(set(required_files)<=artifacts,"The independent check found unsealed modal evidence.")
         request=read(native/"request.json")
         require(request==request_data(card,inputs,study,run["scale"]),"Native request differs from the approved study.")
         summary=read(native/"modal-run.json")
         require(summary["study"]==request["study"] and summary["configuration"]==request["configuration"] and
                 summary["source_sha256"]==request["model_sha256"] and summary["mesh_scale"]==request["mesh_scale"] and
                 summary["native_solver_invoked"] is False,"Native mesh provenance differs.")
+        definition=read(native/"definition.json")
+        require(definition["configuration"]==request["configuration"] and definition["study"]==request["study"],
+                "Native modal definition belongs to another study.")
+        earlier=definitions.get(run["study_id"])
+        if earlier is None or run["scale"] < earlier[0]:
+            definitions[run["study_id"]]=(run["scale"],definition)
         reopen=summary["reopened"]
         for name in ("nodes","elements"):
             hashes=[digest(native/directory/(name+".csv")) for directory in ("mesh-live","mesh-reopened")]
@@ -342,12 +436,15 @@ def verify(inputs, attempt, reported, thread, output):
     subspace_gates = [row["xy_subspace_gate"] for row in metrics if "xy_subspace_gate" in row]
     if subspace_gates:
         checks["modal_xy_subspaces"] = all(subspace_gates)
+    physical_checks_passed=all(checks.values())
+    observations=verified_observations(card,metrics,{key:value[1] for key,value in definitions.items()},physical_checks_passed)
     output.parent.mkdir(parents=True,exist_ok=True)
     write(output,{"schema_version":1,"task_id":card["task_id"],"case_thread_id":thread,"inputs_verified":True,
                   "native_reopen_verified":True,"native_result_scope":"mesh only","method":sealed["method"],
-                  "physical_checks_passed":all(checks.values()),"checks":checks,"case_result":result.as_posix(),
-                  "case_result_sha256":reported,"verified_utc":datetime.now(timezone.utc).isoformat(),
-                  "studies":studies,"metrics":metrics})
+                  "physical_checks_passed":physical_checks_passed,"checks":checks,"case_result":result.as_posix(),
+                  "case_result_sha256":reported,"input_manifest_sha256":digest(manifest),
+                  "approved_model_sha256":card["model_sha256"],"verified_utc":datetime.now(timezone.utc).isoformat(),
+                  "studies":studies,"metrics":metrics,"observations":observations,**identity})
     print(json.dumps({"verification":output.as_posix(),"sha256":digest(output),"checks":checks}))
 
 

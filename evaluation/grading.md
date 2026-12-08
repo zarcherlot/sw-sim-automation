@@ -10,9 +10,26 @@
 python -B evaluation/grade.py compare-metrics --verification $verify --verification-sha256 $verifyHash --reference $reference --reference-sha256 $referenceHash --output $newComparison --review-key $reviewKey
 ```
 
-参考包含 `schema_version: 1`、`task_id` 和同指标 ID 的 `metrics`。每个指标登记相同的 `model`、`load_case`、`metric` 及独立 `value`、`source`、`tolerance`。物理检查或配对证据不足时，逐项登记 `indeterminate`。绝对温度的相对误差按开尔文分母计算，绝对容差视为温差。其他已知物理量按自身单位转换，新指标可声明相同单位直接配对。返回码 0、3、4、2 分别对应达标、超差、不可判定、输入或证据错误。参考包和比较报告位于封存尝试之外。
+参考包含 `schema_version: 1`、`task_id` 和同指标 ID 的 `metrics`。每个指标登记相同的 `model`、`load_case`、`metric` 及独立 `value`、`source`、`tolerance`。瞬态、冲击或跌落记录须在双方 `load_case.time_s` 写实际物理时刻。物理检查或配对证据不足时，逐项登记 `indeterminate`。绝对温度的相对误差按开尔文分母计算，绝对容差视为温差。其他已知物理量按自身单位转换，新指标可声明相同单位直接配对。返回码 0、3、4、2 分别对应达标、超差、不可判定、输入或证据错误。参考包和比较报告位于封存尝试之外。
 
 AgentFEM 与 GeoPINONet 解析器用于各自的发布格式。前者按边连通性和批准平面核对支承与载荷；后者按 CAD 摘要、发布源标识、工况与实际面法向配对 CSV。GeoPINONet 同工况验收还需要已固定摘要的原始求解条件、离散覆盖与容差出处。
+
+## 多工况裁决
+
+`evaluate` 接收分别固定 SHA-256 的评价集合、合同与运行清单。PowerShell 入口使用同一评测实现。
+
+~~~powershell
+python -B evaluation/grade.py evaluate --evaluation-set $set --evaluation-set-sha256 $setHash --contract $contract --contract-sha256 $contractHash --runs $runs --runs-sha256 $runsHash --output $newVerdict
+pwsh -NoProfile -File $native -Action evaluate -InputFile $set -ExpectedSha256 $setHash -ContractFile $contract -ContractSha256 $contractHash -InputsFile $runs -InputsSha256 $runsHash -OutputFile $newVerdict
+~~~
+
+- 评价集合按 `evaluation-set.schema.json` 提供 `kind: evaluation_set`、`schema_version: 1`、同一 `contract_id` 和 `design_revision`，以及 `case_runs`。每项写 `case_id`、`primary_run_id` 和 `supporting_run_ids`。
+- 合同包含相同的版本和身份，另有 `case_models`（工况 ID 到批准模型 SHA-256）和 `criteria`（版本化判据数组）。每条判据按约定包含指标口径、取样、限值及依据、`decision_basis` 与 `required_checks`。默认以判据 ID 查找观察值，可用 `observation_id` 指定。位移的有向投影写 `quantity: displacement`、`component: projection`、`direction`、`value_mode` 以及 `aggregation`。同样可声明明确的 X、Y 或 Z 分量。历史的 `UY/max_downward` 仍按向下幅值处理。
+- 版本 1 运行清单的 `runs` 按运行 ID 索引。可引用独立 `verification`，或提供 `case`、`seal` 和绝对 `run_directory` 重放支持的实体与壳静力封存件。文件引用同时提供绝对 `path` 和 `sha256`。独立回执和其封存件携带相同的 `task_id`、`design_revision`、`run_id`。静力重放以批准用例的 `evaluation_identity` 记录 `case_id`、`design_revision` 和 `run_id`，并用 `observation_id` 命名结果。
+- 回执的每个观察值可用 `checks` 按检查 ID 标记 `pass`、`fail` 或 `unknown`。支持运行需与主运行的模型、物理工况和指标绑定一致。区间由主运行的独立回执提供 `band.lower`、`band.upper`、`band.method` 和 `band.evidence_run_ids`，且包含名义值及其运行 ID。单次点值或相邻网格差不会自动生成区间。
+- `planning` 可记录任务意图 `intent`、`design_allowed`、`remaining_solves`、`minimum_additional_solves`、`dominant_uncertainty` 和 `stalled`。汇总器从这些已登记的状态给出后续动作和预算状态。合格界限等号计入允许范围，任何可信超限都保留，其他工况的待判状态仍逐项可见。
+
+输出 `task_verdict`。返回码 0 表示全部已达标或已完成表征，3 表示有可信超限，4 表示仍待判，2 表示评价包或执行错误。[多工况契约](../skills/solidworks-static/native/contracts/evaluation-set.schema.json) · [单项判据契约](../skills/solidworks-static/native/contracts/gate-contract.schema.json)
 
 ## 验封后配对独立参考
 

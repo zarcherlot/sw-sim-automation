@@ -180,6 +180,19 @@ class BeamGravity(unittest.TestCase):
             moment = scale * (start_area * length**2 / 2 + gradient * length**3 / 3)
             self.assertAlmostEqual(reading["root_bending_moment_Nmm"], moment, places=7)
 
+    def test_sparse_end_stations_require_an_explicit_extension(self):
+        from beam_gravity import predict
+
+        props = {"area_mm2":12.0,"centroidal_inertia_tensor_mm4":[[25,0,0],[0,9,0],[0,0,16]]}
+        data = {"sha256":"fixture","length_unit":"mm","axis":"X","solid_count":1,
+                "sections":[{"station_mm":x,"solid_material_sections":[props]} for x in (10,95)]}
+        args = (data,0,100,200000,7850,[0,0,-9.80665])
+        for allowance in ((0,0),(10,4.9)):
+            with self.subTest(allowance=allowance), self.assertRaisesRegex(ValueError,"do not cover"):
+                predict(*args,end_extension_mm=allowance)
+        reading = predict(*args,end_extension_mm=(10,5))
+        self.assertGreater(reading["quadrature_256"]["deflection_along_gravity_mm"],0)
+
     def test_uniform_midsurface_weight_and_flexure(self):
         from beam_gravity import predict
         sections = []

@@ -21,22 +21,55 @@ from OCP.GProp import GProp_GProps
 from OCP.gp import gp_Dir, gp_Pln, gp_Pnt
 from OCP.IFSelect import IFSelect_RetDone
 from OCP.STEPControl import STEPControl_Reader
-from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_SHELL, TopAbs_SOLID, TopAbs_VERTEX
-from OCP.TopExp import TopExp
-from OCP.TopTools import TopTools_IndexedMapOfShape
+from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_FORWARD, TopAbs_SHELL, TopAbs_SOLID, TopAbs_VERTEX
+from OCP.TopExp import TopExp_Explorer
 from OCP.TopoDS import TopoDS
 
 
+as_edge = getattr(TopoDS, "Edge_s", None) or TopoDS.Edge
+as_face = getattr(TopoDS, "Face_s", None) or TopoDS.Face
+as_vertex = getattr(TopoDS, "Vertex_s", None) or TopoDS.Vertex
+
+
+class ShapeIndex:
+    def __init__(self, shapes=()):
+        self.shapes = []
+        self.groups = {}
+        for shape in shapes:
+            self.add(shape)
+
+    def find(self, shape):
+        key = hash(shape.Oriented(TopAbs_FORWARD))
+        return next((i for i in self.groups.get(key, ()) if self.shapes[i].IsSame(shape)), None)
+
+    def add(self, shape):
+        index = self.find(shape)
+        if index is None:
+            index = len(self.shapes)
+            self.shapes.append(shape)
+            key = hash(shape.Oriented(TopAbs_FORWARD))
+            self.groups.setdefault(key, []).append(index)
+        return index
+
+
+def shape_occurrences(shape, kind):
+    if shape.ShapeType() == kind:
+        yield shape
+        return
+    explorer = TopExp_Explorer(shape, kind)
+    while explorer.More():
+        yield explorer.Current()
+        explorer.Next()
+
+
 def items(shape, kind):
-    mapping = TopTools_IndexedMapOfShape()
-    TopExp.MapShapes_s(shape, kind, mapping)
-    return [mapping.FindKey(i) for i in range(1, mapping.Extent() + 1)]
+    return ShapeIndex(shape_occurrences(shape, kind)).shapes
 
 
 def bounds(shape):
     box = Bnd_Box()
     BRepBndLib.AddOptimal_s(shape, box, False, False)
-    return None if box.IsVoid() else list(box.Get())
+    return None if box.IsVoid() else [*box.CornerMin().Coord(), *box.CornerMax().Coord()]
 
 
 def section_properties_data(properties):
@@ -78,7 +111,7 @@ def intersection(shape, plane, station):
 def section_curves(section, station, deflection):
     curves = []
     for edge in items(section, TopAbs_EDGE):
-        curve = BRepAdaptor_Curve(TopoDS.Edge_s(edge))
+        curve = BRepAdaptor_Curve(as_edge(edge))
         points = GCPnts_QuasiUniformDeflection(curve, deflection)
         if not points.IsDone() or points.NbPoints() < 2:
             raise RuntimeError(f"Unable to sample a section edge at {station:g} mm")
@@ -131,7 +164,10 @@ def read_step(path):
     return reader.OneShape()
 
 
-def measure(path, axis=None, fractions=(), deflection=0.01, stations_mm=(), per_face=False):
+def measure(path, axis=None, fractions=(), deflection=0.01, stations_mm=(), per_face=False, *,
+            geometry_identity=False):
+    with path.open("rb") as stream:
+        file_hash = hashlib.file_digest(stream, "sha256").hexdigest()
     shape = read_step(path)
     box = bounds(shape)
     if box is None:
@@ -139,7 +175,7 @@ def measure(path, axis=None, fractions=(), deflection=0.01, stations_mm=(), per_
     solids = items(shape, TopAbs_SOLID)
     shells = items(shape, TopAbs_SHELL)
     faces = items(shape, TopAbs_FACE)
-    vertices = [BRep_Tool.Pnt_s(TopoDS.Vertex_s(v)).Coord() for v in items(shape, TopAbs_VERTEX)]
+    vertices = [BRep_Tool.Pnt_s(as_vertex(v)).Coord() for v in items(shape, TopAbs_VERTEX)]
     vertex_box = ([min(c) for c in zip(*vertices)] + [max(c) for c in zip(*vertices)]
                   if vertices else None)
     volumes = []
@@ -147,8 +183,6 @@ def measure(path, axis=None, fractions=(), deflection=0.01, stations_mm=(), per_
         properties = GProp_GProps()
         BRepGProp.VolumeProperties_s(solid, properties, 1e-8)
         volumes.append(properties.Mass())
-    with path.open("rb") as stream:
-        file_hash = hashlib.file_digest(stream, "sha256").hexdigest()
     result = {
         "input_name": path.name, "sha256": file_hash, "length_unit": "mm",
         "axis": axis, "bounding_box_mm": box, "vertex_bounding_box_mm": vertex_box,
@@ -157,6 +191,18 @@ def measure(path, axis=None, fractions=(), deflection=0.01, stations_mm=(), per_
         "face_count": len(faces), "solid_volumes_mm3": volumes,
         "section_curve_deflection_mm": deflection, "sections": [],
     }
+    if geometry_identity:
+        skin = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(shape, skin, 1e-8)
+        area = skin.Mass()
+        if not math.isfinite(area) or area <= 0 or any(not math.isfinite(v) or v <= 0 for v in volumes):
+            raise ValueError("Geometry identity needs finite boundary area and positive closed solid volumes")
+        identity = {"schema_version": 1, "cad_sha256": file_hash, "surface_area_mm2": area,
+                    "solid_volume_mm3": math.fsum(volumes)}
+        moments = skin.PrincipalProperties().Moments()
+        if all(math.isfinite(value) and value >= 0 for value in moments):
+            identity["surface_gyration_mm2"] = sorted(value / area for value in moments)
+        result["geometry_identity"] = identity
     if axis:
         i = "XYZ".index(axis)
         sources = faces if per_face else None
@@ -166,6 +212,9 @@ def measure(path, axis=None, fractions=(), deflection=0.01, stations_mm=(), per_
             result["sections"].append({"fraction": fraction, **section})
         for station in stations_mm:
             result["sections"].append(take_section(shape, solids, i, station, box, deflection, sources))
+    with path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != file_hash:
+            raise ValueError("STEP file changed during geometry readback")
     return result
 
 
@@ -182,6 +231,8 @@ def main():
                         help="Maximum requested chord deflection for exported section polylines")
     parser.add_argument("--per-face", action="store_true",
                         help="Also intersect each trimmed face separately and preserve its index")
+    parser.add_argument("--geometry-identity", action="store_true",
+                        help="Record rigid-motion invariant measurements for cross-part regression")
     args = parser.parse_args()
     if (args.fractions or args.stations_mm or args.per_face) and args.axis is None:
         parser.error("Section locations require a verified --axis")
@@ -192,7 +243,8 @@ def main():
         parser.error("Curve deflection must be positive")
     if args.stations_mm and not all(math.isfinite(v) for v in args.stations_mm):
         parser.error("Section coordinates must be finite")
-    data = measure(args.step, args.axis, fractions, args.deflection_mm, args.stations_mm or [], args.per_face)
+    data = measure(args.step, args.axis, fractions, args.deflection_mm, args.stations_mm or [], args.per_face,
+                   geometry_identity=args.geometry_identity)
     with args.output.open("x", encoding="utf-8") as target:
         json.dump(data, target, ensure_ascii=False, allow_nan=False, indent=2)
         target.write("\n")

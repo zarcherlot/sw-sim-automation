@@ -38,7 +38,23 @@ def rectangle():
     y_edge = (y == -7) | (y == -5)
     masks = {"rx_on_x_edges":x_edge,"ry_on_y_edges":y_edge,"uz_perimeter":x_edge|y_edge,
              "ux_uy_rz_full":np.ones(len(x),bool),"pressure_full":np.ones(len(x),bool)}
-    selections = [{"Name":k,"sel":[{"ids":mesh.ids[v].tolist()}]} for k,v in masks.items()]
+    dofs = {"rx_on_x_edges":[False,False,False,True,False,False],
+            "ry_on_y_edges":[False,False,False,False,True,False],
+            "uz_perimeter":[False,False,True,False,False,False],
+            "ux_uy_rz_full":[True,True,False,False,False,True]}
+    selections = []
+    for role, mask in masks.items():
+        selected = {"ids":mesh.ids[mask].tolist()}
+        if role == "pressure_full":
+            selected["geometry"] = {"normal":[0,0,1]}
+            parameters = dict(kind="pressure",pressure_type="swsPressureTypeNormal",unit_code=0,
+                              nonuniform=False,reverse_direction=False,value=3100.0)
+        else:
+            parameters = dict(kind="restraint",restraint_type="swsRestraintTypeReferenceGeometry",
+                              coordinate_type=1,translation_enabled=dofs[role][:3],
+                              rotation_enabled=dofs[role][3:],translation=[0,0,0],rotation=[0,0,0])
+        selections.append({"Name":role,"Type":1 if role=="pressure_full" else 2,"State":0,
+                           "sel":[selected],"parameters":parameters})
     return mesh,selections,{k:k for k in masks},coords[(nx,ny)]
 
 
@@ -49,7 +65,7 @@ class ThickPlateTests(unittest.TestCase):
         cls.plate = {"young_Pa":70e9,"poisson":.22,"density_kg_m3":2700.,"thickness_m":.5,
                      "shear_factor":.8,"pressure_global_z_Pa":-3100.}
         cls.k,cls.mass,cls.f,cls.area,dofs,elastic = plate_operators(cls.mesh,cls.plate)
-        cls.free,_ = restraint_sets(cls.mesh,json.dumps(cls.selections),cls.names,1e-8)
+        cls.free,_ = restraint_sets(cls.mesh,json.dumps(cls.selections),cls.names,1e-8,-3100.0)
         cls.op,_,_ = probe_operator(cls.mesh,cls.probe,dofs,cls.area,elastic,.5)
 
     def test_rectangular_first_navier_frequency_and_force_balance(self):
@@ -93,15 +109,32 @@ class ThickPlateTests(unittest.TestCase):
         data=json.loads(json.dumps(self.selections))
         data[0]["sel"][0]["ids"].pop()
         with self.assertRaisesRegex(ValueError,"rx_on_x_edges"):
-            restraint_sets(self.mesh,json.dumps(data),self.names,1e-8)
+            restraint_sets(self.mesh,json.dumps(data),self.names,1e-8,-3100.0)
 
     def test_saved_boundary_records_select_the_same_dofs(self):
-        rows = [{"Name":entry["Name"], "State":0, "selected":[{"nodes":entry["sel"][0]["ids"]}]}
-                for entry in self.selections]
+        rows = []
+        for entry in self.selections:
+            row = {key:value for key,value in entry.items() if key!="sel"}
+            picked = entry["sel"][0]
+            row["selected"] = [dict(picked, nodes=picked["ids"])]
+            row["selected"][0].pop("ids")
+            rows.append(row)
         rows.append({"Name":"suppressed feature","State":1,"selected":[]})
-        free,area = restraint_sets(self.mesh,json.dumps({"boundaries":rows}),self.names,1e-8)
+        free,area = restraint_sets(self.mesh,json.dumps({"boundaries":rows}),self.names,1e-8,-3100.0)
         np.testing.assert_array_equal(free,self.free)
         self.assertEqual(area,8)
+
+    def test_names_and_nodes_cannot_replace_dofs_or_pressure(self):
+        for index, change, message in (
+            (0, {"rotation_enabled":[False,False,False]}, "active degrees"),
+            (-1, {"reverse_direction":True}, "signed Z pressure"),
+            (-1, {"kind":"force"}, "signed Z pressure"),
+        ):
+            with self.subTest(change=change):
+                data=json.loads(json.dumps(self.selections))
+                data[index]["parameters"].update(change)
+                with self.assertRaisesRegex(ValueError,message):
+                    restraint_sets(self.mesh,json.dumps(data),self.names,1e-8,-3100.0)
 
     def test_signed_fibers_radians_degrees_and_ambiguous_mapping(self):
         x,y=self.mesh.xyz[:,:2].T

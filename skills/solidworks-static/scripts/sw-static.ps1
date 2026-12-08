@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('inspect','solve','rerun','rerun-shell','prepare-face-force','read-solid-fields','read-contact-pair','export-solid-mesh','import-step','read-level','verify-nonlinear-block','probe-advanced','inventory-advanced','export-modal-mesh','modal-assembly','shell-gravity','shell-bending','shell-ends','rebuild-prism','plan','check','seal','verify','export-shell-buckling-mesh','reopen-shell-buckling-mesh','read-thermal-shell')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('inspect','solve','rerun','rerun-shell','prepare-face-force','read-solid-fields','read-contact-pair','export-solid-mesh','import-step','read-level','verify-nonlinear-block','probe-advanced','inventory-advanced','export-modal-mesh','modal-assembly','read-assembly-static','shell-gravity','shell-bending','shell-ends','rebuild-prism','plan','check','seal','verify','export-shell-buckling-mesh','reopen-shell-buckling-mesh','read-thermal-shell','read-thermal','read-drop-study','rerun-drop','read-plate-boundaries','evaluate')][string]$Action,
     [Parameter(Mandatory)][string]$InputFile,
     [string]$OutputDirectory,
     [string]$OutputFile,
@@ -8,6 +8,10 @@ param(
     [string]$InspectionFile,
     [string]$InputsFile,
     [string]$ExpectedSha256,
+    [string]$ContractFile,
+    [string]$ContractSha256,
+    [string]$InputsSha256,
+    [string]$EvaluatorFile,
     [string]$RemoteLoadEvidenceFile,
     [string]$RemoteLoadEvidenceSha256,
     [ValidateRange(0,2147483)][int]$NativeWaitSeconds = 0,
@@ -24,8 +28,19 @@ function FullPath([string]$PathValue) {
     $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PathValue)
 }
 $inputPath = (Resolve-Path -LiteralPath $InputFile).ProviderPath
+if ($Action -eq 'evaluate') {
+    if (!$ExpectedSha256 -or !$ContractFile -or !$ContractSha256 -or !$InputsFile -or !$InputsSha256 -or !$OutputFile) {
+        throw 'evaluate requires -ExpectedSha256, -ContractFile, -ContractSha256, -InputsFile, -InputsSha256 and -OutputFile'
+    }
+    if (!$EvaluatorFile) { $EvaluatorFile = Join-Path $PSScriptRoot '../../../evaluation/grade.py' }
+    if (!(Test-Path -LiteralPath $EvaluatorFile -PathType Leaf)) { throw 'Set -EvaluatorFile to evaluation/grade.py in the repository checkout.' }
+    & python -B (FullPath $EvaluatorFile) evaluate --evaluation-set $inputPath --evaluation-set-sha256 $ExpectedSha256 `
+        --contract (FullPath $ContractFile) --contract-sha256 $ContractSha256 --runs (FullPath $InputsFile) `
+        --runs-sha256 $InputsSha256 --output (FullPath $OutputFile)
+    exit $LASTEXITCODE
+}
 $outputPath = '-'
-if ($Action -in 'inspect','solve','rerun','rerun-shell','prepare-face-force','read-solid-fields','read-contact-pair','export-solid-mesh','import-step','read-level','verify-nonlinear-block','probe-advanced','inventory-advanced','export-modal-mesh','modal-assembly','shell-gravity','shell-bending','shell-ends','rebuild-prism','plan','export-shell-buckling-mesh','reopen-shell-buckling-mesh','read-thermal-shell') {
+if ($Action -in 'inspect','solve','rerun','rerun-shell','prepare-face-force','read-solid-fields','read-contact-pair','export-solid-mesh','import-step','read-level','verify-nonlinear-block','probe-advanced','inventory-advanced','export-modal-mesh','modal-assembly','read-assembly-static','shell-gravity','shell-bending','shell-ends','rebuild-prism','plan','export-shell-buckling-mesh','reopen-shell-buckling-mesh','read-thermal-shell','read-thermal','read-drop-study','rerun-drop','read-plate-boundaries') {
     if (!$OutputDirectory) { throw "$Action requires -OutputDirectory" }
     $outputPath = FullPath $OutputDirectory
 } elseif ($Action -eq 'seal') {
@@ -33,7 +48,7 @@ if ($Action -in 'inspect','solve','rerun','rerun-shell','prepare-face-force','re
     $outputPath = FullPath $OutputFile
 }
 if ($outputPath -ne '-' -and (Test-Path -LiteralPath $outputPath)) { throw "Choose a new output path: $outputPath" }
-$online = $Action -in 'inspect','solve','rerun','rerun-shell','prepare-face-force','read-solid-fields','read-contact-pair','export-solid-mesh','import-step','read-level','verify-nonlinear-block','probe-advanced','inventory-advanced','export-modal-mesh','modal-assembly','shell-gravity','shell-bending','shell-ends','rebuild-prism','export-shell-buckling-mesh','reopen-shell-buckling-mesh','read-thermal-shell'
+$online = $Action -in 'inspect','solve','rerun','rerun-shell','prepare-face-force','read-solid-fields','read-contact-pair','export-solid-mesh','import-step','read-level','verify-nonlinear-block','probe-advanced','inventory-advanced','export-modal-mesh','modal-assembly','read-assembly-static','shell-gravity','shell-bending','shell-ends','rebuild-prism','export-shell-buckling-mesh','reopen-shell-buckling-mesh','read-thermal-shell','read-thermal','read-drop-study','rerun-drop','read-plate-boundaries'
 if ($Action -in 'verify','seal' -and !$InputsFile) { throw "$Action requires -InputsFile with the approved inputs" }
 if ($Action -eq 'verify' -and (!$RunDirectory -or !$ExpectedSha256)) { throw 'verify requires -RunDirectory and -ExpectedSha256' }
 if ($Action -eq 'plan' -and !$InspectionFile) { throw 'plan requires -InspectionFile' }
@@ -50,6 +65,7 @@ $remoteEvidenceDigest = if ($RemoteLoadEvidenceSha256) { $RemoteLoadEvidenceSha2
 
 $native = Join-Path (Split-Path $PSScriptRoot) 'native'
 $compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+if (!(Test-Path -LiteralPath $compiler -PathType Leaf)) { throw "The Windows x64 .NET Framework compiler is required: $compiler" }
 $buildParent = if ($online) { Split-Path $outputPath } else { [IO.Path]::GetTempPath() }
 $build = Join-Path $buildParent ('.sw-runtime-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $build -Force | Out-Null
@@ -58,20 +74,27 @@ $references = @('/reference:System.Web.Extensions.dll')
 $sources = @((Join-Path $native 'StudyData.cs'),(Join-Path $native 'ShellBendingData.cs'))
 try {
     if ($online) {
-        $clsid = (Get-ItemProperty 'Registry::HKEY_CLASSES_ROOT\SldWorks.Application\CLSID').'(default)'
-        $server = (Get-ItemProperty "Registry::HKEY_CLASSES_ROOT\CLSID\$clsid\LocalServer32").'(default)'
+        $registration = 'Registry::HKEY_CLASSES_ROOT\SldWorks.Application\CLSID'
+        if (!(Test-Path -LiteralPath $registration)) { throw 'SOLIDWORKS desktop COM registration is required.' }
+        $clsid = (Get-ItemProperty -LiteralPath $registration).'(default)'
+        $serverRegistration = "Registry::HKEY_CLASSES_ROOT\CLSID\$clsid\LocalServer32"
+        if (!(Test-Path -LiteralPath $serverRegistration)) { throw 'The registered SOLIDWORKS desktop executable is unavailable.' }
+        $server = (Get-ItemProperty -LiteralPath $serverRegistration).'(default)'
         $match = [regex]::Match($server, '(?i)^\s*"?([^"]+?\.exe)')
         if (!$match.Success) { throw 'Cannot locate the registered SOLIDWORKS executable.' }
         $api = Join-Path (Split-Path $match.Groups[1].Value) 'api\redist'
         foreach ($assembly in 'sldworks','cosworks','swconst') {
             $name = "SolidWorks.Interop.$assembly.dll"
-            Copy-Item -LiteralPath (Join-Path $api $name) -Destination $build
+            $assemblyPath = Join-Path $api $name
+            if (!(Test-Path -LiteralPath $assemblyPath -PathType Leaf)) { throw "Required SOLIDWORKS COM assembly is unavailable: $assemblyPath" }
+            Copy-Item -LiteralPath $assemblyPath -Destination $build
             $references += '/reference:' + (Join-Path $build $name)
         }
         $sources += Join-Path $native 'StaticRunner.cs'
         $sources += Join-Path $native 'SavedStudy.cs'
         $sources += Join-Path $native 'SavedShell.cs'
         $sources += Join-Path $native 'SavedThermalShell.cs'
+        $sources += Join-Path $native 'SavedDropTest.cs'
         $sources += Join-Path $native 'SavedShellBuckling.cs'
         $sources += Join-Path $native 'AdvancedProbe.cs'
         $sources += Join-Path $native 'ModalAssembly.cs'

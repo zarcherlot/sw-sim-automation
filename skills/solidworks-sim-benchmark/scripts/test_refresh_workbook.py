@@ -60,6 +60,27 @@ class MetricVerdictTests(unittest.TestCase):
             self.assertEqual(model["overview"][0]["batch"],"batch")
 
 
+    def test_legacy_same_name_cannot_attach_to_a_different_release(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            catalog = root/"v2"/"register"/"parts.jsonl"
+            ledger = root/"runs"/"batch.json"
+            raw = b'{"task_id":"part","status":"active"}\n'
+            content = {"dataset":"shared","batch_id":"release-one",
+                       "cases":[{"task_id":"part","stage":"prepared"}]}
+            config = dict(dataset="shared",source_root=root/"v2")
+            for binding, attempts in (
+                ({},0), ({"source_root":"../v1"},0),
+                ({"source_catalog_sha256":"f"*64},0),
+                ({"source_catalog_sha256":hashlib.sha256(raw).hexdigest()},1),
+                ({"source_catalog_sha256":hashlib.sha256(raw).hexdigest(),"source_root":"../v1"},0),
+            ):
+                with self.subTest(binding=binding):
+                    ledgers = {catalog:raw, ledger:json.dumps(dict(content,**binding)).encode()}
+                    result = collect(config,catalog,ledgers,[],[ledger])
+                    self.assertEqual(result["overview"][0]["attempts"],attempts)
+
+
 class PublicationMetricTests(unittest.TestCase):
     def test_raster_reference_interval_containing_zero_has_no_relative_ratio(self):
         metric = {

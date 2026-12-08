@@ -82,6 +82,11 @@ class CylindricalPressureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"Gauss points"):
             solve_panel(*args,[0.,1.],modes=3,quadrature=12)
 
+    def test_deep_opening_and_closed_cylinder_are_rejected(self):
+        for half_arc in (6., np.pi*20.):
+            with self.subTest(half_arc=half_arc), self.assertRaisesRegex(ValueError, "half-opening"):
+                solve_panel(half_arc, 25., 20., 1., 70000., .3, [0., .01], modes=2)
+
     def test_cli_refuses_to_overwrite_existing_result(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp=Path(tmp)

@@ -2,6 +2,7 @@
 import hashlib
 import io
 import json
+import math
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -27,7 +28,35 @@ def pinned_bytes(directory, record):
     return data
 
 
-def restraint_sets(mesh, raw, names, tolerance):
+def saved_global_z_pressure(entry):
+    p = entry["parameters"]
+    if p.get("pressure_type") == "swsPressureTypeNormal":
+        entities = entry.get("sel", entry.get("selected", []))
+        directions = [entity.get("geometry", {}).get("normal") for entity in entities]
+        require(directions and all(direction is not None for direction in directions),
+                "Saved normal pressure needs the oriented plane of every loaded face.")
+        vectors = -np.asarray(directions, dtype=float)
+    else:
+        reference = entry.get("reference") or {}
+        require(p.get("pressure_type") == "swsPressureTypeUseReferenceGeometry"
+                and reference.get("feature_type") == "RefPlane"
+                and p.get("direction_type") in (1, 2, 3), "Saved pressure direction is unavailable.")
+        basis = np.asarray(reference.get("plane_transform"), dtype=float)
+        require(basis.ndim == 1 and basis.size >= 13 and np.isfinite(basis).all() and abs(basis[12]-1) < 1e-9,
+                "Invalid saved pressure reference frame.")
+        vectors = basis[:9].reshape(3, 3)[[p["direction_type"]-1]]
+    require(vectors.ndim == 2 and vectors.shape[1] == 3 and np.isfinite(vectors).all()
+            and np.allclose(vectors, vectors[0], rtol=0, atol=1e-8)
+            and np.allclose(abs(vectors[0]), [0,0,1], rtol=0, atol=1e-8),
+            "Expected consistent saved pressure normal to global XY.")
+    unit = p.get("unit_code")
+    to_pa = {0: 1., 1: 6894.757293168, 2: 98066.5, 3: 1e6}
+    require(type(unit) is int and unit in to_pa and np.isfinite(p["value"]),
+            "Expected a finite saved pressure in a known unit.")
+    return float(vectors[0,2] * p["value"] * to_pa[unit] * (-1 if p["reverse_direction"] else 1))
+
+
+def restraint_sets(mesh, raw, names, tolerance, pressure_pa):
     xyz = mesh.xyz
     require(np.ptp(xyz[:, 2]) <= tolerance and mesh.nodes.shape[1] == 6, "Expected a flat global-XY Tri6 mesh.")
     lo, hi = xyz[:, :2].min(axis=0), xyz[:, :2].max(axis=0)
@@ -41,7 +70,7 @@ def restraint_sets(mesh, raw, names, tolerance):
     require(set(names) == set(expected) and len(set(names.values())) == len(names), "Each physical selection needs its own mapping.")
     data = json.loads(raw)
     records = data["boundaries"] if isinstance(data, dict) else data
-    records = [entry for entry in records if entry.get("State", 0) == 0]
+    records = [entry for entry in records if entry.get("State", entry.get("state", 0)) == 0]
     selections = {entry["Name"]: entry for entry in records}
     require(len(records) == len(selections) and set(selections)==set(names.values()),
             "Active selection names differ from the declared plate load and restraints.")
@@ -53,6 +82,34 @@ def restraint_sets(mesh, raw, names, tolerance):
                 f"Unresolved native node selection for {role}.")
         selected = {node for nodes in node_lists for node in nodes}
         require(selected == set(ids), f"Native selected nodes differ for {role}.")
+        p = entry.get("parameters")
+        require(isinstance(p, dict) and not entry.get("detail_error"),
+                f"Missing native boundary definition for {role}.")
+        if role == "pressure_full":
+            require(entry.get("Type", entry.get("type_code")) == 1 and p.get("kind") == "pressure"
+                    and p.get("nonuniform") is False and type(p.get("reverse_direction")) is bool
+                    and math.isclose(saved_global_z_pressure(entry),pressure_pa,rel_tol=1e-8,abs_tol=1e-8),
+                    "Saved full-face pressure differs from the declared uniform signed Z pressure.")
+        else:
+            masks = {"rx_on_x_edges": [False,False,False,True,False,False],
+                     "ry_on_y_edges": [False,False,False,False,True,False],
+                     "uz_perimeter": [False,False,True,False,False,False],
+                     "ux_uy_rz_full": [True,True,False,False,False,True]}
+            reference = entry.get("reference") or {}
+            transform = reference.get("plane_transform")
+            aligned = (reference.get("kind") in (None,"none","null") and not reference.get("feature_type")
+                       or transform is not None and len(transform)>=13 and abs(transform[12]-1)<1e-9
+                       and np.allclose(np.abs(np.asarray(transform[:9],dtype=float)),np.eye(3).ravel(),rtol=0,atol=1e-8))
+            translation, rotation = p.get("translation_enabled", []), p.get("rotation_enabled", [])
+            values = p.get("translation", []) + p.get("rotation", [])
+            require(entry.get("Type", entry.get("type_code")) == 2 and p.get("kind") == "restraint"
+                    and p.get("restraint_type") == "swsRestraintTypeReferenceGeometry"
+                    and p.get("coordinate_type") == 1 and aligned and isinstance(translation, list)
+                    and isinstance(rotation, list) and translation + rotation == masks[role]
+                    and all(type(flag) is bool for flag in translation + rotation)
+                    and len(values) == 6 and np.isfinite(values).all()
+                    and all(abs(value) <= 1e-12 for flag,value in zip(masks[role],values) if flag),
+                    f"Saved restraint axes, active degrees or prescribed values differ for {role}.")
     # Interleaved degrees of freedom are w, beta_x = Ry, beta_y = -Rx.
     free = np.column_stack((~(along_x | along_y), ~along_y, ~along_x)).ravel()
     return free, (hi-lo).prod()
@@ -215,13 +272,23 @@ def run_plate(card_path, output):
     mesh = load_mesh(pinned_bytes(directory,files["nodes"]),pinned_bytes(directory,files["elements"]),tol)
     require((len(mesh.ids),len(mesh.nodes),mesh.nodes.shape[1])==(receipt["nodes"],receipt["elements"],6)
             and receipt["element_slots"]==6, "Reopened Tri6 counts differ.")
-    free,expected_area = restraint_sets(mesh,pinned_bytes(directory,files["selections"]),card["selection_names"],tol)
+    p = card["plate"]
+    selections = pinned_bytes(directory,files["selections"])
+    free,expected_area = restraint_sets(mesh,selections,card["selection_names"],tol,p["pressure_global_z_Pa"])
     response = card["response"]
     require("modes" not in response and "channels" not in response, "Supply response settings without a precomputed basis.")
     binding = json.loads(pinned_bytes(directory,files["binding"]))
     require(binding["study"]==response["study_id"] and binding["ConfigurationName"]==card["configuration"],
             "CWR binding and requested study/configuration differ.")
-    p = card["plate"]
+    if binding.get("schema") == "saved-plate-boundary/1":
+        require(binding["mesh"]==receipt and binding["selections_sha256"]==hashlib.sha256(selections).hexdigest(),
+                "Reopened plate mesh and boundary selections must come from the same binding.")
+    saved = binding.get("saved_plate")
+    require(isinstance(saved,dict) and saved.get("centered") is True and saved.get("homogeneous_isotropic") is True
+            and saved.get("shell_count")==1 and saved.get("contact_sets")==0 and saved.get("component_contact_overrides")==0
+            and all(math.isclose(saved[key],p[key],rel_tol=1e-8,abs_tol=1e-12)
+                    for key in ("young_Pa","poisson","density_kg_m3","thickness_m")),
+            "Bind one centered homogeneous isotropic shell and its saved properties and contact inventory.")
     k,m,f,area,dofs,elastic = plate_operators(mesh,p)
     require(np.isclose(area.sum(),expected_area,rtol=1e-7,atol=tol**2) and
             np.isclose(f.sum()/p["pressure_global_z_Pa"],expected_area,rtol=1e-7,atol=tol**2),

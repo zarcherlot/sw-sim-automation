@@ -6,37 +6,68 @@ using SolidWorks.Interop.cosworks;
 using SolidWorks.Interop.sldworks;
 
 public partial class StaticRunner {
+    static ICWStudy SelectStudyByIdentity(IModelDoc2 doc, int kind, string name, string configuration) {
+        var manager = sim.ActiveDoc.StudyManager;
+        var matches = Enumerable.Range(0, manager.StudyCount).Select(manager.GetStudy)
+            .Where(study => study.AnalysisType == kind && (name == null || study.Name == name)
+                && (configuration == null || study.ConfigurationName == configuration)).ToArray();
+        Require(matches.Length == 1, "Expected one study of the requested type. Specify its study name and configuration.");
+        name = matches[0].Name;
+        configuration = matches[0].ConfigurationName;
+        Require(doc.ConfigurationManager.ActiveConfiguration.Name == configuration || doc.ShowConfiguration2(configuration),
+                "Cannot activate the approved configuration.");
+        manager = sim.ActiveDoc.StudyManager;
+        var indices = Enumerable.Range(0, manager.StudyCount).Where(index => {
+            var study = manager.GetStudy(index);
+            return study.AnalysisType == kind && study.Name == name && study.ConfigurationName == configuration;
+        }).ToArray();
+        Require(indices.Length == 1, "Study identity changed after configuration activation.");
+        manager.ActiveStudy = indices[0];
+        var selected = manager.GetStudy(manager.ActiveStudy);
+        Require(selected.AnalysisType == kind && selected.Name == name && selected.ConfigurationName == configuration
+            && doc.ConfigurationManager.ActiveConfiguration.Name == configuration, "Active study/configuration differs.");
+        return selected;
+    }
+
     static void ProbeAdvancedStudy(string requestPath,string directory) {
-        var request=ReadObject(requestPath);
-        string source=TextField(request,"model"), digest=TextField(request,"model_sha256");
-        int kind=(int)Number(request["analysis_type"],"analysis_type");
-        Require(SameDigest(Hash(source),digest),"Source model fingerprint differs.");
-        File.Copy(requestPath,Path.Combine(directory,"request.json"));
+        string frozen = Path.Combine(directory,"request.json");
+        File.Copy(requestPath,frozen);
+        var request = ReadObject(frozen);
+        Keys(request,"model model_sha256 analysis_type","study configuration nominal_mesh_mm");
+        string source = TextField(request,"model"), digest = TextField(request,"model_sha256");
+        string name = request.ContainsKey("study") ? TextField(request,"study") : null;
+        string configuration = request.ContainsKey("configuration") ? TextField(request,"configuration") : null;
+        double code = Number(request["analysis_type"],"analysis_type");
+        const int frequency = (int)swsAnalysisStudyType_e.swsAnalysisStudyTypeFrequency;
+        const int thermal = (int)swsAnalysisStudyType_e.swsAnalysisStudyTypeThermal;
+        Require(code == frequency || code == thermal, "probe-advanced supports saved frequency and thermal studies.");
+        int kind = (int)code;
+        Require(Path.IsPathRooted(source) && string.Equals(Path.GetExtension(source),".sldprt",StringComparison.OrdinalIgnoreCase)
+            && SameDigest(Hash(source),digest),"Expected the approved absolute SLDPRT and its SHA-256.");
         var copy=Path.Combine(directory,"advance_"+Guid.NewGuid().ToString("N").Substring(0,8)+".sldprt");
         File.Copy(source,copy);
+        Require(SameDigest(Hash(copy),digest),"Source model changed while copying.");
         File.SetAttributes(copy,FileAttributes.Normal);
         bool owned;
         var doc=OpenPart(copy,false,out owned);
         try {
             Require(owned,"Expected a newly opened advanced study work part.");
-            var manager=sim.ActiveDoc.StudyManager;
-            var indices=Enumerable.Range(0,manager.StudyCount).Where(index=>manager.GetStudy(index).AnalysisType==kind).ToArray();
-            Require(indices.Length>0,"No requested analysis type.");
-            string configuration=manager.GetStudy(indices[0]).ConfigurationName;
-            Require(doc.ConfigurationManager.ActiveConfiguration.Name==configuration||doc.ShowConfiguration2(configuration),"Cannot activate source configuration.");
-            manager=sim.ActiveDoc.StudyManager;
-            manager.ActiveStudy=indices[0];
-            var study=manager.GetStudy(manager.ActiveStudy);
+            var study = SelectStudyByIdentity(doc,kind,name,configuration);
             object settings;
-            if(kind==(int)swsAnalysisStudyType_e.swsAnalysisStudyTypeFrequency) {
+            string resultFolder;
+            if(kind==frequency) {
                 var options=study.FrequencyStudyOptions;
                 options.ResultFolder=directory;
+                resultFolder=options.ResultFolder;
                 settings=new {options.NoOfFrequencies,options.UseLowerBoundFrequency2,options.LowerBoundFrequency,options.UpperBoundFrequency,options.ResultFolder};
             } else {
                 var options=study.ThermalStudyOptions;
                 options.ResultFolder=directory;
+                resultFolder=options.ResultFolder;
                 settings=new {options.ResultFolder};
             }
+            Require(!string.IsNullOrWhiteSpace(resultFolder) && string.Equals(Path.GetFullPath(resultFolder).TrimEnd(Path.DirectorySeparatorChar),
+                directory.TrimEnd(Path.DirectorySeparatorChar),StringComparison.OrdinalIgnoreCase),"Probe result folder differs.");
             Write(Path.Combine(directory,"definition.json"),new {study=study.Name,study.ConfigurationName,study.AnalysisType,study.MeshType,settings});
             var mesh=RemeshArchivedShell(study,request,1.0,directory);
             Write(Path.Combine(directory,"mesh.json"),mesh);
@@ -45,7 +76,7 @@ public partial class StaticRunner {
             int solver=study.RunAnalysis();
             ArchiveSolverLogs(directory);
             double[] frequencies=null;
-            if(solver==0 && kind==1) {
+            if(solver==0 && kind==frequency) {
                 int status;
                 var raw=study.Results.GetResonantFrequencies(out status);
                 Check(status,"Probe modal eigenvalues");
@@ -53,7 +84,8 @@ public partial class StaticRunner {
             }
             var final=Directory.GetFiles(directory,"*.cwr").Select(x=>new {path=Path.GetFileName(x),sha256=Hash(x)}).ToArray();
             var report=new {study=study.Name,study.ConfigurationName,study.AnalysisType,study.MeshType,mesh.nodes,mesh.elements,
-                solver,solver_label=((swsRunAnalysisError_e)solver).ToString(),initial,final,frequencies};
+                solver,solver_label=((swsRunAnalysisError_e)solver).ToString(),initial,final,frequencies,
+                sw_version=sw.RevisionNumber(),simulation_version=sim.VersionNumber};
             Write(Path.Combine(directory,"probe.json"),report);
             Console.WriteLine(Json.Serialize(report));
         } finally {if(owned)sw.CloseDoc(doc.GetTitle());}
@@ -238,19 +270,7 @@ public partial class StaticRunner {
 
 
     static ICWStudy SelectAdvancedModeStudy(IModelDoc2 doc, string name, string configuration) {
-        var manager=sim.ActiveDoc.StudyManager;
-        var available=Enumerable.Range(0,manager.StudyCount).Where(index=>{
-            var study=manager.GetStudy(index);
-            return study.AnalysisType==1 && study.Name==name && study.ConfigurationName==configuration;
-        }).ToArray();
-        Require(available.Length==1,"Expected a unique approved modal study.");
-        Require(doc.ConfigurationManager.ActiveConfiguration.Name==configuration || doc.ShowConfiguration2(configuration),
-                "Cannot activate modal configuration.");
-        manager=sim.ActiveDoc.StudyManager;
-        manager.ActiveStudy=available[0];
-        var selected=manager.GetStudy(manager.ActiveStudy);
-        Require(selected.AnalysisType==1 && selected.Name==name && selected.ConfigurationName==configuration,"Modal identity differs.");
-        return selected;
+        return SelectStudyByIdentity(doc,(int)swsAnalysisStudyType_e.swsAnalysisStudyTypeFrequency,name,configuration);
     }
 
     static object ModalMaterial(CWMaterial material) {

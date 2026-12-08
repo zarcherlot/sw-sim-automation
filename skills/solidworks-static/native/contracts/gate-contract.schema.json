@@ -62,6 +62,10 @@
             "pattern": "^G[0-3]\\.[a-z][a-z0-9_]*$"
           },
           "uniqueItems": true
+        },
+        "observation_id": {
+          "type": "string",
+          "minLength": 1
         }
       },
       "required": [
@@ -359,7 +363,11 @@
             "RFX",
             "RFY",
             "RFZ",
-            "RFRES"
+            "RFRES",
+            "displacement",
+            "stress",
+            "reaction_force",
+            "frequency"
           ]
         },
         "region_ref": {
@@ -376,7 +384,9 @@
             "max",
             "max_downward",
             "vector_sum_component",
-            "magnitude_of_vector_sum"
+            "magnitude_of_vector_sum",
+            "mode",
+            "arithmetic_mean"
           ]
         },
         "sampling": {
@@ -384,12 +394,62 @@
             "nodal",
             "nodal_averaged",
             "elemental",
-            "support_reactions"
+            "support_reactions",
+            "eigensystem"
           ]
         },
         "unit": {
           "type": "string",
           "minLength": 1
+        },
+        "component": {
+          "type": "string",
+          "minLength": 1
+        },
+        "value_mode": {
+          "enum": [
+            "signed",
+            "negative_magnitude",
+            "positive_magnitude",
+            "magnitude"
+          ]
+        },
+        "direction": {
+          "type": "array",
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "surface": {
+          "type": "string",
+          "minLength": 1
+        },
+        "extraction": {
+          "type": "string",
+          "minLength": 1
+        },
+        "mode_family": {
+          "type": "string",
+          "minLength": 1
+        },
+        "mode_numbers": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "minItems": 1,
+          "uniqueItems": true
         }
       },
       "required": [

@@ -52,7 +52,7 @@ def contour_properties(curves, join_mm):
 
 
 def predict(data, fixed_mm, free_mm, young_mpa, density_kg_m3, gravity_m_s2,
-            uniform_midsurface=False, join_mm=0.002):
+            uniform_midsurface=False, join_mm=0.002, *, end_extension_mm=(0.0, 0.0)):
     axis = "XYZ".index(data["axis"])
     transverse = [i for i in range(3) if i != axis]
     length = abs(free_mm - fixed_mm)
@@ -100,6 +100,13 @@ def predict(data, fixed_mm, free_mm, young_mpa, density_kg_m3, gravity_m_s2,
     if len(records) < 2 or any(b[0] <= a[0] for a, b in zip(records, records[1:])):
         raise ValueError("At least two distinct verified cross-sections are required")
     stations, areas, compliance = np.asarray(records).T
+    allowance = np.asarray(end_extension_mm, dtype=float)
+    if allowance.shape != (2,) or not np.isfinite(allowance).all() or np.any(allowance < 0):
+        raise ValueError("Specify finite nonnegative extension limits for fixed and free ends")
+    missing = np.maximum([stations[0], length - stations[-1]], 0.)
+    if np.any(missing > allowance + 1e-6):
+        raise ValueError(f"Section stations do not cover the fixed and free ends (gaps {missing.tolist()} mm). "
+                         "Measure the ends or approve explicit constant-section extensions.")
 
     def integrate(n):
         xi = np.linspace(0, length, n + 1)
@@ -128,7 +135,9 @@ def predict(data, fixed_mm, free_mm, young_mpa, density_kg_m3, gravity_m_s2,
         "young_mpa": young_mpa, "density_kg_m3": density_kg_m3,
         "gravity_m_s2": gravity.tolist(), "section_distances_from_fix_mm": stations.tolist(),
         "areas_mm2": areas.tolist(), "effective_inertias_mm4": (1 / compliance).tolist(),
-        "interpolation": "linear area and directional bending flexibility, nearest sample held at each end",
+        "interpolation": "linear area and directional bending flexibility, constant on approved end extensions",
+        "end_extension_mm": {"fixed": float(missing[0]), "free": float(missing[1]),
+                             "approved_limits": allowance.tolist()},
         "quadrature_128": moderate, "quadrature_256": fine,
         "quadrature_deflection_relative_change": abs(moderate["deflection_along_gravity_mm"] /
                                                     fine["deflection_along_gravity_mm"] - 1),
@@ -156,10 +165,13 @@ def main():
     ap.add_argument("--uniform-midsurface", action="store_true",
                     help="Treat a verified single folded middle surface as a constant-thickness thin wall")
     ap.add_argument("--join-mm", type=float, default=0.002, help="Endpoint tolerance for the midsurface trace")
+    ap.add_argument("--end-extension-mm", nargs=2, type=float, metavar=("FIXED", "FREE"), default=(0., 0.),
+                    help="Maximum approved constant-section extension at each unmeasured end")
     args = ap.parse_args()
     data = json.loads(args.sections.read_text(encoding="utf-8-sig"))
     result = predict(data, args.fixed_mm, args.free_mm, args.young_mpa,
-                     args.density_kg_m3, args.gravity_m_s2, args.uniform_midsurface, args.join_mm)
+                     args.density_kg_m3, args.gravity_m_s2, args.uniform_midsurface, args.join_mm,
+                     end_extension_mm=args.end_extension_mm)
     with args.output.open("x", encoding="utf-8") as out:
         json.dump(result, out, indent=2, allow_nan=False)
         out.write("\n")

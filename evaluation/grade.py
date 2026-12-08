@@ -12,8 +12,10 @@ import tempfile
 
 if __package__:
     from .reference_comparison import point_comparison
+    from .decision import decide, matches_metric
 else:
     from reference_comparison import point_comparison
+    from decision import decide, matches_metric
 
 
 SAVED_STUDY_SCHEMA = "saved-static-study/1"
@@ -28,6 +30,12 @@ SAVED_BOUNDARY_PARAMETERS = {
                   "rotation_enabled", "rotation"),
     "elastic_support": ("unit", "stiffness_type", "normal_stiffness", "shear_stiffness"),
 }
+
+
+STATIC_REQUIRED_CHECKS = frozenset({
+    "G0.metric_and_conditions_defined", "G1.study_readback_matches", "G2.mesh_and_solve_ok",
+    "G2.results_from_current_run", "G2.reopened_value_matches", "G3.direction_and_location_plausible",
+})
 
 
 class EvidenceError(ValueError):
@@ -746,6 +754,25 @@ def verify_shell_submission(args, seal, case):
     return result, observation
 
 
+def recheck_static(args, seal, case):
+    """Replay the matching static adapter, returning its measured scope and proven check IDs."""
+    if seal.get("schema") == SAVED_STUDY_SCHEMA:
+        require(case.get("kind") != "shell_bending", "A shell bending case requires a shell bending seal")
+        out, observation = verify_saved_submission(args, seal, case)
+    elif case.get("kind") == "shell_bending":
+        out, observation = verify_shell_submission(args, seal, case)
+    else:
+        out = verify_submission(args, case, seal=seal)
+        observation = verified_observation(case, out)
+    exp = case["expected"]
+    checks = STATIC_REQUIRED_CHECKS
+    if seal.get("schema") == SAVED_STUDY_SCHEMA or case.get("kind") == "shell_bending" or "response_sign" not in exp:
+        checks = checks - {"G3.direction_and_location_plausible"}
+    if observation["numerically_valid"] is not True:
+        checks = frozenset()
+    return out, observation, checks
+
+
 def grade(args):
     reference = getattr(args, "reference", None)
     if reference:
@@ -758,19 +785,12 @@ def grade(args):
         require(case.get("criterion") is None, "Use a physical case without a criterion with --reference")
         require(all(reference != Path(ref["path"]).resolve() for ref in case["inputs"].values()),
                 "The independent reference cannot be an approved solve input")
-    if case.get("kind") == "shell_bending":
-        require(reference, "Shell bending grading requires an independent --reference")
+    shell = case.get("kind") == "shell_bending"
+    if shell:
+        require(reference or args.criterion, "Shell bending grading requires an independent reference or versioned criterion")
     seal = read_json(args.seal, args.seal_sha256)
     saved_study = seal.get("schema") == SAVED_STUDY_SCHEMA
-    if saved_study:
-        require(case.get("kind") != "shell_bending", "A shell bending case requires a shell bending seal")
-        out, observation = verify_saved_submission(args, seal, case)
-    elif case.get("kind") == "shell_bending":
-        out, observation = verify_shell_submission(args, seal, case)
-    else:
-        out = verify_submission(args, case, seal=seal)
-        if reference:
-            observation = verified_observation(case, out)
+    out, observation, proven_checks = recheck_static(args, seal, case)
     if reference:
         frozen = read_json(reference, args.reference_sha256)
         require(type(frozen["schema_version"]) is int and frozen["schema_version"] == 1,
@@ -778,31 +798,31 @@ def grade(args):
         return dict(out, evidence_verified=True, reference_sha256=args.reference_sha256.lower(),
                     **point_comparison(observation, frozen))
 
-    if saved_study:
+    if saved_study and not args.criterion:
         return dict(out, compliance="not_requested", within_reference=None, observation=observation)
 
     require(out["numerically_valid"], "Independent numerical gates did not pass")
-    exp, inputs = case["expected"], case["inputs"]
-    value = out["value_mm"]
+    inputs = case["inputs"]
+    value, unit = observation["value"], observation["metric"]["unit"]
+    basis = "point"
     if args.criterion:
         frozen = read_json(args.criterion, args.criterion_sha256)
         if frozen.get("kind") == "criterion":
-            metric = frozen["metric"]
-            aggregation = exp["extreme"] if exp["value_mode"] == "signed" else "max_downward"
-            require(exp["value_mode"] == "signed" or (exp["value_mode"] == "negative_magnitude" and exp["component"] == "Y"),
-                    "Unsupported directional convention in metric criterion")
-            require(frozen["schema_version"] == 1 and frozen["decision_basis"] == "point" and
-                    metric["quantity"] == "U"+exp["component"] and metric["unit"] == exp["unit"] and
-                    metric["aggregation"] == aggregation and metric["sampling"] == "nodal" and metric["frame"] == "model_global" and
-                    metric["region_ref"] == exp["region_ref"], "Criterion metric scope mismatch")
-            implemented = {"G0.metric_and_conditions_defined", "G1.study_readback_matches", "G2.mesh_and_solve_ok",
-                           "G2.results_from_current_run", "G2.reopened_value_matches", "G3.direction_and_location_plausible"}
+            metric = dict(observation["metric"])
+            if "region_ref" in case["expected"]:
+                metric["region_ref"] = case["expected"]["region_ref"]
+            require(type(frozen["schema_version"]) is int and frozen["schema_version"] == 1 and
+                    matches_metric(frozen["metric"], metric), "Criterion metric scope mismatch")
+            case_id = case.get("evaluation_identity", {}).get("case_id", case.get("case_id"))
+            require(case_id is None or frozen["case_id"] == case_id, "Separate criterion names another case")
             checks = set(frozen["required_checks"])
-            require(checks and checks <= implemented, "Unsupported or missing required checks in criterion")
-            if "G3.direction_and_location_plausible" in checks:
-                require("response_sign" in exp, "Freeze an expected response_sign for the required direction check")
+            require(checks and checks <= proven_checks, "Unsupported or unproven required checks in criterion")
             criterion = frozen["limit"]
+            basis = frozen["decision_basis"]
+            require(criterion is None or (isinstance(frozen["limit_source"], str) and frozen["limit_source"].strip()),
+                    "A numerical limit needs a declared source")
         else:
+            require(not (saved_study or shell), "This adapter requires a versioned metric criterion")
             criterion = frozen["criterion"]
         if "criterion" in case:
             require(criterion == case["criterion"], "Case disagrees with separately frozen criterion")
@@ -811,36 +831,45 @@ def grade(args):
                 require(frozen[key].lower() == inputs[role]["sha256"].lower(), "Separate criterion has different inputs")
     else:
         criterion = case["criterion"]
-    out.update(within_reference=None, compliance="not_requested", source=case["source"])
+    out.update(within_reference=None, compliance="not_requested", source=case.get("source"))
     if args.criterion:
         out["criterion_sha256"] = args.criterion_sha256.lower()
     if criterion is not None:
-        require(criterion["op"] == "target", "Expected a point target criterion")
-        target = number(criterion["target"], "target")
-        absolute = number(criterion["absolute_tolerance"], "absolute_tolerance")
-        relative = number(criterion["relative_tolerance"], "relative_tolerance")
-        require(absolute >= 0 and relative >= 0, "Negative target tolerance")
-        limit = max(absolute, relative * abs(target))
-        delta = value - target
-        within = abs(delta) <= limit
-        out.update(official_gt_mm=target, delta_mm=delta, relative_error_ratio=abs(delta/target) if target else None,
-                   absolute_tolerance_mm=limit, nominal_margin_mm=limit-abs(delta), within_reference=within,
-                   compliance="met" if within else "unmet")
+        decision = decide(criterion, value, basis)
+        compliance = decision["compliance"] if decision["validity"] == "valid" else "indeterminate"
+        out.update(compliance=compliance, validity=decision["validity"], reason_code=decision["reason_code"],
+                   nominal_margin=decision["nominal_margin"], nominal_gap=decision["nominal_gap"], metric_unit=unit,
+                   within_reference={"met": True, "unmet": False}.get(compliance))
+        if unit == "mm":
+            out.update(nominal_margin_mm=decision["nominal_margin"], nominal_gap_mm=decision["nominal_gap"])
+        if criterion["op"] == "target" and unit == "mm":
+            target = number(criterion["target"], "target")
+            tolerance = max(criterion["absolute_tolerance"], criterion["relative_tolerance"] * abs(target))
+            delta = value - target
+            out.update(official_gt_mm=target, delta_mm=delta, relative_error_ratio=abs(delta/target) if target else None,
+                       absolute_tolerance_mm=tolerance)
     return out
+
+
+def read_verification(verification, expected_sha256):
+    proof = read_json(verification, expected_sha256)
+    require(type(proof["schema_version"]) is int and proof["schema_version"] == 1 and
+            proof["inputs_verified"] is True and proof["native_reopen_verified"] is True,
+            "Expected an independent verification of the inputs and native reopen")
+    sealed = Path(proof["case_result"]).resolve()
+    seal = read_json(sealed, proof["case_result_sha256"])
+    require(seal["task_id"] == proof["task_id"] and seal["status"] == "sealed" and
+            seal["input_manifest_sha256"].lower() == proof["input_manifest_sha256"].lower() and
+            re.fullmatch(r"[0-9a-fA-F]{64}", proof["input_manifest_sha256"]),
+            "The verification names another sealed input")
+    return proof, sealed, seal
 
 
 def compare_verified_metrics(args):
     """Score named observations from an independently pinned verification receipt."""
     verification = args.verification.resolve()
-    proof = read_json(verification,args.verification_sha256)
-    require(proof["schema_version"]==1 and proof["inputs_verified"] is True and proof["native_reopen_verified"] is True,
-            "Expected an independent verification of the inputs and native reopen")
+    proof, sealed, _ = read_verification(verification, args.verification_sha256)
     task_id = proof["task_id"]
-    sealed = Path(proof["case_result"]).resolve()
-    seal = read_json(sealed,proof["case_result_sha256"])
-    require(seal["task_id"]==task_id and seal["status"]=="sealed" and
-            seal["input_manifest_sha256"].lower()==proof["input_manifest_sha256"].lower() and
-            re.fullmatch(r"[0-9a-fA-F]{64}",proof["input_manifest_sha256"]), "The verification names another sealed input")
     reference_path = args.reference.resolve()
     require(reference_path != verification and not reference_path.is_relative_to(sealed.parent) and
             not args.output.resolve().is_relative_to(sealed.parent), "Reference and comparison must stay outside the sealed attempt")
@@ -898,6 +927,12 @@ def compare_main(argv):
 def main():
     if sys.argv[1:2] == ["compare-metrics"]:
         return compare_main(sys.argv[2:])
+    if sys.argv[1:2] == ["evaluate"]:
+        if __package__:
+            from .evaluate import main as evaluate_main
+        else:
+            from evaluate import main as evaluate_main
+        return evaluate_main(sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("seal", "case", "run-dir", "output"):
         parser.add_argument("--"+key, type=Path, required=True)

@@ -95,6 +95,19 @@ def point_difference(quantity, value, unit, reference_value, reference_unit):
                 delta=difference, absolute_delta=absolute, relative_error_ratio=relative_error)
 
 
+def uses_physical_time(load_case):
+    # Analysis labels can use spaces, hyphens, or the usual machine-readable underscores.
+    labels = (load_case.get("analysis_type", ""), load_case.get("analysis_subtype", ""))
+    words = set(re.findall(r"[a-z]+", " ".join(str(label).lower() for label in labels)))
+    if words & {"transient", "impact", "drop"}:
+        return True
+    if words & {"harmonic", "frequency", "random", "psd", "spectral", "spectrum"}:
+        return False
+    return ("dynamic" in words or
+            ("time" in words and bool(words & {"history", "response", "domain"})) or
+            ("response" in words and bool(words & {"step", "curve"})))
+
+
 def pair_field(actual, reference, field, issue):
     if actual is None or reference is None:
         reason = "missing_scope" if actual is None and reference is None else (
@@ -109,6 +122,12 @@ def pair_field(actual, reference, field, issue):
         if not all(type(v) is int and v > 0 for v in (actual, reference)):
             issue(field, "invalid_step", actual, reference)
         elif actual != reference:
+            issue(field, "scope_mismatch", actual, reference)
+    elif field == "load_case.time_s":
+        if not all(finite(v) for v in (actual, reference)):
+            issue(field, "invalid_time", actual, reference)
+        elif not math.isclose(actual, reference, rel_tol=0,
+                              abs_tol=max(1e-12, 8 * max(math.ulp(actual), math.ulp(reference)))):
             issue(field, "scope_mismatch", actual, reference)
     elif isinstance(actual, dict) and isinstance(reference, dict):
         if not actual and not reference:
@@ -141,6 +160,8 @@ def point_comparison(observation, reference):
         fields = actual.keys() | expected.keys() | set(required)
         if group == "metric":
             fields.discard("unit")
+        if group == "load_case" and (uses_physical_time(actual) or uses_physical_time(expected)):
+            fields.add("time_s")
         for field in sorted(fields):
             pair_field(actual.get(field), expected.get(field), f"{group}.{field}", issue)
 

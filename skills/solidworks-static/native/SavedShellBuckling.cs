@@ -196,6 +196,83 @@ public partial class StaticRunner {
         });
     }
 
+    static double PlateMaterial(ICWMaterial material, string property) {
+        bool curve;
+        double value=material.GetPropertyByName2((int)swsUnitSystem_e.swsUnitSystemSI,property,out curve);
+        Require(!curve && Finite(value),"Plate projection requires a constant material property: "+property);
+        return value;
+    }
+
+    static void ReadPlateBoundaries(string requestPath, string directory) {
+        string frozen=Path.Combine(directory,"request.json");
+        File.Copy(requestPath,frozen);
+        var request=ReadObject(frozen);
+        Keys(request,"model model_sha256 cwr cwr_sha256 study configuration analysis");
+        string model=TextField(request,"model"), cwr=TextField(request,"cwr");
+        string modelHash=TextField(request,"model_sha256"), cwrHash=TextField(request,"cwr_sha256");
+        Require(Path.IsPathRooted(model) && Path.IsPathRooted(cwr) &&
+                SameDigest(Hash(model),modelHash) && SameDigest(Hash(cwr),cwrHash),"Plate inputs must be absolute and match their digests.");
+        string name=TextField(request,"study"), config=TextField(request,"configuration"), analysis=TextField(request,"analysis");
+        Require(analysis=="static" || analysis=="modal_transient","Plate boundary analysis is static or modal_transient.");
+        bool owned;
+        var doc=OpenPart(model,true,out owned);
+        object binding;
+        try {
+            Require(owned,"Plate boundary readback requires a closed saved part.");
+            int kind=analysis=="static"?(int)swsAnalysisStudyType_e.swsAnalysisStudyTypeStatic:(int)swsAnalysisStudyType_e.swsAnalysisStudyTypeDynamic;
+            var study=SelectStudyByIdentity(doc,kind,name,config);
+            Require(study.MeshType==(int)swsMeshType_e.swsMeshTypeSurfaces ||
+                    study.MeshType==(int)swsMeshType_e.swsMeshTypeMidSurface,"Plate boundary readback requires a pure shell mesh.");
+            string resultFolder;
+            if (analysis=="static") {
+                var opt=study.StaticStudyOptions;
+                Require(!opt.LargeDisplacement2 && !opt.UseSoftSpring2 && !opt.UseInertialRelief2 &&
+                        !opt.CheckFlowPressure2 && opt.ThermalResults==0,"Expected the small-displacement plate reference.");
+                resultFolder=opt.ResultFolder;
+            } else {
+                Require(study.DynamicAnalysisSubType==(int)swsDynamicAnalysisSubType_e.swsDynamicAnalysisSubTypeTransient,
+                        "Expected a modal time history study.");
+                var opt=study.DynamicStudyOptions;
+                bool softSpring,deadLoad;
+                string preloadedStudy;
+                double multiplier;
+                Check(opt.GetUseSoftSpring3(out softSpring),"Read saved modal soft spring option");
+                Check(opt.GetTimeHistoryDeadLoadOptions2(out deadLoad,out preloadedStudy,out multiplier),"Read saved modal preload option");
+                Require(!softSpring && !deadLoad,"Plate projection requires no soft springs or preload.");
+                Check(opt.GetResultFolderPath2(out resultFolder),"Read saved dynamic result folder");
+            }
+            string active=BoundStudyCwr(resultFolder,model,name,cwr);
+            VerifyStudyCwr(active,cwr,cwrHash);
+            var shell=SingleScenarioShell(study);
+            var material=shell.GetShellMaterial();
+            Require(material!=null && material.ModelType==(int)swsMaterialModelType_e.swsMaterialModelTypeLinearElasticIsotropic &&
+                    shell.ShellOffsetOption==(int)swsShellOffsetOption_e.swsShellOffsetOption_Middle,
+                    "Expected a centered isotropic shell.");
+            double factor=shell.ShellUnit==0?0.001:shell.ShellUnit==1?0.01:shell.ShellUnit==2?1:
+                          shell.ShellUnit==3?0.0254:shell.ShellUnit==4?0.3048:double.NaN;
+            double thickness=shell.ShellThickness*factor;
+            Require(Finite(thickness) && thickness>0,"Unsupported shell thickness or length unit.");
+            var contact=study.ContactManager;
+            int overrides=Enumerable.Range(0,contact.ContactComponentCount)
+                .Count(index=>!contact.GetContactComponentAt(index).GlobalContact2);
+            var profile=new {shell_count=1,centered=true,homogeneous_isotropic=true,
+                young_Pa=PlateMaterial(material,"EX"),poisson=PlateMaterial(material,"NUXY"),
+                density_kg_m3=PlateMaterial(material,"DENS"),thickness_m=thickness,
+                contact_sets=contact.ContactSetCount,component_contact_overrides=overrides};
+            string selections=Path.Combine(directory,"selections.json");
+            Write(selections,new {boundaries=ModalBoundaries(doc,study,true)});
+            var tables=ExportNativeTriangleTables(study.Mesh,directory);
+            Require(tables.element_slots==6,"Expected saved Tri6 plate connectivity.");
+            Write(Path.Combine(directory,"mesh-receipt.json"),tables);
+            VerifyStudyCwr(active,cwr,cwrHash);
+            binding=new {schema="saved-plate-boundary/1",study=study.Name,study.ConfigurationName,analysis,
+                         model_sha256=modelHash,cwr_sha256=cwrHash,saved_plate=profile,
+                         mesh=tables,selections_sha256=Hash(selections)};
+        } finally { if(owned) sw.CloseDoc(doc.GetTitle()); }
+        Require(SameDigest(Hash(model),modelHash)&&SameDigest(Hash(cwr),cwrHash),"Saved plate input changed.");
+        Write(Path.Combine(directory,"plate-binding.json"),binding);
+    }
+
     static void ReopenShellBucklingMesh(string requestPath, string directory) {
         string requestFile = Path.Combine(directory,"request.json");
         File.Copy(requestPath,requestFile);

@@ -9,6 +9,10 @@ using SolidWorks.Interop.sldworks;
 using SolidWorks.Interop.cosworks;
 
 public partial class StaticRunner {
+    static object NativeFileReference(string directory, string name) {
+        return new {path=name.Replace('\\','/'),sha256=Hash(Path.Combine(directory,name))};
+    }
+
     static ISldWorks sw;
     static ICosmosWorks sim;
     // The optional solid-face module is included by the installed launcher.
@@ -325,7 +329,9 @@ public partial class StaticRunner {
                 else
                     definition=new { status="requires_specialized_readback", analysis_type=selected.AnalysisType,mesh_type=selected.MeshType };
             }
+            var partSheets = sheets == null ? new IBody2[0] : sheets.Cast<IBody2>().ToArray();
             var result=new {model=Path.GetFullPath(file),sha256=digest,configuration=doc.ConfigurationManager.ActiveConfiguration.Name,
+                geometry_identity=PartGeometryIdentity(bodies,partSheets,digest),
                 configurations=((Array)doc.GetConfigurationNames()).Cast<string>().ToArray(),
                 reference_axes=ReadModelReferenceAxes(doc),
                 study_definition=definition,
@@ -344,6 +350,15 @@ public partial class StaticRunner {
             Write(Path.Combine(directory,"inspection.json"),result); Console.WriteLine(Json.Serialize(result));
         } finally { if(owned) sw.CloseDoc(doc.GetTitle()); }
     }
+    static object PartGeometryIdentity(IBody2[] solids, IBody2[] sheets, string digest) {
+        if (solids.Length + sheets.Length == 0) return null;
+        var area = solids.Concat(sheets).SelectMany(Faces).Sum(face => face.GetArea()) * 1e6;
+        var volumes = solids.Select(body => Numbers(body.GetMassProperties(1))[3]).ToArray();
+        Require(Finite(area) && area > 0 && volumes.All(volume => Finite(volume) && volume > 0),
+            "Invalid CAD geometry identity measures.");
+        return new {schema_version=1,cad_sha256=digest,surface_area_mm2=area,solid_volume_mm3=volumes.Sum()*1e9};
+    }
+
     [STAThread] public static int Main(string[] args) {
         Mutex mutex=null; bool locked=false;
         string bendingDirectory=null, bendingStage=null;
@@ -383,7 +398,12 @@ public partial class StaticRunner {
             var cb=(ICwAddincallback)sw.GetAddInObject("CosmosWorks.CosmosWorks");
             Require(cb!=null,"SOLIDWORKS Simulation add-in unavailable."); sim=cb.CosmosWorks;
             if(args[0]=="inspect") {Inspect(path,dir);return 0;}
-            if(args[0]=="read-thermal-shell") {ReadThermalShell(path,dir);return 0;}
+            if(args[0]=="read-thermal-shell" || args[0]=="read-thermal") {
+                ReadThermalStudy(path,dir,args[0]=="read-thermal-shell");return 0;
+            }
+            if(args[0]=="read-drop-study" || args[0]=="rerun-drop") {
+                DropTestStudy(path,dir,args[0]=="rerun-drop");return 0;
+            }
             if(bending!=null) return RunShellBending(bending,bendingHash,dir);
             if(args[0]=="shell-gravity") {ShellGravity(path,dir);return 0;}
             if(args[0]=="read-level") return ReadLevel(path,dir,checkListing);
@@ -395,6 +415,7 @@ public partial class StaticRunner {
             if(args[0]=="export-modal-mesh") {ExportAdvancedModeMesh(path,dir);return 0;}
             if(args[0]=="export-shell-buckling-mesh") {ExportShellBucklingMesh(path,dir);return 0;}
             if(args[0]=="reopen-shell-buckling-mesh") {ReopenShellBucklingMesh(path,dir);return 0;}
+            if(args[0]=="read-plate-boundaries") {ReadPlateBoundaries(path,dir);return 0;}
             bool modalAssemblyAction=false;
             RunModalAssemblyAction(args[0],path,dir,ref modalAssemblyAction);
             if(modalAssemblyAction) return 0;

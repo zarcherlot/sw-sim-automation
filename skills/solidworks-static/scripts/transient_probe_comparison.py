@@ -131,14 +131,15 @@ def evaluate(request, base):
             start, end = interval(event["window_s"])
             require(times[0] <= start < end <= times[-1], "Event window outside the accepted clock.")
             measured = extrema(times, values, all_rows, start, end, sign)
-            require(measured is not None, "The event window does not enclose an interior signed extremum.")
             reported = extrema(times, values, reports, start, end, sign) if reports is not None else None
             estimate = None
             if spline is not None:
                 candidates = roots[(roots > start) & (roots < end) & (sign * curvature > 0)]
-                require(len(candidates) > 0, "No interior Hermite extremum of the requested sign in the event window.")
-                t = candidates[np.argmin(sign * spline(candidates))]
-                estimate = {"time_s": float(t), "signed_value": float(spline(t)), "method": "cubic_hermite"}
+                if len(candidates):
+                    t = candidates[np.argmin(sign * spline(candidates))]
+                    estimate = {"time_s": float(t), "signed_value": float(spline(t)), "method": "cubic_hermite"}
+            require(measured is not None or estimate is not None,
+                    "The event window does not enclose an interior signed extremum.")
             when = {"window_s": [start, end]}
         preferred = estimate or measured
         reference = event.get("reference", {})

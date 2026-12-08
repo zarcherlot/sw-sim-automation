@@ -12,10 +12,7 @@ from OCP.BRepGProp import BRepGProp
 from OCP.GProp import GProp_GProps
 from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_SHELL, TopAbs_SOLID, TopAbs_VERTEX
 from OCP.TopExp import TopExp
-from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape, TopTools_IndexedMapOfShape
-from OCP.TopoDS import TopoDS
-
-from step_sections import bounds, items, read_step
+from step_sections import ShapeIndex, as_edge, bounds, items, read_step, shape_occurrences
 
 
 def fingerprint(path):
@@ -35,22 +32,23 @@ def read_sheet(step):
 
 
 def sheet_trim_edges(shape, *, free_only):
-    adjacency=TopTools_IndexedDataMapOfShapeListOfShape()
-    TopExp.MapShapesAndAncestors_s(shape,TopAbs_EDGE,TopAbs_FACE,adjacency)
-    for i in range(1,adjacency.Extent()+1):
-        uses = adjacency.FindFromIndex(i).Extent()
-        if uses == 0 or (free_only and uses != 1):
+    edges = ShapeIndex()
+    uses_by_edge = Counter()
+    for face in items(shape, TopAbs_FACE):
+        for edge in shape_occurrences(face, TopAbs_EDGE):
+            uses_by_edge[edges.add(edge)] += 1
+    for index, item in enumerate(edges.shapes):
+        uses = uses_by_edge[index]
+        if free_only and uses != 1:
             continue
-        edge=TopoDS.Edge_s(adjacency.FindKey(i))
+        edge = as_edge(item)
         box=bounds(edge)
         if box is not None:
             yield {"edge": edge, "face_uses": uses, "bounding_box_mm": box}
 
 
 def vertex_map(shape):
-    vertices = TopTools_IndexedMapOfShape()
-    TopExp.MapShapes_s(shape, TopAbs_VERTEX, vertices)
-    return vertices
+    return ShapeIndex(shape_occurrences(shape, TopAbs_VERTEX))
 
 
 def arc_length(edge):
@@ -64,7 +62,10 @@ def free_edge_measurement(trim, vertices):
     first, last = TopExp.FirstVertex_s(edge), TopExp.LastVertex_s(edge)
     if first.IsNull() or last.IsNull():
         raise ValueError("Missing STEP vertex on a free edge")
-    return {"ids": [vertices.FindIndex(first), vertices.FindIndex(last)],
+    ends = [vertices.find(vertex) for vertex in (first, last)]
+    if None in ends:
+        raise ValueError("STEP trim has a vertex outside the sheet topology")
+    return {"ids": [index+1 for index in ends],
             "points_mm": [list(BRep_Tool.Pnt_s(first).Coord()), list(BRep_Tool.Pnt_s(last).Coord())],
             "length_mm": arc_length(edge), "bounding_box_mm": trim["bounding_box_mm"]}
 

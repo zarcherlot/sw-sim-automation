@@ -89,7 +89,7 @@ public partial class StaticRunner {
         int options=(int)swOpenDocOptions_e.swOpenDocOptions_Silent;
         if (readOnly) options|=(int)swOpenDocOptions_e.swOpenDocOptions_ReadOnly;
         var doc=sw.OpenDoc6(path,(int)swDocumentTypes_e.swDocASSEMBLY,options,"",ref error,ref warning);
-        Require(doc!=null,"Unable to open modal assembly: "+error);
+        Require(doc!=null,"Unable to open the saved assembly: "+error);
         try {
             Require(error==0 && SameModalPath(path,doc.GetPathName()),"SOLIDWORKS did not open the requested assembly.");
             var active=sw.ActivateDoc3(doc.GetTitle(),false,0,ref error) as IModelDoc2;
@@ -312,7 +312,125 @@ public partial class StaticRunner {
             open_warnings=openWarnings,reopen_warnings=reopenWarnings,native_solver_invoked=false,live,reopened});
     }
 
+    static object[] AssemblyStaticFaceGroups(IModelDoc2 doc, ICWStudy study, object input,
+             Dictionary<string,ModalInstance> instances, Dictionary<int,double[]> positions) {
+        var list=input as IList;
+        Require(list!=null && list.Count>0,"Provide the approved assembly face groups.");
+        var manager=study.LoadsAndRestraintsManager;
+        var active=new List<ICWLoadsAndRestraints>();
+        for (int i=0;i<manager.Count;i++) {
+            int error;
+            var item=manager.GetLoadsAndRestraints(i,out error);
+            Check(error,"Read assembly boundary for face groups");
+            if (item.State==0) active.Add(item);
+        }
+        var used=new HashSet<Tuple<string,int,string>>();
+        return list.Cast<object>().Select(raw=>{
+            var request=ObjectAt(raw,"assembly face group");
+            Keys(request,"item selection_index component","face_id");
+            string name=TextField(request,"item"), instance=TextField(request,"component");
+            double index=Number(request["selection_index"],"selection_index");
+            Require(instances.ContainsKey(instance) && index>=0 && index<=int.MaxValue && index==Math.Truncate(index),
+                    "Face group needs an approved instance and nonnegative integer selection index.");
+            int slot=(int)index, status;
+            Require(used.Add(Tuple.Create(name,slot,instance)),"Duplicate assembly face group.");
+            object entity;
+            if (request.ContainsKey("face_id")) {
+                entity=doc.Extension.GetObjectByPersistReference3(DecodeCadId(TextField(request,"face_id")),out status);
+                Require(status==0,"Assembly CAD face ID did not resolve.");
+            } else {
+                var matches=active.Where(item=>item.Name==name).ToArray();
+                Require(matches.Length==1 && slot<matches[0].EntityCount,"Expected a unique active assembly boundary and selection slot.");
+                entity=matches[0].GetEntityAt(slot,out status);
+            }
+            var face=entity as IFace2;
+            var owner=(entity as IEntity);
+            var component=owner==null ? null : owner.IGetComponent2();
+            Require(face!=null && component!=null && component.Name2==instance,"The face does not belong to the approved assembly instance.");
+            var selected=Nodes(study.Mesh,face);
+            Require(selected.Count>0 && selected.Keys.All(id=>positions.ContainsKey(id)),
+                    "Assembly face group contains missing or foreign mesh nodes.");
+            return (object)new {item=name,selection_index=slot,component=instance,
+                ids=selected.Keys.OrderBy(id=>id).ToArray(),area_mm2=face.GetArea()*1e6,
+                persist_ref=Convert.ToBase64String((byte[])doc.Extension.GetPersistReference3(face))};
+        }).ToArray();
+    }
+
+    static void ReadAssemblyStatic(string sourceRequest, string directory) {
+        var archived=Path.Combine(directory,"request.json");
+        File.Copy(sourceRequest,archived);
+        var request=ReadObject(archived);
+        Keys(request,"model model_sha256 component_sha256 study configuration","component_instances cwr cwr_sha256 face_groups");
+        string model=TextField(request,"model"), modelHash=TextField(request,"model_sha256");
+        string name=TextField(request,"study"), config=TextField(request,"configuration");
+        bool fields=request.ContainsKey("cwr");
+        Require(fields==request.ContainsKey("cwr_sha256") && (fields || !request.ContainsKey("face_groups")),
+                "Provide the CWR and its digest for field and mesh-node readback.");
+        Require(Path.IsPathRooted(model) && Path.GetExtension(model).Equals(".sldasm",StringComparison.OrdinalIgnoreCase),
+                "Expected an absolute saved SLDASM path.");
+        string cwr=fields ? TextField(request,"cwr") : null, cwrHash=fields ? TextField(request,"cwr_sha256") : null;
+        Require(!fields || (Path.IsPathRooted(cwr) && Path.GetExtension(cwr).Equals(".cwr",StringComparison.OrdinalIgnoreCase)
+                           && SameDigest(Hash(cwr),cwrHash)),"Expected the approved assembly CWR and its SHA-256.");
+        var files=ModalComponentFiles(request);
+        CheckModalFiles(model,modelHash,files);
+        var declared=request.ContainsKey("component_instances") ? ObjectAt(request["component_instances"],"component_instances") : null;
+        Require(!fields || declared!=null,"Field readback requires the approved assembly instance inventory.");
+        int warning;
+        var previous=sw.IActiveDoc2;
+        var doc=OpenModalAssembly(model,true,out warning);
+        object readback;
+        try {
+            var study=SelectStudyByIdentity(doc,(int)swsAnalysisStudyType_e.swsAnalysisStudyTypeStatic,name,config);
+            var options=study.StaticStudyOptions;
+            Require(study.MeshType==(int)swsMeshType_e.swsMeshTypeSolid && !options.LargeDisplacement2,
+                    "This readback requires saved small-displacement assembly solids.");
+            var instances=ModalAssemblyInstances(doc,files,declared);
+            object results=null;
+            if (fields) {
+                string active=BoundStudyCwr(options.ResultFolder,model,name,cwr);
+                VerifyStudyCwr(active,cwr,cwrHash);
+                var mesh=study.Mesh;
+                Require(mesh.Quality==(int)swsMeshQuality_e.swsMeshQualityHigh && study.Results!=null,
+                        "Field transfer requires reopened solid Tet10 results.");
+                var coordinates=ReadTet10NodeTable(mesh);
+                var positions=ArchiveShellRows(coordinates,4).ToDictionary(row=>PositiveMeshIndex(row[0]),row=>row.Skip(1).ToArray());
+                ExportTet10Tables(mesh,coordinates,Path.Combine(directory,"nodes.csv"),Path.Combine(directory,"tet10.csv"));
+                ExportTet10NodalField(Path.Combine(directory,"displacements.csv"),"id,ux_mm,uy_mm,uz_mm",positions,
+                    ReadSolidNodalDisplacementData(study),5,1,2,3);
+                var tables=new Dictionary<string,object> {
+                    {"nodes",NativeFileReference(directory,"nodes.csv")}, {"elements",NativeFileReference(directory,"tet10.csv")},
+                    {"displacements",NativeFileReference(directory,"displacements.csv")}
+                };
+                if (request.ContainsKey("face_groups")) {
+                    var groups=AssemblyStaticFaceGroups(doc,study,request["face_groups"],instances,positions);
+                    Write(Path.Combine(directory,"face-node-groups.json"),new {nodes=mesh.NodeCount,elements=mesh.ElementCount,
+                        selection_node_sets=groups});
+                    tables.Add("selection_sets",NativeFileReference(directory,"face-node-groups.json"));
+                }
+                VerifyStudyCwr(active,cwr,cwrHash);
+                results=new {nodes=mesh.NodeCount,elements=mesh.ElementCount,result_step=1,frame="model_global",tables};
+            }
+            readback=new {schema_version=1,model,model_sha256=modelHash,cwr,cwr_sha256=cwrHash,study=study.Name,
+                configuration=study.ConfigurationName,study.AnalysisType,study.MeshType,component_sha256=files,
+                component_instances=instances,open_warning=warning,native_solver_invoked=false,results};
+        } finally {
+            sw.CloseDoc(doc.GetTitle());
+            if(previous!=null) {
+                int error=0;
+                sw.ActivateDoc3(previous.GetTitle(),false,0,ref error);
+            }
+        }
+        CheckModalFiles(model,modelHash,files);
+        Require(!fields || SameDigest(Hash(cwr),cwrHash),"The assembly CWR changed during readback.");
+        Write(Path.Combine(directory,"assembly-static.json"),readback);
+    }
+
     static partial void RunModalAssemblyAction(string action, string path, string directory, ref bool handled) {
+        if (action=="read-assembly-static") {
+            handled=true;
+            ReadAssemblyStatic(path,directory);
+            return;
+        }
         if (action!="modal-assembly") return;
         handled=true;
         string stage="read approved request";

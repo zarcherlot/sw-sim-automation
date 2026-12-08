@@ -57,7 +57,7 @@ class BatchStateTests(unittest.TestCase):
         result = attempt / "case-result.json"
         receipt = write(attempt.parent / "verification.json", {
             "task_id": case["task_id"], "case_thread_id": "fixture-thread",
-            "inputs_verified": True, "native_reopen_verified": True,
+            "inputs_verified": True, "native_reopen_verified": True, "physical_checks_passed": True,
             "case_result": str(result), "case_result_sha256": digest(result),
         })
         return receipt
@@ -354,6 +354,26 @@ class BatchStateTests(unittest.TestCase):
         self.assertIn("Approved input differs", self.run_cli("begin-dispatch", "fixture-1", code=2))
         self.assertEqual(self.run_cli("next")["action"], "dispatch")
 
+    def test_decisive_scores_require_positive_physical_evidence(self):
+        case = self.scored_case()
+        receipt = Path(case["verification"])
+        proof = json.loads(receipt.read_text(encoding="utf-8"))
+        for flag in (None, False, "unknown"):
+            with self.subTest(flag=flag):
+                if flag is None:
+                    proof.pop("physical_checks_passed", None)
+                else:
+                    proof["physical_checks_passed"] = flag
+                write(receipt, proof)
+                pending = dict(self.first, stage="review_complete", verification=str(receipt),
+                               verification_sha256=digest(receipt))
+                self.setup_ledger(pending)
+                met = self.score(self.first, receipt)
+                self.assertIn("requires an indeterminate score",
+                              self.run_cli("record-score", self.first["task_id"], met, code=2))
+                uncertain = self.score(self.first, receipt, numerical_status="indeterminate")
+                self.run_cli("record-score", self.first["task_id"], uncertain)
+
     def test_applied_improvements_need_a_successful_check(self):
         self.setup_ledger(self.scored_case())
         changed = write(self.root / "changed.json", {"generic": True})
@@ -400,6 +420,20 @@ class BatchStateTests(unittest.TestCase):
         self.assertIn("verdict is not bound",consolidate(2))
         self.score(self.second,verification)
         proof["comparison"]["sha256"] = digest(comparison)
+        self.assertIn("Provide geometry receipts",consolidate(2))
+
+        def measured_geometry(name, cad_hash, volume, area):
+            receipt = write(self.root/name,{"geometry_identity":dict(schema_version=1,cad_sha256=cad_hash,
+                            solid_volume_mm3=volume,surface_area_mm2=area)})
+            return {"path":str(receipt),"sha256":digest(receipt)}
+
+        first = Path(self.first["input_directory"])/"part.step"
+        proof["geometry"] = {
+            "reviewed":[measured_geometry("reviewed-geometry.json",digest(first),1000,600)],
+            "regression":measured_geometry("regression-geometry.json",digest(side),1000,600),
+        }
+        self.assertIn("does not establish a different part",consolidate(2))
+        proof["geometry"]["regression"] = measured_geometry("regression-geometry.json",digest(side),1200,680)
         consolidate()
         ledger = json.loads(self.ledger.read_text(encoding="utf-8"))
         self.assertEqual(ledger["cases"][0]["consolidation"]["reuse"]["status"],"cross_part_verified")

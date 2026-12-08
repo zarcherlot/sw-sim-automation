@@ -48,6 +48,36 @@ def beam_matrices(length, young, shear, density, area, inertia, torsion):
     return stiffness, mass
 
 
+def cad_section_inertias(bodies, points, rows, area, inertia, relative_tolerance):
+    starts = np.array([points[row[1]] for row in rows])
+    ends = np.array([points[row[2]] for row in rows])
+    vectors = ends - starts
+    lengths = np.linalg.norm(vectors, axis=1)
+    directions = vectors / lengths[:, None]
+    result = []
+    for body in bodies:
+        measured = np.asarray(body.get("unit_density_mass_properties"), dtype=float)
+        require(measured.shape == (12,) and np.isfinite(measured).all() and measured[3] > 0,
+                "Re-export CAD mass properties for every solid beam body.")
+        delta = measured[:3] - starts
+        along = np.einsum("ij,ij->i", delta, directions)
+        offset = delta - along[:, None] * directions
+        near = ((along >= -1e-6) & (along <= lengths + 1e-6) & (np.linalg.norm(offset, axis=1) <= 1e-6))
+        axes = directions[near]
+        require(len(axes) and np.allclose(abs(axes @ axes[0]),1.,atol=1e-8,rtol=0),
+                "The CAD beam centroid needs a unique straight neutral axis in the mesh.")
+        xx, yy, zz, xy, zx, yz = measured[6:]
+        tensor = np.array([[xx, xy, zx], [xy, yy, yz], [zx, yz, zz]])
+        axis = axes[0]
+        # The polar area moment is the sum of the two transverse area moments.
+        # Using the axial mass moment avoids the length-squared contribution in transverse moments.
+        measured_inertia = float(axis @ tensor @ axis) / (2 * measured[3] / area)
+        require(math.isclose(inertia, measured_inertia, rel_tol=relative_tolerance),
+                "CAD polar inertia disagrees with the specified square section.")
+        result.append(measured_inertia)
+    return result
+
+
 def native_line_data(native, config):
     definition = read(native / "definition.json")
     require(definition["mesh_type"] == 4, "Expected a native beam mesh.")
@@ -69,26 +99,26 @@ def native_line_data(native, config):
     young, poisson, density = (float(properties[k]["value"]) for k in ("EX", "NUXY", "DENS"))
     require(young > 0 and density > 0 and -1 < poisson < 0.5, "Invalid native beam elastic properties.")
     width = config["section_width_m"]
-    bore = max(0.0, width - 2*config.get("section_wall_m", width/2))
+    wall = config.get("section_wall_m", width/2)
+    require(math.isfinite(width) and math.isfinite(wall) and width > 0 and 0 < wall <= width/2,
+            "Provide a positive square width and a wall thickness within half the width.")
+    bore = width - 2*wall
     area = width**2 - bore**2
     inertia = (width**4 - bore**4) / 12
     torsion = .1406*width**4 if bore == 0 else (width-bore)/2*((width+bore)/2)**3
     # Solid CAD volume checks that line connectivity and the published section describe the same bodies.
     cad_area = math.fsum(item["volume_m3"] for item in definition["solid_geometry"]) / math.fsum(lengths)
-    require(math.isclose(area, cad_area, rel_tol=config.get("cad_area_tolerance", .025)),
+    area_tolerance = config.get("cad_area_tolerance", .025)
+    require(math.isfinite(area_tolerance) and 0 < area_tolerance <= .1, "Invalid CAD area comparison tolerance.")
+    require(math.isclose(area, cad_area, rel_tol=area_tolerance),
             f"Beam nominal section area {area:.9g} disagrees with CAD volume/length {cad_area:.9g}.")
-    if config.get("cad_section"):
-        body, = definition["solid_geometry"]
-        coordinates = np.array(list(points.values()))
-        axis = int(np.argmax(np.ptp(coordinates, axis=0)))
-        length = np.ptp(coordinates, axis=0)[axis]
-        measured = body["unit_density_mass_properties"]
-        require(len(measured) == 12 and abs(math.fsum(lengths)-length) < 1e-6 and
-                np.linalg.norm(np.delete(coordinates[0]-np.array(measured[:3]), axis)) < 1e-6,
-                "Solid CAD centroid and the straight beam neutral axis differ.")
-        cad_inertia = measured[6+axis]/(2*length)
-        require(math.isclose(inertia, cad_inertia, rel_tol=.18), "CAD square-section inertia disagrees with the task dimensions.")
-        area, inertia = cad_area, cad_inertia
+    use_measured = config.get("cad_section", False)
+    require(type(use_measured) is bool, "cad_section must be Boolean.")
+    cad_inertias = cad_section_inertias(definition["solid_geometry"], points, rows, area, inertia,
+                                       .18 if use_measured else .025)
+    if use_measured:
+        require(len(cad_inertias) == 1, "Measured section override expects one prismatic CAD body.")
+        area, inertia = cad_area, cad_inertias[0] * cad_area / area
     return definition, points, rows, lengths, (young, young / (2 * (1 + poisson)), density, area, inertia, torsion), cad_area
 
 

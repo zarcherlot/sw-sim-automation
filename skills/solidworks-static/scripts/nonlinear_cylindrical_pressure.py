@@ -12,6 +12,9 @@ from scipy.optimize import brentq
 from nonlinear_flat_plate import RectangularPlate
 
 
+MAX_HALF_OPENING_RAD = 0.25
+
+
 def _trace_panel(plate, depths, thickness, pressure_scale, energy_scale):
     center = plate.center
     prescribed_mode = center / (center @ center)
@@ -122,6 +125,9 @@ def solve_panel(circumferential_half_arc_mm, axial_half_span_mm, radius_mm, thic
     ], dtype=float)
     if not np.all(np.isfinite([a,b,radius,h,young,nu])) or min(a,b,radius,h,young) <= 0 or not -1 < nu < .5:
         raise ValueError("Positive finite dimensions and modulus and -1 < poisson < 0.5 are required")
+    half_opening = a / radius
+    if half_opening > MAX_HALF_OPENING_RAD:
+        raise ValueError(f"Shallow cylindrical panel half-opening a/R must be at most {MAX_HALF_OPENING_RAD:g} rad")
     if type(modes) is not int or modes < 1:
         raise ValueError("modes must be a positive integer")
     if quadrature is None:
@@ -147,7 +153,8 @@ def solve_panel(circumferential_half_arc_mm, axial_half_span_mm, radius_mm, thic
         "source": "Independent shallow cylindrical shell reconstruction",
         "model": {
             "circumferential_half_arc_mm": float(a), "axial_half_span_mm": float(b), "radius_mm": float(radius),
-            "half_opening_rad": float(a / radius), "thickness_mm": float(h), "young_mpa": float(young),
+            "half_opening_rad": float(half_opening), "max_half_opening_rad": MAX_HALF_OPENING_RAD,
+            "thickness_mm": float(h), "young_mpa": float(young),
             "poisson": float(nu), "modes_per_axis": modes, "gauss_points_per_axis": quadrature,
             "boundary": "Fully clamped full perimeter with two mirror cuts",
             "load": "Uniform dead pressure on the undeformed normal of the midsurface",

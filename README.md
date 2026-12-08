@@ -16,7 +16,7 @@
 | --- | --- |
 | 原生执行器与离线验封 | Windows x64、PowerShell 7（`pwsh`）和带 64 位 C# 编译器的 .NET Framework。 |
 | 原生建模、求解与读回 | 已启动的 SOLIDWORKS 桌面程序、已加载的 Simulation 插件及对应研究所需的授权。仓库有 SOLIDWORKS Simulation 2026 SP05.2 的实机记录。[实机验证记录](evaluation/verification.md) |
-| Python 评测与几何工具 | Python 3.11 或更新版本。按工具需要安装额外依赖，例如 STEP 截面检查所需的 `cadquery-ocp-novtk` 或 `cadquery-ocp`。[STEP 几何检查](skills/solidworks-static/references/step-sections.md) |
+| Python 评测与几何工具 | Python 3.11 或更新版本。按工具需要安装额外依赖，例如 STEP 截面检查所需的 `cadquery-ocp-novtk` 或 `cadquery-ocp`。截面、端边和重建适配层兼容 OCP 7 与 8。[STEP 几何检查](skills/solidworks-static/references/step-sections.md) |
 
 ## 快速开始
 

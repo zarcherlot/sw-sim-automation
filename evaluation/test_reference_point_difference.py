@@ -69,6 +69,25 @@ class ReferencePointDifference(unittest.TestCase):
         reference["metric"]["value_mode"] = "magnitude"
         self.assertEqual(point_comparison(observation, reference)["compliance"], "indeterminate")
 
+    def test_transient_comparison_needs_explicit_matching_seconds(self):
+        common = {
+            "model": dict(sha256="a"*64, configuration="Default", representation="solid"),
+            "load_case": dict(analysis_type="transient_thermal", result_step=2,
+                              material="isotropic", restraints=[], loads=["temperature"], connections=[]),
+            "metric": dict(quantity="temperature", component="T", aggregation="point", sampling="nodal",
+                           frame="model_global", region="sensor", surface="not_applicable", value_mode="signed", unit="C"),
+            "value": 36.,
+        }
+        actual = dict(common, numerically_valid=True)
+        reference = dict(common, source="Independent temperature history",
+                         tolerance=dict(absolute=0.,relative=0.,unit="C",source="Point tolerance"))
+        self.assertEqual(point_comparison(actual, reference)["compliance"], "indeterminate")
+        actual["load_case"] = dict(common["load_case"], time_s=.02)
+        reference["load_case"] = dict(common["load_case"], time_s=.2)
+        self.assertEqual(point_comparison(actual, reference)["issues"][0]["field"], "load_case.time_s")
+        reference["load_case"]["time_s"] = .02
+        self.assertEqual(point_comparison(actual, reference)["compliance"], "met")
+
     def test_score_named_frequency_and_temperature_with_independent_receipt(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

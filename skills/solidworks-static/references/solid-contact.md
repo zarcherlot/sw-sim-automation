@@ -4,7 +4,7 @@
 
 ## 重开与取点
 
-从保存的研究及其独立封存清单取得模型、CWR 和同名英文 OUT 的绝对路径与 SHA-256。原生研究内保存的结果目录须指向该 CWR。关闭该工作件后，工具会以只读方式从磁盘重新打开它，在内存中建立压力图，并在读完后关模、核对输入摘要。使用原生记录中的研究名、配置名和 CAD 实体名。
+从保存的研究及其独立封存清单取得模型和 CWR 的绝对路径与 SHA-256。若有同名 OUT，可一并传入路径和摘要。原生研究内保存的结果目录须指向该 CWR。关闭该工作件后，工具会以只读方式从磁盘重新打开它，在内存中建立压力图，并在读完后关模、核对输入摘要。使用原生记录中的研究名、配置名和 CAD 实体名。
 
 以下命令中的 `$request` 为 UTF-8 JSON，`$freshDir` 为新输出目录，`$tool` 为技能的 `scripts/sw-static.ps1`。
 
@@ -14,7 +14,8 @@ pwsh -NoProfile -File $tool -Action read-contact-pair -InputFile $request -Outpu
 
 | 请求字段 | 取值 |
 | --- | --- |
-| `model`, `model_sha256`, `cwr`, `cwr_sha256`, `listing`, `listing_sha256` | 已校验的 SLDPRT、CWR 及本研究 OUT，逐件配对 |
+| `model`, `model_sha256`, `cwr`, `cwr_sha256` | 已校验的 SLDPRT 和 CWR，逐件配对 |
+| `listing`, `listing_sha256` | 可选的同名 OUT 及其摘要 |
 | `study`, `configuration` | 已保存的研究和配置 |
 | `probe_side`, `probe_body`, `probe_xyz_mm` | `source` 或 `target`，该侧 CAD 实体名，以及原始全局毫米坐标的三元数组 |
 | `node_tolerance_mm` | 按 CAD 坐标、原生单精度读回误差与局部节点间距确定的匹配半径。所选面的候选节点须唯一 |
@@ -27,7 +28,7 @@ pwsh -NoProfile -File $tool -Action read-contact-pair -InputFile $request -Outpu
 
 对源面和目标面分别调用 `GetContactForcesAndFriction` 读取法向接触力的三个全局分量。每体的夹具面节点按节点号去重，在 CWR 的节点反力数组中分别累加。输出 `sides` 保留带符号的接触力、外力、支承力、全固面反力和每体残差。用两侧接触力的矢量和检查作用反作用，用每个实体的接触力、支承力与施加载荷之和检查该体平衡，再独立检查全模型外力平衡。四个残差模值中的最大值用于力门槛。从半模型换回全模型时，按实际对称方向处理力的各个分量。
 
-节点接触压力用 `CreatePlot(swsResultStress, swsStressComponentCP, MPa, false)` 建图，激活后用 `GetMinMaxResultValues` 读取极值和节点。常规应力查询有些版本对 CP 返回 5，仍可从压力图读取。工具检查压力非负及存在正压力。从 OUT 的最终活动接触力表核对不同接触单元号的数量与打印总数，并与 CWR 网格节点数相配。研究树返回的抑制状态原码、默认全局交互和本地接触定义均予保留，参与性可结合活动表和实际承载核对。
+节点接触压力用 `CreatePlot(swsResultStress, swsStressComponentCP, MPa, false)` 建图，激活后用 `GetMinMaxResultValues` 读取极值和节点。常规应力查询有些版本对 CP 返回 5，仍可从压力图读取。工具用正的压应力、两侧接触力和力平衡确认活动接触。有可解析 OUT 时再核对活动接触表与网格计数，支持活动单元数为零。没有可用 OUT 时，报告原生压力和力，零接触判定还需要有效的分离探针。缺少足够证据或原生值与 OUT 冲突时，保留 `undetermined` 并返回 2。间隙见证的范围仅限所选探针。
 
 对指定的节点对，计算源节点与目标节点的初始位置差，把两节点的位移差加到该矢量上，再向目标面外法向投影。一阶间隙为正表示分离。活动单元总数与局部间隙各有独立的取样范围。研究存在非匹配网格且需要整面互补性证据时，可用两侧面连接和位移把目标场插值到源面，注明实际压力的节点、面平均或积分点口径。
 

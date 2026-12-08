@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using SolidWorks.Interop.cosworks;
 using SolidWorks.Interop.sldworks;
@@ -60,6 +61,7 @@ public partial class StaticRunner {
         for(int i=0;i<lm.Count;i++){
             int ec,sel;
             var item=lm.GetLoadsAndRestraints(i,out ec); Check(ec,"Read contact-study boundary");
+            if(item.State!=0) continue;
             var restraint=item as ICWRestraint;
             if(restraint!=null) {
                 int type=restraint.RestraintType;
@@ -117,12 +119,19 @@ public partial class StaticRunner {
         return Enumerable.Range(0,3).Select(i=>nodes.Sum(n=>table[n][i])).ToArray();
     }
 
-    static object ContactGaps(object raw,ContactSideReading[] sides,double tol,Dictionary<int,double[]> u) {
+    class ContactGapReading {
+        public string name;
+        public ContactProbeReading source, target;
+        public double initial_gap_mm, linearized_gap_mm;
+        public double[] normal;
+    }
+
+    static List<ContactGapReading> ContactGaps(object raw,ContactSideReading[] sides,double tol,Dictionary<int,double[]> u) {
         var list=raw as IList; Require(list!=null,"gap_probes must be an array.");
         var normal=Numbers(sides[1].face.Normal);
         Require(sides[1].face.IGetSurface().IsPlane() && Math.Abs(Norm(normal)-1)<1e-7,
             "Gap witnesses need a planar target with an outward unit normal.");
-        var rows=new List<object>();
+        var rows=new List<ContactGapReading>();
         foreach(var obj in list){
             var f=ObjectAt(obj,"gap_probe");Keys(f,"name source_xyz_mm target_xyz_mm");
             var s=ReadContactNode(sides[0],FaceForceVector(f["source_xyz_mm"],"source_xyz_mm"),tol,u);
@@ -132,36 +141,53 @@ public partial class StaticRunner {
             Require(VectorDifference(sep,normal.Select(n=>n*g0).ToArray())<=2*tol && g0>=-2*tol,
                 "Gap nodes must project to the same point along the outward target normal.");
             var du=s.displacement_mm.Zip(t.displacement_mm,(a,b)=>a-b).ToArray();
-            rows.Add(new{name=TextField(f,"name"),source=s,target=t,initial_gap_mm=g0,
-                linearized_gap_mm=g0+du.Zip(normal,(a,b)=>a*b).Sum(),normal});
+            rows.Add(new ContactGapReading{name=TextField(f,"name"),source=s,target=t,initial_gap_mm=g0,
+                linearized_gap_mm=g0+du.Zip(normal,(a,b)=>a*b).Sum(),normal=normal});
         }
         return rows;
     }
 
-    static int ActiveContactCount(string listing,int nodes) {
+    static int? ActiveContactCount(string listing,int nodes) {
+        if(listing==null) return null;
         var text=File.ReadAllText(listing);
         var mesh=Regex.Match(text,@"\(NUMNP\)\s*=\s*(\d+)");
-        Require(mesh.Success && int.Parse(mesh.Groups[1].Value)==nodes,"Solver listing mesh node count differs.");
+        if(mesh.Success) Require(int.Parse(mesh.Groups[1].Value)==nodes,"Solver listing mesh node count differs.");
         string heading="FORCES ON THE ACTIVE CONTACT ELEMENT(S)";
         int at=text.LastIndexOf(heading,StringComparison.Ordinal);
-        Require(at>=0,"English static listing lacks the final active-contact force table.");
+        if(at<0 || !mesh.Success) return null;
         string table=text.Substring(at);
         var total=Regex.Match(table,@"TOTAL NUMBER OF ACTIVE CONTACT ELEMENT\(S\)\s*=\s*(\d+)");
         Require(total.Success,"Missing active contact element total.");
         int active=int.Parse(total.Groups[1].Value);
         var rows=Regex.Matches(table.Substring(0,total.Index),@"(?m)^\s*(\d+)\s+\d+\s+\d+\s+[-+.\d]+E[-+]\d+");
-        Require(active>0 && rows.Cast<Match>().Select(m=>m.Groups[1].Value).Distinct().Count()==active,
-            "Final active contact rows do not match the printed positive count.");
+        Require(rows.Cast<Match>().Select(m=>m.Groups[1].Value).Distinct().Count()==active,
+            "Final active contact rows do not match the printed count.");
         return active;
+    }
+
+    static double[] ContactPressure(ICWResults results,out int error) {
+        try {
+            var plot=results.CreatePlot(2,13,3,false,out error);
+            if(error!=0 || plot==null) return null;
+            error=plot.ActivatePlot();
+            if(error!=0) return null;
+            var cp=Numbers(plot.GetMinMaxResultValues(out error));
+            return error==0 && cp.Length==4 && cp.All(Finite) ? cp : null;
+        } catch(COMException ex) { error=ex.ErrorCode; return null; }
     }
 
     static void ReadContactPair(string input,string dir) {
         var r=ReadObject(input);
-        Keys(r,"model model_sha256 cwr cwr_sha256 listing listing_sha256 study configuration probe_side probe_body probe_xyz_mm node_tolerance_mm balance_relative_tolerance","gap_probes");
-        string model=Path.GetFullPath(TextField(r,"model")),cwr=Path.GetFullPath(TextField(r,"cwr")),listing=Path.GetFullPath(TextField(r,"listing"));
-        string modelHash=TextField(r,"model_sha256"),cwrHash=TextField(r,"cwr_sha256"),listingHash=TextField(r,"listing_sha256");
-        Require(SameDigest(Hash(model),modelHash)&&SameDigest(Hash(cwr),cwrHash)&&SameDigest(Hash(listing),listingHash),"Pinned model, CWR or OUT differs.");
-        Require(string.Equals(Path.GetFileName(listing),Path.ChangeExtension(Path.GetFileName(cwr),".OUT"),StringComparison.OrdinalIgnoreCase),
+        Keys(r,"model model_sha256 cwr cwr_sha256 study configuration probe_side probe_body probe_xyz_mm node_tolerance_mm balance_relative_tolerance",
+            "gap_probes listing listing_sha256");
+        Require(r.ContainsKey("listing")==r.ContainsKey("listing_sha256"),"Supply both listing and listing_sha256.");
+        string model=Path.GetFullPath(TextField(r,"model")),cwr=Path.GetFullPath(TextField(r,"cwr"));
+        string listing=r.ContainsKey("listing")?Path.GetFullPath(TextField(r,"listing")):null;
+        string modelHash=TextField(r,"model_sha256"),cwrHash=TextField(r,"cwr_sha256");
+        string listingHash=listing==null?null:TextField(r,"listing_sha256");
+        Require(SameDigest(Hash(model),modelHash)&&SameDigest(Hash(cwr),cwrHash)
+                &&(listing==null||SameDigest(Hash(listing),listingHash)),"Pinned model, CWR or OUT differs.");
+        Require(listing==null||string.Equals(Path.GetFileName(listing),Path.ChangeExtension(Path.GetFileName(cwr),".OUT"),StringComparison.OrdinalIgnoreCase),
             "OUT must have the same result basename as the CWR.");
         double tol=Number(r["node_tolerance_mm"],"node_tolerance_mm"),balanceTol=Number(r["balance_relative_tolerance"],"balance_relative_tolerance");
         Require(tol>0&&balanceTol>0,"Use positive coordinate and force tolerances.");
@@ -193,44 +219,60 @@ public partial class StaticRunner {
             var res=st.Results;Require(res!=null,"Missing static contact results.");
             var u=ContactValues(res.GetTranslationalDisplacement(1,null,0,out ec),5);Check(ec,"Read nodal displacements (mm)");
             var rf=ContactValues(res.GetReactionForcesAndMoments(1,null,0,out ec),9);Check(ec,"Read reactions (N)");
+            int? active=ActiveContactCount(listing,st.Mesh.NodeCount);
+            var forceCodes=new List<int>();
             foreach(var side in sides){
-                var force=Numbers(res.GetContactForcesAndFriction(1,null,new object[]{side.face},0,0,out ec));
-                Check(ec,"Read side-specific normal contact force");
-                Require(force.Length==4 && force.All(Finite),"Unexpected signed contact vector.");
-                side.contact=force.Take(3).ToArray();side.reaction=ContactSum(rf,side.support);
-                side.residual=Enumerable.Range(0,3).Select(i=>side.applied[i]+side.reaction[i]+side.contact[i]).ToArray();
+                double[] force;
+                try { force=Numbers(res.GetContactForcesAndFriction(1,null,new object[]{side.face},0,0,out ec)); }
+                catch(COMException ex) { ec=ex.ErrorCode; force=new double[0]; }
+                forceCodes.Add(ec);
+                if(ec==0 && force.Length==4 && force.All(Finite)) side.contact=force.Take(3).ToArray();
+                else if(active==0) side.contact=new double[3];
+                side.reaction=ContactSum(rf,side.support);
+                if(side.contact!=null)
+                    side.residual=Enumerable.Range(0,3).Select(i=>side.applied[i]+side.reaction[i]+side.contact[i]).ToArray();
             }
             var checkedSide=sides[role=="source"?0:1];
             Require(checkedSide.body.Name==TextField(r,"probe_body"),"Probe side belongs to another CAD body.");
             var probe=ReadContactNode(checkedSide,FaceForceVector(r["probe_xyz_mm"],"probe_xyz_mm"),tol,u);
             var gaps=r.ContainsKey("gap_probes")?ContactGaps(r["gap_probes"],sides,tol,u):null;
-            int active=ActiveContactCount(listing,st.Mesh.NodeCount);
-            // The nodal contact pressure plot can yield CP even when the general stress getter rejects this component.
-            var plot=res.CreatePlot(2,13,3,false,out ec);Check(ec,"Create nodal contact-pressure plot (MPa)");
-            Require(plot!=null,"Missing native pressure plot.");Check(plot.ActivatePlot(),"Activate contact pressure");
-            var cp=Numbers(plot.GetMinMaxResultValues(out ec));Check(ec,"Contact pressure plot extrema");
-            Require(cp.Length==4&&cp.All(Finite),"Unexpected contact pressure plot result.");
-            var pairResidual=sides[0].contact.Zip(sides[1].contact,(a,b)=>a+b).ToArray();
+            var cp=ContactPressure(res,out ec);
+            bool hasForces=sides.All(s=>s.contact!=null);
+            var pairResidual=hasForces?sides[0].contact.Zip(sides[1].contact,(a,b)=>a+b).ToArray():null;
             var globalResidual=Enumerable.Range(0,3).Select(i=>sides.Sum(x=>x.applied[i]+x.reaction[i])).ToArray();
             double scale=sides.Sum(x=>Norm(x.applied));
-            double relative=new[]{Norm(pairResidual),Norm(globalResidual),Norm(sides[0].residual),Norm(sides[1].residual)}.Max()/scale;
-            passed=cp[1]>=0 && cp[3]>0 && relative<=balanceTol;
+            double? relative=hasForces?(double?)new[]{Norm(pairResidual),Norm(globalResidual),Norm(sides[0].residual),Norm(sides[1].residual)}.Max()/scale:null;
+            bool noContactForce=hasForces && sides.All(s=>Norm(s.contact)<=scale*balanceTol);
+            bool positivePressure=cp!=null && cp[1]>=0 && cp[3]>0;
+            bool zeroPressure=cp!=null && cp[1]==0 && cp[3]==0;
+            bool separatedAtProbes=gaps!=null && gaps.Count>0 && gaps.All(g=>g.linearized_gap_mm>2*tol);
+            string activity="undetermined";
+            if(active!=0 && positivePressure && hasForces && sides.All(s=>Norm(s.contact)>0)) activity="active";
+            if(noContactForce && (active==0 && (cp==null||zeroPressure)
+                                  || active==null && zeroPressure && separatedAtProbes))
+                activity="no_active_contact_detected";
+            passed=activity!="undetermined" && relative.HasValue && relative.Value<=balanceTol;
             result=new{model_sha256=modelHash,cwr_sha256=cwrHash,listing_sha256=listingHash,study=st.Name,configuration=st.ConfigurationName,step=1,
                 nodes=st.Mesh.NodeCount,elements=st.Mesh.ElementCount,contact_name=pair.ContactName,contact_type=pair.ContactSetType,
                 contact_option=pair.Options,contact_state_raw=pair.State,friction=pair.IncludeFriction2,global_contact_raw=global,mesh_compatibility=compat,
                 global_entries=defaults.Select(c=>new{name=c.ContactName,type=c.ContactComponentType,global=c.GlobalContact2,state_raw=c.State}).ToArray(),
-                active_contact_elements=active,boundaries,sides=sides.Select((side,i)=>new{role=i==0?"source":"target",body=side.body.Name,face_box_m=Numbers(side.face.GetBox()),
+                active_contact_elements=active,contact_activity=activity,
+                listing_status=listing==null?"not_supplied":(active.HasValue?"count_verified":"unsupported_listing"),
+                contact_force_return_codes=forceCodes,contact_pressure_return_code=ec,separated_at_probes=separatedAtProbes,
+                boundaries,sides=sides.Select((side,i)=>new{role=i==0?"source":"target",body=side.body.Name,face_box_m=Numbers(side.face.GetBox()),
                     face_nodes=side.nodes.Count,applied_N=side.applied,contact_N=side.contact,support_N=side.reaction,support_nodes=side.support.Count,
                     fixed_face_reaction_N=ContactSum(rf,side.fixedNodes),fixed_face_nodes=side.fixedNodes.Count,body_equilibrium_residual_N=side.residual}).ToArray(),
-                probe_side=role,probe,gap_probes=gaps,pressure_min_MPa=cp[1],pressure_max_MPa=cp[3],pressure_min_node=PositiveMeshIndex(cp[0]),pressure_max_node=PositiveMeshIndex(cp[2]),
+                probe_side=role,probe,gap_probes=gaps,pressure_min_MPa=cp==null?(double?)null:cp[1],pressure_max_MPa=cp==null?(double?)null:cp[3],
+                pressure_min_node=positivePressure?(int?)PositiveMeshIndex(cp[0]):null,pressure_max_node=positivePressure?(int?)PositiveMeshIndex(cp[2]):null,
                 action_reaction_residual_N=pairResidual,external_equilibrium_residual_N=globalResidual,
                 max_relative_force_residual=relative,balance_relative_tolerance=balanceTol,passed};
         }finally{
             if(owned)sw.CloseDoc(doc.GetTitle());
             if(previous!=null){int ec=0;sw.ActivateDoc3(previous.GetTitle(),false,0,ref ec);}
         }
-        Require(SameDigest(Hash(model),modelHash)&&SameDigest(Hash(cwr),cwrHash)&&SameDigest(Hash(listing),listingHash),"Contact readback changed an input.");
+        Require(SameDigest(Hash(model),modelHash)&&SameDigest(Hash(cwr),cwrHash)
+                &&(listing==null||SameDigest(Hash(listing),listingHash)),"Contact readback changed an input.");
         Write(Path.Combine(dir,"contact-pair.json"),result);
-        Require(passed,"Signed contact balance or compressive pressure check failed.");
+        Require(passed,"Contact activity or signed force balance lacks sufficient evidence.");
     }
 }

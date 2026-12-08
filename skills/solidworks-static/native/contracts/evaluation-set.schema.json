@@ -161,6 +161,26 @@
                   "string",
                   "null"
                 ]
+              },
+              "reason_code": {
+                "type": "string",
+                "minLength": 1
+              },
+              "nominal_margin": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "nominal_gap": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "detail": {
+                "type": "string"
               }
             },
             "required": [
@@ -267,10 +287,20 @@
                 "items": {
                   "properties": {
                     "compliance": {
-                      "const": "met"
+                      "enum": [
+                        "met",
+                        "not_requested"
+                      ]
                     },
                     "validity": {
                       "const": "valid"
+                    }
+                  }
+                },
+                "contains": {
+                  "properties": {
+                    "compliance": {
+                      "const": "met"
                     }
                   }
                 }

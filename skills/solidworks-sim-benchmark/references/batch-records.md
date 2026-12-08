@@ -49,18 +49,18 @@ python -B $batchTool --batch $ledger record-review-results $taskId $comparisonJs
 - `root: frozen_skill` 的直接依赖引用按批次冻结清单和磁盘摘要核对。可单独登记某件已批准的辅助工具。该件的 `approved_dependency_roots` 为每个工具根记录数据集内目录和指定文件的 SHA-256，验封仅接受已登记文件。
 - 已有交付的 `input_snapshot_files` 按批准输入清单校验。顶层 `input_manifest` 的旧式相对引用须精确解析到该件批准的 `input-manifest.json`。
 - `check-handoff` 核对输入和交接文件完整性。主会话按工况选择冻结运行时的验封入口。静力原生重放可用 `sw-static.ps1 -Action verify`。批次采用原生网格和独立模态求解时，使用该批次的模态验封入口核对 CWR、重开节点和连接、转译输入重放及独立模态证据，并查验材料和支承的读回记录。用 `native_result_scope` 和 `method` 记录各自来源。独立验封 JSON 至少登记 `task_id`、`case_thread_id`、`inputs_verified: true`、`native_reopen_verified: true`、`case_result`、`case_result_sha256`，以及本次工况的实际核验结论。
-- 评测回合将评分 JSON 写在封存工件之外，包含 `task_id`、`review_key`、`numerical_status`（`met`、`unmet` 或 `indeterminate`）、`independent_verification` 和 `independent_verification_sha256`。按现有独立评分入口及数据集源档生成实际参考、取值口径与偏差。主 session 传入已验封记录及其 SHA-256。
+- 评测回合将评分 JSON 写在封存工件之外，包含 `task_id`、`review_key`、`numerical_status`（`met`、`unmet` 或 `indeterminate`）、`independent_verification` 和 `independent_verification_sha256`。按现有独立评分入口及数据集源档生成实际参考、取值口径与偏差。主 session 传入已验封记录及其 SHA-256。只有独立验封明确包含布尔值 `physical_checks_passed: true`，台账才接受 `met` 或 `unmet`。
 - 频率评测从独立验封的 `metrics` 取值，按工况、模态编号、振型和单位核对发布表格的行。发布表同时给出理论值和软件结果时，沿用任务指定的比较列并保留另一列。发布未给验收容差时，数值达标结论填 `indeterminate`，网格和约束门槛单独报告。
 
 ## 沉淀记录
 
-退出码成功的普通检查仅支撑本件或脚本测试。若 `assessment.json` 提供 `part_regressions`，每项用 `path` 和 `sha256` 指向独立的零件回归报告。报告写入版本 1、实际 `task_id`、`approved_model`、`verification`、`comparison` 文件引用及执行时的 `implementation` 文件摘要。将验封、评分、报告和批准 CAD 归档到当前台账目录下。登记 `inputs_verified`、`native_reopen_verified` 和通过的 `numerical_status`。独立验封应固定 `approved_model_sha256` 并确认物理检查，评分要绑定同一验封摘要。台账比较批准 CAD 与改动文件的摘要，满足要求才登记 `cross_part_verified`。只有本案测试时登记 `case_only`。
+退出码成功的普通检查仅支撑本件或脚本测试。若 `assessment.json` 提供 `part_regressions`，每项用 `path` 和 `sha256` 指向独立的零件回归报告。报告写入版本 1、实际 `task_id`、`approved_model`、`verification`、`comparison` 文件引用及执行时的 `implementation` 文件摘要。将验封、评分、报告和批准 CAD 归档到当前台账目录下。登记 `inputs_verified`、`native_reopen_verified` 和通过的 `numerical_status`。独立验封应固定 `approved_model_sha256` 并确认物理检查，评分要绑定同一验封摘要。在报告的 `geometry.reviewed` 列出本件全部批准 CAD 的几何收据，在 `geometry.regression` 引用回归件收据。引用均带路径与 SHA-256，几何收据应从 STEP `--geometry-identity` 或原生 `inspect` 独立量测，并绑定实际 CAD 摘要。台账比较体积、面积及双方可用的表面回转惯量特征，再核对实际验封、评分和实现版本。仅重导出、重命名或改 STEP 文件头的副本不能登记为 `cross_part_verified`。已有工件不足以区分几何时保留 `case_only`。
 
 给每件保存 `task_id`、当前 `review_key` 和 `code`、`skill` 两项。每项包含 `decision`（`applied` 或 `no_change`）和有证据的 `reason`。已实施的项添加 `files` 列表，使用实际修改文件的绝对路径。顶层 `checks` 记录实际运行的 `command`、`exit_code` 和可选的结果说明。工具把结论、修改文件的摘要和验证结果写入台账，并按实际完成状态推进。没有通用改动时，分别写清判断依据。
 
 ## 实验 Excel
 
-`experiment-tracker.json` 配置发布清单、工作簿和已核实的旧实验。可用 `source_root` 指定发布根目录，用 `batch_ledgers` 指定台账路径列表，路径相对于配置文件解析。台账状态落盘后刷新已配置的工作簿。总览显示发布清单和最近进度，实验结果保留各批次、工况和指标。台账可用 `experiment_tracker` 指定相对台账目录或绝对路径的配置文件。
+`experiment-tracker.json` 配置发布清单、工作簿和已核实的旧实验。可用 `source_root` 指定发布根目录，用 `batch_ledgers` 指定台账路径列表，路径相对于配置文件解析。批次台账按已核实的 `source_root` 或 `source_catalog_sha256` 关联发布。两项均提供时分别核对。旧台账应依据原发布证据补齐身份才能进入总览。台账状态落盘后刷新已配置的工作簿。总览显示发布清单和最近进度，实验结果保留各批次、工况和指标。台账可用 `experiment_tracker` 指定相对台账目录或绝对路径的配置文件。
 
 `excel_refresh.status` 为 `updated` 时返回工作簿路径。`pending` 表示工作簿读取、构建或替换失败，返回原因，已提交的台账记录仍然有效。文件解除占用后再执行 `next` 即会补刷。台账和工作簿已同步时，`next` 直接返回当前行动。需要单独重建时，将技能目录和批次根目录的绝对路径分别设为 `$skillDir` 和 `$runsDir`。
 

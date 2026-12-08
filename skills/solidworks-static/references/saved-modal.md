@@ -37,7 +37,7 @@ python -X utf8 -B $modalBenchmark $inputDirectory $newOutput step-response proje
 
 ## 矩形厚壳的压力模态投影
 
-当保存研究为单一居中、等厚、各向同性线弹性矩形板，且中面平行于全局 XY、边平行于 X/Y 时，可以用 `plate-projection` 生成阶跃或给定曲线的广义载荷。程序沿用重开直边 Tri6 节点与连接表。适用工况的 UX、UY、RZ 在整个中面受限，UZ 在周边受限，两条恒 X 边约束 RX，两条恒 Y 边约束 RY。均布的全局 Z 向压力覆盖全板。提交前从研究读回这些自由度、参考平面、材料、厚度、压力符号和活动接触，再对照节点选区。
+当保存研究为单一居中、等厚、各向同性线弹性矩形板，且中面平行于全局 XY、边平行于 X/Y 时，可以用 `plate-projection` 生成阶跃或给定曲线的广义载荷。程序沿用重开直边 Tri6 节点与连接表。适用工况的 UX、UY、RZ 在整个中面受限，UZ 在周边受限，两条恒 X 边约束 RX，两条恒 Y 边约束 RY。均布的全局 Z 向压力覆盖全板。用 `read-plate-boundaries` 从保存的静力参考或模态时程研究读回物理定义。JSON 请求包含 `model`、`model_sha256`、`cwr`、`cwr_sha256`、`study`、`configuration` 和 `analysis`（`static` 或 `modal_transient`）。输出 `plate-binding.json`、`mesh-receipt.json`、`selections.json`、节点及连接 CSV。时程载荷乘数仍按保存的数据核对。
 
 ~~~powershell
 python -B -X utf8 $modalBenchmark $inputDirectory $projectionDirectory plate-projection plate.json
@@ -49,8 +49,8 @@ python -B -X utf8 $modalBenchmark $projectionDirectory $newHistory step-response
 | 字段 | 来源与含义 |
 | --- | --- |
 | `configuration`、`response` | 配置名及现有模态响应卡的研究名、保留阶数、阻尼、初值、载荷表、时长、积分步长和可选保存步。由程序填入 `modes` 与 `channels`。 |
-| `mesh` | `nodes`、`elements` 为带表头的原生节点和 Tri6 连接 CSV。用 `receipt` 引用含 `nodes_sha256`、`elements_sha256`、`nodes`、`elements`、`element_slots` 的重开记录。用 `binding` 引用含 `study`、`ConfigurationName` 的模型及 CWR 绑定记录。 |
-| `mesh.selections`、`selection_names` | 前者引用已导出的活动节点选区。支持按 `Name` 和 `sel[].ids` 记录的列表，以及读回的 `boundaries[].Name`、`selected[].nodes`。后者将 `rx_on_x_edges`、`ry_on_y_edges`、`uz_perimeter`、`ux_uy_rz_full`、`pressure_full` 分别映射到实际名称。程序对照整个中面及真实外边节点并核对压力积分面积。 |
+| `mesh` | `nodes`、`elements` 为带表头的原生节点和 Tri6 连接 CSV。用 `receipt` 引用含 `nodes_sha256`、`elements_sha256`、`nodes`、`elements`、`element_slots` 的重开记录。用 `binding` 引用含 `study`、`ConfigurationName`、`saved_plate` 的模型及 CWR 绑定记录。核对实际居中壳、厚度、材料和接触数量。 |
+| `mesh.selections`、`selection_names` | 前者引用已导出的活动节点选区。支持按 `Name` 和 `sel[].ids` 记录的列表，以及读回的 `boundaries[].Name`、`selected[].nodes`。后者将 `rx_on_x_edges`、`ry_on_y_edges`、`uz_perimeter`、`ux_uy_rz_full`、`pressure_full` 分别映射到实际名称。同时核对每条保存约束的类型、实际启用的自由度、零约束量、参考系和均压的符号及单位。程序对照整个中面及真实外边节点并核对压力积分面积。 |
 | `plate` | `young_Pa`、`poisson`、`density_kg_m3`、`thickness_m` 为研究材料和厚度。`pressure_global_z_Pa` 为有符号的全幅均压，`shear_factor` 为独立计算采用的剪切修正系数，例如均质矩形截面的 5/6。 |
 | `geometry_tolerance_m`、`probe_node_id` | 前者用于检查共面、边界、二次边中点和矩形覆盖。后者从测点物理坐标绑定到当档的节点号。 |
 | 可选 `native_layers` | 引用同节点、同连接的静力 `mesh_receipt`、`rotations` 和四张 `top_sx`、`top_sy`、`bottom_sx`、`bottom_sy` 的 MPa 表。`rotation_unit` 从实际调用取 `rad` 或 `deg`。`match_atol_MPa`、`match_rtol` 是本次壳层恢复核验的内部误差界。 |
@@ -140,7 +140,7 @@ python -X utf8 -B $modalBenchmark $inputDirectory $newOutput pressure-psd projec
 - `probe-advanced` 运行一次明确批准的授权或能力检查。试算记录保留 `RunAnalysis` 返回值、调用前后 CWR 摘要和程序版本。已经取得错误 22 后，网格出口使用 `export-modal-mesh`。
 - `export-modal-mesh` 只在批准零件的副本上划分网格，保存并重开同一份 CWR。对照原生节点和连接表的摘要。材料、约束、选面和读回前后的研究身份都有记录。
 - 求解前核对现场和重开的全局交互、局部接触集、部件覆盖设置和参与体数。通用线弹性移交接受无待转译交互的零件。对多体粘结、接触、耦合、软弹簧或热预载，应选用适配的专项入口并提供证据。旧归档仅在单材料区且网格内单连通的条件下可重放，`contact_scope` 记载证据等级。
-- 将经核对的 CalculiX Windows 可执行文件放入冻结版本的 `solver/ccx_static.exe`，记录来源和摘要。Python 需要 NumPy 和 SciPy。采用梁特征值求解时也归档批准的截面、端点、自由度和材料依据。
+- 选用 CalculiX 的研究需提供批准的 `solver_sha256`。可用 `solver_path` 指定可执行文件，缺省用运行时的 `solver/ccx_static.exe`。只含 `beam` 的求解或验封仅使用 NumPy、SciPy 和批准的原生网格。梁的截面面积和绕轴极惯量均与源 CAD 的单位密度质量属性核对。显式提供的等效极惯量和截面尺寸也要经过核对。独立验封输出的 `observations` 按指标 ID 标记，可直接送入配套仓库的 `compare-metrics`。
 
 ## 装配实体频率研究
 

@@ -1,5 +1,6 @@
 """Projected measurements on an independently defined, oblique transient field."""
 import hashlib
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -8,7 +9,7 @@ import unittest
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from measure_impact_frame import measure
+from measure_impact_frame import measure, pack_native
 
 
 class ImpactFrameTest(unittest.TestCase):
@@ -73,6 +74,45 @@ class ImpactFrameTest(unittest.TestCase):
             self.read(axis=self.axis, end_nodes=self.ends[::-1])
         with self.assertRaisesRegex(ValueError, "distinct existing"):
             self.read(axis=self.axis, end_nodes=(17, 170))
+
+    def test_float32_clock_uses_its_recorded_encoding(self):
+        with np.load(self.path) as archive:
+            fields = dict(archive)
+        fields["time_s"] = fields["time_s"].astype(np.float32)
+        np.savez(self.path, **fields)
+        self.checksum = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        reading = self.read(axis=self.axis, end_nodes=self.ends)
+        self.assertEqual(reading["source_frame_index_zero_based"], 1)
+        self.assertEqual(reading["clock"]["stored_time_dtype"], "float32")
+        self.assertAlmostEqual(reading["axial_projection"]["end_pair"]["deformed_separation_mm"], 3.2)
+        with self.assertRaisesRegex(ValueError, "No stored frame"):
+            measure(self.path, self.checksum, self.event, .036, [], axis=self.axis)
+
+    def test_pack_native_binds_mesh_clock_and_field_files(self):
+        root = self.path.parent
+
+        def pin(name, data):
+            (root/name).write_bytes(data)
+            return dict(path=name,sha256=hashlib.sha256(data).hexdigest())
+
+        nodes = pin("nodes.csv",b"id,x_m,y_m,z_m\n17,0,0,0\n5,0.01,0,0\n7,0,0.01,0\n2,0,0,0.01\n")
+        elements = pin("elements.csv",b"id,c1,c2,c3,c4\n1,17,5,7,2\n")
+        frame = pin("step.csv",b"id,ux_mm,uy_mm,uz_mm\n5,-1,0,0\n7,0,0,0\n17,0,0,0\n2,0,0,0\n")
+        definition = dict(schema_version=1,result_scope="reopened_nodal_displacements",
+                          displacement=dict(clock="physical_seconds",frame="model_global",nodes=nodes,elements=elements,
+                              mesh=dict(nodes=4,elements=1,element_width=5,nodes_sha256=nodes["sha256"],
+                                        elements_sha256=elements["sha256"]),
+                              frames=[dict(frame,step=1,time_s=self.event)]))
+        receipt = pin("drop-study.json",json.dumps(definition).encode())
+        destination=root/"native.npz"
+        pack_native(root/receipt["path"],receipt["sha256"],destination)
+        reading=measure(destination,hashlib.sha256(destination.read_bytes()).hexdigest(),self.event,0,[5])
+        self.assertEqual(reading["whole_nodal_resultant_mm"]["maximum"]["node_id"],5)
+        with np.load(destination) as result:
+            np.testing.assert_array_equal(result["xyz0_mm"][result["nodes_id"]==5],[[10,0,0]])
+        (root/"step.csv").write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError,"[Ff]ingerprint|SHA-256"):
+            pack_native(root/receipt["path"],receipt["sha256"],root/"changed.npz")
 
     def test_requested_frame_must_exist(self):
         with self.assertRaisesRegex(ValueError, "No stored frame at physical time"):

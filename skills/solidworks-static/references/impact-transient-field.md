@@ -6,9 +6,20 @@
 
 保存每档真实求解返回码、工作件、CWR 及重开的节点和连通。授权失败时，如能复开网格，保留网格来源并登记原生场的可用范围。独立求解应另外核对材料换算、正法向接触力、冲量与动量、能量及实际空间和时间离散。保存的材料曲线与题面分支有差异时，在同一采样口径上分开登记。根据轨迹确认目标时刻是否仍在接触。虚拟卸载外形使用单独的场文件及准静态假设，和瞬时场、物理试验外形分别配对。
 
+## 原生读回与副本复算
+
+`read-drop-study` 的 JSON 请求包含绝对路径 `model`、`model_sha256`、`study`、`configuration`。提供同一保存研究的 `cwr` 和 `cwr_sha256` 时，工具从重开的实体网格和原生保存步导出所有全局节点位移。每一步需具备物理秒和完整节点覆盖。只查定义时省略 CWR 字段。若仅需核验已保存网格，可加 `mesh_only: true`。原生位移接口未提供时钟时，可用 `saved_step_times` 引用实际保存步时钟的绝对路径与摘要。该版本 1 文件含 `cwr_sha256` 与按原生步索引排列的 `step_times_s`，每个时间均须对应实际保存步。靶面与速度或重力方向的几何选择按界面和批准 CAD 独立核对。
+
+`rerun-drop` 接受相同研究身份与可选的 `nominal_mesh_mm`，在新目录的工作副本上建网、求解与重开。求解器返回码与归档结果范围见 `solver.json` 和 `drop-study.json`。用后者的 SHA-256 将原生场打包为测量入口使用的 NPZ。
+
+~~~powershell
+pwsh -NoProfile -File $native -Action read-drop-study -InputFile $request -OutputDirectory $newRun
+python -B $tool pack-native $dropReceipt --sha256 $receiptHash --output $archive
+~~~
+
 ## 从保存的瞬时场复读
 
-对已核对拓扑和量纲的 NPZ，用 [measure_impact_frame.py](../scripts/measure_impact_frame.py) 从全节点物理时钟直接定位一帧。输入数组包括一维的全局物理秒 `time_s`、稳定节点号 `nodes_id`、基准坐标 `xyz0_mm`（节点 × 3），以及 `u_mm`（时刻 × 节点 × 3）。只有已保存的时刻可用于该入口。必要时重算并保存缺失的时刻，或另行登记有明确插值依据的范围。
+对已核对拓扑和量纲的 NPZ，用 [measure_impact_frame.py](../scripts/measure_impact_frame.py) 从全节点物理时钟直接定位一帧。输入数组包括一维的全局物理秒 `time_s`、稳定节点号 `nodes_id`、基准坐标 `xyz0_mm`（节点 × 3），以及 `u_mm`（时刻 × 节点 × 3）。只有已保存的时刻可用于该入口。用输入时钟的数值精度匹配目标时刻，保留实际存储秒值。必要时重算并保存缺失的时刻，或另行登记有明确插值依据的范围。
 
 ```powershell
 python -B $tool $archive --sha256 $archiveHash --event-time-s $firstContactSeconds --elapsed-ms $elapsedMs --probe-node $boundProbeNode --output $report

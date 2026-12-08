@@ -1,10 +1,13 @@
 import copy
 import csv
 import math
+import shutil
+import subprocess
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 try:
     import numpy as np
@@ -14,7 +17,7 @@ except ImportError:
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills/solidworks-static/scripts"))
 from modal_beam import fixed_degrees, native_line_data, solve_beam, xy_subspace_alignment
-from modal_benchmark import measured, solve_level
+from modal_benchmark import compute, measured, seal, solve_level, verify
 from modal_ccx import digest, read, write
 
 
@@ -74,12 +77,33 @@ def make_native(folder, segments, config):
                                         "translation": [0, 0, 0], "rotation": [0, 0, 0]}})
     material = {"model_type": 0, "properties_SI": {key: {"value": value, "temperature_curve": False}
                 for key, value in (("EX", E), ("NUXY", 0.3), ("DENS", DENSITY))}}
-    write(folder/"definition.json", {"mesh_type": 4, "solid_geometry": [{"volume_m3": 4*WIDTH**2}],
+    inertia = WIDTH**4/12
+    transverse = inertia + WIDTH**2/12
+    solids = []
+    for x, y in AXES:
+        props = [.5*x,.5*y,Z,WIDTH**2,0.,WIDTH**2,
+                 2*inertia if x else transverse,2*inertia if y else transverse,transverse,0.,0.,0.]
+        solids.append({"volume_m3":WIDTH**2,"unit_density_mass_properties":props})
+    write(folder/"definition.json", {"mesh_type": 4, "solid_geometry": solids,
                                     "materials": [{"BeamType": 0, "BeamEnd1ConnectionType": 0, "BeamEnd2ConnectionType": 0,
                                                    "material": material}], "boundaries": fixtures})
 
 
 class PlaneBeamModesTests(unittest.TestCase):
+    def test_same_area_rectangular_beam_has_incompatible_polar_inertia(self):
+        with TemporaryDirectory() as folder:
+            native = Path(folder)
+            config = settings()
+            make_native(native, 2, config)
+            definition_file = native/"definition.json"
+            definition = read(definition_file)
+            # 10 by 40 mm has the area of the 20 mm square.
+            definition["solid_geometry"][0]["unit_density_mass_properties"][6] = (40*10**3+10*40**3)/12e12
+            definition_file.unlink()
+            write(definition_file, definition)
+            with self.assertRaisesRegex(ValueError, "polar inertia"):
+                native_line_data(native, config)
+
     def test_benchmark_keeps_full_order_and_cross_mesh_subspaces(self):
         config = settings()
         with TemporaryDirectory() as temp:
@@ -114,6 +138,69 @@ class PlaneBeamModesTests(unittest.TestCase):
             card["metrics"][0]["modes"] = [5]
             with self.assertRaisesRegex(ValueError, "outside the XY family"):
                 measured(card, runs, root)
+
+    def test_beam_only_run_verifies_and_pairs_without_calculix(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            inputs, attempt = root/"approved", root/"attempt"
+            inputs.mkdir()
+            source = inputs/"part.sldprt"
+            source.write_bytes(b"approved beam geometry fixture")
+            study = {"name":"Frequency","configuration":"Fixture","calculation":dict(settings(),engine="beam")}
+            card = {"task_id":"beam_case","model":source.name,"model_sha256":digest(source),"studies":[study],
+                    "metrics":[{"key":"first","study_id":"Frequency","modes":[1]}],
+                    "frequency_mesh_relative":.02,"translation_constraint_relative":1e-8,
+                    "solver_method":"independent beam","design_revision":"r2","run_id":"beam-r2"}
+            write(inputs/"task.json",card)
+            write(inputs/"input-manifest.json",{"files":[{"path":path.name,"sha256":digest(path),"bytes":path.stat().st_size}
+                                                          for path in (source,inputs/"task.json")]})
+
+            def fixture_native(request, native, _log):
+                approved = read(request)
+                make_native(native,6 if approved["mesh_scale"]==1 else 9,study["calculation"])
+                shutil.copytree(native/"mesh-reopened",native/"mesh-live")
+                write(native/"request.json",approved)
+                summary_file = native/"modal-run.json"
+                summary = read(summary_file)
+                summary.update(study=study["name"],configuration=study["configuration"],
+                               source_sha256=card["model_sha256"],mesh_scale=approved["mesh_scale"],
+                               native_solver_invoked=False)
+                summary_file.unlink()
+                write(summary_file,summary)
+                definition_file = native/"definition.json"
+                definition = read(definition_file)
+                definition.update(study=study["name"],configuration=study["configuration"],
+                                  contact={"global_contact":"free","local_sets":0})
+                for boundary in definition["boundaries"]:
+                    support = study["calculation"]["supports"][boundary["Name"]]
+                    boundary["selected"] = [{"nodes":None,"geometry":{"kind":"vertex","xyz_m":point}}
+                                            for point in support["points_m"]]
+                definition_file.unlink()
+                write(definition_file,definition)
+
+            receipt = root/"verification.json"
+            with patch("modal_benchmark.native_mesh",side_effect=fixture_native), \
+                 patch("modal_benchmark.approved_solver",side_effect=AssertionError("CCX was consulted for a beam")):
+                compute(inputs,attempt,[1.0,.75],[])
+                seal(inputs,attempt)
+                verify(inputs,attempt,digest(attempt/"case-result.json"),"independent-fixture",receipt)
+
+            result = read(receipt)
+            self.assertTrue(result["physical_checks_passed"])
+            self.assertEqual(result["input_manifest_sha256"],digest(inputs/"input-manifest.json"))
+            observation = result["observations"]["first"]
+            reference_value = math.pi/2 * math.sqrt(E*WIDTH**2/(12*DENSITY))
+            ref = {key:observation[key] for key in ("model","load_case","metric")}
+            ref.update(value=reference_value,source="pinned beam analytical control",tolerance={"absolute":.1,"relative":0.0,"unit":"Hz","source":"fixture allowance"})
+            reference = root/"reference.json"
+            write(reference,{"schema_version":1,"task_id":"beam_case","metrics":{"first":ref}})
+            output = root/"comparison.json"
+            cli = [sys.executable,"-B",str(Path(__file__).with_name("grade.py")),"compare-metrics",
+                   "--verification",str(receipt),"--verification-sha256",digest(receipt),"--reference",str(reference),
+                   "--reference-sha256",digest(reference),"--output",str(output)]
+            completed = subprocess.run(cli,check=False,capture_output=True,text=True)
+            self.assertEqual(completed.returncode,0,completed.stdout+completed.stderr)
+            self.assertEqual(read(output)["compliance"],"met")
 
     def test_shared_joint_requires_explicit_valence_and_aligned_axes(self):
         config = settings()

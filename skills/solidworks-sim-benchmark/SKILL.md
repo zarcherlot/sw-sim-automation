@@ -31,7 +31,7 @@ description: 编排 SOLIDWORKS Simulation 算例盲测与 Codex 会话接续。�
 ## 验封、评分和沉淀
 
 1. 盲算回合完成后，主 session 用 `check-handoff` 校验输入及工件，再做原生独立验封并用 `record-verification` 落账。此后运行 `begin-review`，将带唯一 `review_key` 的评测指令通过 `send_message_to_thread` 发给该件仿真 session。核实新回合并用 `record-review` 记下回合 ID，主 session 再进入等待。
-2. 评测回合按验封记录核对独立参考的模型、工况、指标与发布容差，在独立目录诊断误差。优先使用配套仓库的 `compare-metrics` 配对通用指标。发布源档解析器用于相应的归档格式。记录代码与技能改动和实际验证。要登记可跨件复用的改动，用另一件已批准 CAD 在相同修订上通过独立回归并登记证据。交付 `comparison.json`、`assessment.json` 和验证记录。按用户的明确发布指令推送远端。
+2. 评测回合按验封记录核对独立参考的模型、工况、指标与发布容差，在独立目录诊断误差。优先使用配套仓库的 `compare-metrics` 配对通用指标。发布源档解析器用于相应的归档格式。记录代码与技能改动和实际验证。要登记可跨件复用的改动，用另一件批准且有不同实测几何的 CAD，在相同修订上通过独立回归并登记双方几何读回。交付 `comparison.json`、`assessment.json` 和验证记录。按用户的明确发布指令推送远端。
 3. 主 session 等评测回合结束，核对回合身份和两份交付，用 `finish-review` 与 `record-review-results` 落账。只有该件评分及代码与技能结论均已落账，才由主 session 新建下一件的仿真 session。末件同样完成评测回合后再汇总。已评分的旧批次按 `consolidate` 补齐结论。确定受阻的算例记录实际故障与可用证据，再完成本件可执行的沉淀。环境故障影响整批时保留续跑点。
 4. 本机已配置的 [实验 Excel](references/batch-records.md#实验-excel) 在阶段落账后自动刷新。主 session 根据返回的 `excel_refresh` 确认刷新状态，必要时按返回原因重试。盲算回合沿用该件的独立输入快照。
 

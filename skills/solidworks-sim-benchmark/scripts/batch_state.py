@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from hashlib import file_digest, sha256 as hash_bytes
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -386,7 +387,7 @@ def checked_score(root, case, comparison_path, expected=None):
             and local_path(root, score["independent_verification"]) == verification
             and score["independent_verification_sha256"].lower() == case["verification_sha256"].lower(),
             "Score does not refer to this case's independent verification")
-    require(proof.get("physical_checks_passed") is not False or score["numerical_status"] == "indeterminate",
+    require(proof.get("physical_checks_passed") is True or score["numerical_status"] == "indeterminate",
             "Insufficient physical evidence requires an indeterminate score")
     if case.get("review"):
         require(score.get("review_key") == case["review"]["key"], "Score belongs to a different review")
@@ -426,6 +427,34 @@ def read_decision(assessment, name):
     return decision
 
 
+def geometry_identity(root, reference):
+    _, report = pinned_json(root, reference["path"], reference["sha256"])
+    identity = report.get("geometry_identity")
+    require(isinstance(identity, dict) and identity.get("schema_version") == 1,
+            "Cross-part reuse requires an independently measured CAD geometry receipt")
+    digest = identity.get("cad_sha256")
+    require(isinstance(digest, str) and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest.lower()),
+            "Invalid CAD digest in the geometry receipt")
+    keys = ("solid_volume_mm3", "surface_area_mm2")
+    numbers = tuple(identity.get(key) for key in keys)
+    require(all(type(x) in (float, int) and math.isfinite(x) and x >= 0 for x in numbers) and numbers[1] > 0,
+            "Geometry receipt needs measured solid volume and boundary area")
+    moments = identity.get("surface_gyration_mm2")
+    require(moments is None or isinstance(moments, list) and len(moments) == 3
+            and all(type(x) in (int, float) and math.isfinite(x) and x >= 0 for x in moments)
+            and moments == sorted(moments), "Invalid geometry surface gyration measures")
+    return digest.lower(), numbers, moments
+
+
+def geometry_differs(first, second):
+    _, a, a_gyration = first
+    _, b, b_gyration = second
+    if any(not math.isclose(x, y, rel_tol=1e-5, abs_tol=1e-6) for x, y in zip(a, b, strict=True)):
+        return True
+    return a_gyration is not None and b_gyration is not None and any(
+        not math.isclose(x, y, rel_tol=1e-5, abs_tol=1e-6) for x, y in zip(a_gyration, b_gyration, strict=True))
+
+
 def reuse_evidence(root, case, assessment, decisions):
     references = assessment.get("part_regressions", [])
     require(isinstance(references,list),"Part regressions must be an array of pinned reports")
@@ -456,6 +485,14 @@ def reuse_evidence(root, case, assessment, decisions):
         require(comparison["task_id"]==report["task_id"] and comparison["numerical_status"]=="met" and
                 comparison["independent_verification_sha256"].lower()==report["verification"]["sha256"].lower(),
                 "The regression verdict is not bound to its independent verification")
+        geometry = report.get("geometry", {})
+        first = [geometry_identity(root, ref) for ref in geometry.get("reviewed", ())]
+        require(len(first) == len(original) and {row[0] for row in first} == original and "regression" in geometry,
+                "Provide geometry receipts for each approved CAD and the passing regression model")
+        second = geometry_identity(root, geometry["regression"])
+        require(second[0] == model_digest, "Regression geometry receipt is not bound to its approved CAD")
+        require(all(geometry_differs(row, second) for row in first),
+                "Measured CAD geometry does not establish a different part")
         recorded = {Path(item["path"]).resolve().as_posix():item["sha256"].lower() for item in report["implementation"]}
         require(all(recorded.get(file)==digest for file,digest in changed.items()),
                 "The passing part was not verified with these code and skill files")

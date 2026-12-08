@@ -484,6 +484,30 @@ class Workflow(unittest.TestCase):
         write(pinned, dict(criterion=None))
         self.assertFalse(self.grade(code=2, extra=["--criterion", pinned, "--criterion-sha256", "0"*64])["ok"])
 
+    def test_versioned_grade_accepts_negative_x_and_generic_limits(self):
+        self.make_seal()
+        case = read(self.case)
+        case.pop("criterion")
+        case["expected"]["region_ref"] = "free_end"
+        case["case_id"] = "self_weight"
+        write(self.case,case)
+        pinned = self.work/"criterion.json"
+        versioned = dict(kind="criterion",schema_version=1,id="free_x",case_id="self_weight",
+                         metric=dict(quantity="displacement",component="X",value_mode="negative_magnitude",
+                                     aggregation="min",region_ref="free_end",sampling="nodal",frame="model_global",unit="mm"),
+                         decision_basis="point",limit={"op":"lower","lower":1.0},limit_source="frozen allowance",
+                         required_checks=["G2.reopened_value_matches","G3.direction_and_location_plausible"])
+        write(pinned,versioned)
+        result=self.grade(extra=["--criterion",pinned,"--criterion-sha256",sha(pinned)])
+        self.assertEqual((result["compliance"],result["nominal_margin_mm"]),("met",0.))
+        versioned["decision_basis"]="band"
+        write(pinned,versioned)
+        result=self.grade(code=4,extra=["--criterion",pinned,"--criterion-sha256",sha(pinned)])
+        self.assertEqual((result["compliance"],result["validity"]),("indeterminate","insufficient"))
+        versioned["metric"]["component"]="Y"
+        write(pinned,versioned)
+        self.assertIn("scope mismatch",self.grade(code=2,extra=["--criterion",pinned,"--criterion-sha256",sha(pinned)])["error"])
+
     def test_grader_uses_stricter_request_even_if_summary_claims_success(self):
         # Change is below 0.005 but above this request's 0.001.
         self.req["mesh_rel_tol"] = .001

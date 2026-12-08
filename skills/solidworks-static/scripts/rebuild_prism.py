@@ -13,12 +13,11 @@ from OCP.BRepGProp import BRepGProp
 from OCP.GeomAbs import GeomAbs_Circle, GeomAbs_Cylinder, GeomAbs_Line, GeomAbs_Plane
 from OCP.GProp import GProp_GProps
 from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
-from OCP.TopoDS import TopoDS
 from OCP.gp import gp_Dir, gp_Pln, gp_Pnt, gp_Trsf
 
 import check_shell_ends
 from check_shell_ends import fingerprint, write
-from step_sections import bounds, intersection, items
+from step_sections import as_edge, as_face, bounds, intersection, items
 
 
 def ordered_chain(curves,tolerance):
@@ -66,7 +65,7 @@ def section(shape,z):
 def analytic_profile(shape,z,tolerance):
     rows=[]
     for edge in items(section(shape,z),TopAbs_EDGE):
-        c=BRepAdaptor_Curve(TopoDS.Edge_s(edge))
+        c=BRepAdaptor_Curve(as_edge(edge))
         kind={GeomAbs_Line:"line",GeomAbs_Circle:"arc"}.get(c.GetType())
         if kind is None:
             raise ValueError("This builder supports only exact straight segments and circular arcs")
@@ -87,7 +86,7 @@ def maximum_sample_to_trimmed_curves(a,b):
     for edge in items(a,TopAbs_EDGE):
         props=GProp_GProps()
         BRepGProp.LinearProperties_s(edge,props)
-        curve=BRepAdaptor_Curve(TopoDS.Edge_s(edge))
+        curve=BRepAdaptor_Curve(as_edge(edge))
         n=max(8, math.ceil(props.Mass()/4))
         start,finish=curve.FirstParameter(),curve.LastParameter()
         for i in range(n+1):
@@ -134,7 +133,7 @@ def execute(args):
     if abs(box[2]+span/2)>args.band_mm or abs(box[5]-span/2)>args.band_mm:
         raise ValueError("Source axial extent differs from the specified end stations")
     for face in items(original,TopAbs_FACE):
-        surface=BRepAdaptor_Surface(TopoDS.Face_s(face))
+        surface=BRepAdaptor_Surface(as_face(face))
         if surface.GetType()==GeomAbs_Plane and abs(surface.Plane().Axis().Direction().Z())<1e-9:
             continue
         if surface.GetType()==GeomAbs_Cylinder and abs(surface.Cylinder().Axis().Direction().Z())>1-1e-9:

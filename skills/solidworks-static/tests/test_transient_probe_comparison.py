@@ -62,6 +62,19 @@ class TransientProbeComparisonTest(unittest.TestCase):
         self.assertEqual(linear["interpolated"]["method"], "piecewise_linear")
         self.assertAlmostEqual(linear["interpolated"]["signed_value"], -6.005792, places=12)
 
+    def test_sparse_accepted_steps_still_allow_hermite_extremum(self):
+        path = self.base / "sparse.csv"
+        path.write_text("time,uy,vy\n0,1,-4\n1,1,4\n", encoding="utf-8")
+        spec = dict(self.request, history=dict(self.request["history"], path=path.name,
+                    sha256=hashlib.sha256(path.read_bytes()).hexdigest()),
+                    events=[{"key": "minimum", "kind": "minimum", "window_s": [0, 1]}])
+        spec.pop("reporting_clock")
+        event = evaluate(spec, self.base)["events"][0]
+        self.assertIsNone(event["accepted"])
+        self.assertIsNone(event["reported"])
+        self.assertEqual(event["interpolated"]["time_s"], .5)
+        self.assertEqual(event["interpolated"]["signed_value"], 0.)
+
     def test_absent_sample_and_bad_fingerprint_are_rejected(self):
         self.request["reporting_clock"]["step_s"] = 0.00025
         with self.assertRaisesRegex(ValueError, "time absent"):

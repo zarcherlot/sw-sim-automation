@@ -344,11 +344,16 @@ def collect(config, catalog, sources, history, ledgers):
     require(tasks, "Candidate catalog is empty")
     experiments = defaultdict(list)
     release = Path(config["source_root"]).resolve() if config.get("source_root") else catalog.parent.parent
+    catalog_digest = sha256(sources[catalog]).hexdigest()
     for path in ledgers:
         batch = json.loads(sources[path])
-        same_release = ((path.parent / batch["source_root"]).resolve() == release
-                        if batch.get("source_root") else batch.get("dataset") == config["dataset"])
-        if not same_release:
+        declared_digest = batch.get("source_catalog_sha256")
+        declared_root = batch.get("source_root")
+        if declared_digest is None and not declared_root:
+            continue
+        if declared_digest is not None and (not isinstance(declared_digest,str) or declared_digest.lower()!=catalog_digest):
+            continue
+        if declared_root and (path.parent / declared_root).resolve()!=release:
             continue
         for case in batch["cases"]:
             require(case["task_id"] in tasks, f"Case absent from the release catalog: {case['task_id']}")
