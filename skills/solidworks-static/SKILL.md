@@ -22,9 +22,13 @@ description: 在本机 SOLIDWORKS Simulation 中检查零件、建立适用的�
 | 屈曲 | 按预载、单元类型、载荷缩放与振型选择实体、梁柱或壳专项解。核对几何域、支承和参考载荷。含弹塑性预载时先验证材料切线及历史。[实体](references/solid-buckling.md) · [梁柱](references/beam-buckling.md) · [壳及层合壳](references/shell-buckling.md) |
 | 模态及线性响应 | 导出重开的原生网格，并核实材料、连接、夹具参考系与预载来源。原生装配入口归档实例与网格。独立移交使用有明确处理方式的相互作用。阶跃、曲线、扫频及 PSD 核对模态基、输入相关性、时间或频带和测点。[保存模态](references/saved-modal.md) · [梁与轴向桁架](references/saved-beam-static.md) |
 | 非线性与断裂 | 授权失败由 `verify-nonlinear-block` 核对网格和过程证据。按已接受状态、几何对称、载荷类型和材料模型选择独立复算或历程取证。裂纹按物理前缘、唇面和带符号取值匹配。[非线性历程](references/nonlinear-solid-history.md) · [梁端载](references/nonlinear-beam-tip.md) · [平板](references/nonlinear-flat-plate.md) · [浅圆柱壳](references/nonlinear-cylindrical-pressure.md) · [圆板](references/axisymmetric-circular-plate.md) · [面内薄壳](references/nonlinear-inplane-shell.md) · [裂唇](references/mixed-mode-crack-opening.md) · [椭圆前缘](references/elliptical-front-j.md) · [轴对称热裂纹](references/axisymmetric-thermoelastic-j.md) |
+| 矩形截面的纯弯曲蠕变 | 按已核对的实时时钟和带符号力矩，用 Norton 截面积分区分线弹性、有限时间与稳态。沿实际截面深度配对读数。[矩形截面控制](references/norton-bending.md) |
 | 稳态热和瞬态热 | `read-thermal-shell` 读保存设置、曲线和选区。温度和通量取自已核验场或适用的独立解。按单元类型、热源、表面换热、温变材料和时程选择程序。温度场移交、WLF 和黑体交换各核对模型假设。[壳稳态](references/steady-shell-thermal.md) · [实体稳态](references/steady-solid-thermal.md) · [瞬态、相变与 WLF](references/transient-thermal.md) |
+| 冲击与跌落 | 区分几何首碰、首次接触力和实际保存帧。从已验证瞬时场复读目标碰后时刻、带符号位移和全节点合位移。发布轮廓按物理基准与视角配对。[冲击时钟与全场](references/impact-transient-field.md) |
 
 ## 核验和交付
+
+有实时时钟的探针曲线按几何点、带符号分量和各自时间窗配对局部极值。保留已接受步、报告采样步和插值读数，发布图注明确测点和适用容差后再判定。[探针时程配对](references/transient-probe-comparison.md)
 
 先绑定 CAD 版本、选区和输入摘要，再在独立输出目录操作工作副本。对求解结果核对实际工况、适用的力或热量平衡、网格差与控制位置。分别记录原生求解、原生网格移交和独立计算的来源。存在超出当前适配器的条件时，在进入该分支前指出缺失的证据或求解能力。[规则和停止条件](references/gates.md)
 
