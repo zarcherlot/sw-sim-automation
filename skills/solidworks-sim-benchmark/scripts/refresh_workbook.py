@@ -122,10 +122,10 @@ def metric_result(key, metric, proof, study_id, overall):
         verdict = overall
     issues = metric.get("pairing_issues") or []
     note = ""
-    if metric.get("difference_kind") == "descriptive" and metric.get("source_csv"):
-        note = "发布临时容差。原 ANSYS 工况与单元连接缺失。"
-    elif issues:
+    if issues:
         note = str(issues[0])
+    elif metric.get("difference_kind") == "descriptive":
+        note = "描述性差值。"
     pairing_scope = metric.get("pairing_scope") or {}
     compare_magnitudes = (
         metric.get("comparison_basis") in ("magnitude", "value = abs(native_signed_value)")
@@ -345,18 +345,31 @@ def collect(config, catalog, sources, history, ledgers):
     experiments = defaultdict(list)
     release = Path(config.get("source_root") or catalog.parent.parent).resolve()
     catalog_digest = sha256(sources[catalog]).hexdigest()
+    legacy_bindings = config.get("legacy_release_bindings", {})
     unbound_ledgers = []
     for path in ledgers:
         batch = json.loads(sources[path])
         declared_digest = batch.get("source_catalog_sha256")
         declared_root = batch.get("source_root")
-        if declared_digest is not None and (not isinstance(declared_digest, str) or declared_digest.lower() != catalog_digest):
-            continue
+        digest_matches = declared_digest is None or (
+            isinstance(declared_digest, str) and declared_digest.lower() == catalog_digest)
         if not isinstance(declared_root, str) or not declared_root.strip():
-            unbound_ledgers.append({"path": path.as_posix(), "reason": "missing_release_root"})
-            continue
-        if (path.parent / declared_root).resolve() != release:
-            continue
+            if not digest_matches:
+                continue
+            binding = legacy_bindings.get(path)
+            if binding is None:
+                unbound_ledgers.append({"path": path.as_posix(), "reason": "missing_release_root"})
+                continue
+            if (Path(binding["source_root"]) != release or binding["catalog_sha256"].lower() != catalog_digest or
+                    binding["ledger_sha256"].lower() != sha256(sources[path]).hexdigest()):
+                unbound_ledgers.append({"path": path.as_posix(), "reason": "legacy_release_binding_mismatch"})
+                continue
+        else:
+            if (path.parent / declared_root).resolve() != release:
+                continue
+            if not digest_matches:
+                unbound_ledgers.append({"path": path.as_posix(), "reason": "catalog_digest_mismatch"})
+                continue
         for case in batch["cases"]:
             require(case["task_id"] in tasks, f"Case absent from the release catalog: {case['task_id']}")
             experiments[case["task_id"]].append(ledger_experiment(batch, path, case))
@@ -455,7 +468,9 @@ def attach_sources(workbook, model):
 
 def build(config, model, destination, previews):
     runtime = config["runtime"]
-    tool_dir = Path(runtime["spreadsheet_tools"])
+    formatter_path = Path(runtime["spreadsheet_tools"]) / "set_default_font.py"
+    require(formatter_path.is_file(),
+            f"Workbook formatter is unavailable at {formatter_path}. Set runtime.spreadsheet_tools to the installed container_tools directory.")
     with TemporaryDirectory(prefix="sw-experiment-book-") as directory:
         temp = Path(directory)
         builder = temp / "build_workbook.mjs"
@@ -465,7 +480,7 @@ def build(config, model, destination, previews):
         with runtime_package(temp, Path(runtime["node_modules"]).resolve(strict=True)):
             run_checked([runtime["node"], str(builder), str(model_path), str(destination), *([str(previews)] if previews else [])])
         # The POSIX permission-copy step is unnecessary for the fresh Windows staging file.
-        formatter = [str(tool_dir / "set_default_font.py")]
+        formatter = [str(formatter_path)]
         if os.name == "nt":
             formatter = ["-c", "import os, runpy, sys; path = sys.argv.pop(1); "
                          "os.fchmod = getattr(os, 'fchmod', lambda fd, mode: None); "
@@ -492,6 +507,10 @@ def refresh(config_path, *, force=False, previews=None):
         history = [(row, (root / row["path"]).resolve(strict=True)) for row in config.get("historical", [])]
         if config.get("source_root"):
             config["source_root"] = (root / config["source_root"]).resolve(strict=True)
+        config["legacy_release_bindings"] = {
+            (root / path).resolve(): binding | {"source_root": (root / binding["source_root"]).resolve()}
+            for path, binding in config.get("legacy_release_bindings", {}).items()
+        }
         if "batch_ledgers" in config:
             ledgers = sorted({(root / name).resolve(strict=True) for name in config["batch_ledgers"]})
         else:

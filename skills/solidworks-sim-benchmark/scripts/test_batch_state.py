@@ -334,6 +334,39 @@ class BatchStateTests(unittest.TestCase):
         error = self.run_cli("check-handoff", "fixture-1", result, digest(result), code=2)
         self.assertIn("Handoff artifact differs", error)
 
+    def test_explicit_ledger_owns_frozen_runtime_during_handoff_and_verification(self):
+        sibling = self.ledger
+        self.ledger = sibling.with_name("review-ledger.json")
+        running = dict(self.first, stage="running", thread_id="fixture-thread")
+        self.setup_ledger(running)
+        ledger = json.loads(self.ledger.read_text(encoding="utf-8"))
+        skill = write(self.root/"active"/"driver.json", {"source": "selected ledger"})
+        stale = write(self.root/"stale"/skill.name, {"source": "neighboring ledger"})
+        versions = []
+        for entry in (skill, stale):
+            record = {"path": entry.name, "sha256": digest(entry), "bytes": entry.stat().st_size}
+            manifest = write(entry.parent/"manifest.json", {"files": [record]})
+            versions.append({"static_frozen_path": str(entry.parent), "static_manifest_path": str(manifest),
+                             "static_manifest_sha256": digest(manifest)})
+        write(sibling, ledger | {"skill_versions": versions[1]})
+        neighbor_bytes = sibling.read_bytes()
+        write(self.ledger, ledger | {"skill_versions": versions[0]})
+        result = Path(self.first["attempt_directory"])/"case-result.json"
+        handoff = json.loads(result.read_text(encoding="utf-8"))
+        handoff["dependencies"] = [{"root": "frozen_skill", "path": skill.name, "sha256": digest(skill)}]
+        handoff["toolchain"] = {"frozen_skill": handoff["dependencies"][0]}
+        write(result, handoff)
+        self.assertEqual(self.run_cli("check-handoff", "fixture-1", result, digest(result))["verified_files"], 3)
+        del handoff["toolchain"]
+        handoff["dependencies"][0]["sha256"] = digest(stale)
+        write(result, handoff)
+        self.assertIn("frozen skill manifest", self.run_cli("check-handoff", "fixture-1", result, digest(result), code=2))
+        handoff["dependencies"][0]["sha256"] = digest(skill)
+        write(result, handoff)
+        self.run_cli("record-verification", "fixture-1", self.proof(self.first))
+        self.assertEqual(sibling.read_bytes(), neighbor_bytes)
+        self.assertEqual(json.loads(self.ledger.read_text(encoding="utf-8"))["cases"][0]["stage"], "verified")
+
     def test_dispatch_intent_is_exclusive_and_recoverable(self):
         self.setup_ledger(self.first)
         command = self.command("begin-dispatch", "fixture-1")

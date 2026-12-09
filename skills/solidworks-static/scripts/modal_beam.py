@@ -57,19 +57,31 @@ def cad_section_inertias(bodies, points, rows, area, cad_area, inertia, perimete
     directions = vectors / lengths[:, None]
     result = []
     for body in bodies:
+        label = f" ({body['Name']})" if body.get("Name") else ""
         measured = np.asarray(body.get("unit_density_mass_properties"), dtype=float)
         require(measured.shape == (12,) and np.isfinite(measured).all() and measured[3] > 0 and measured[4] > 0,
-                "Re-export CAD mass properties for every solid beam body.")
+                "Re-export CAD mass properties for every solid beam body." + label)
+        xx, yy, zz, xy, zx, yz = measured[6:]
+        tensor = np.array([[xx, xy, zx], [xy, yy, yz], [zx, yz, zz]])
+        minimum_moment = np.linalg.eigvalsh(tensor)[0]
+        require(minimum_moment > 0, "CAD centroidal inertia tensor must be positive definite." + label)
         delta = measured[:3] - starts
         along = np.einsum("ij,ij->i", delta, directions)
         offset = delta - along[:, None] * directions
-        near = ((along >= -1e-6) & (along <= lengths + 1e-6) & (np.linalg.norm(offset, axis=1) <= 1e-6))
-        axes = directions[near]
-        require(len(axes) and np.allclose(abs(axes @ axes[0]),1.,atol=1e-8,rtol=0),
-                "The CAD beam centroid needs a unique straight neutral axis in the mesh.")
-        xx, yy, zz, xy, zx, yz = measured[6:]
-        tensor = np.array([[xx, xy, zx], [xy, yy, yz], [zx, yz, zz]])
-        axis, transverse_y, transverse_z = beam_basis(axes[0])
+        # A slender member's longitudinal direction minimizes its centroidal inertia.
+        # Allow a trimmed member's centroid to be offset only within the same inertia budget.
+        axis_budget = .025 * minimum_moment
+        projected_moments = np.einsum("ij,jk,ik->i", directions, tensor, directions)
+        parallel_axis_shift = measured[3] * np.einsum("ij,ij->i", offset, offset)
+        candidates = np.flatnonzero((along >= -1e-6) & (along <= lengths + 1e-6) &
+                                    (projected_moments - minimum_moment + parallel_axis_shift <= axis_budget))
+        require(len(candidates) > 0, "No mesh axis matches the CAD centroid and longitudinal inertia. Check the section and line mesh." + label)
+        first = candidates[0]
+        axis, transverse_y, transverse_z = beam_basis(directions[first])
+        lateral = np.cross(starts[candidates] - starts[first], axis)
+        require(np.allclose(abs(directions[candidates] @ axis), 1, atol=1e-8, rtol=0)
+                and np.all(np.linalg.norm(lateral, axis=1) <= 1e-6),
+                "Multiple mesh axes match the CAD member. Supply an unambiguous line mesh." + label)
         length = measured[3] / area
         polar = float(axis @ tensor @ axis) / length
         require(math.isclose(2 * inertia, polar, rel_tol=inertia_tolerance),
@@ -87,7 +99,11 @@ def cad_section_inertias(bodies, points, rows, area, cad_area, inertia, perimete
         equivalent_perimeter = lateral_area / (measured[3] / cad_area)
         require(math.isclose(perimeter, equivalent_perimeter, rel_tol=perimeter_tolerance),
                 "CAD lateral surface area disagrees with the specified square section perimeter.")
-        result.append(polar / 2)
+        result.append({"body": body.get("Name"), "neutral_axis": axis.tolist(),
+                       "centroid_offset_m": float(np.linalg.norm(offset[first])),
+                       "axis_inertia_shift_fraction": float(parallel_axis_shift[first] / minimum_moment),
+                       "principal_bending_inertias_m4": principal,
+                       "equivalent_perimeter_m": equivalent_perimeter, "polar_inertia_m4": polar})
     return result
 
 
@@ -128,12 +144,13 @@ def native_line_data(native, config):
             f"Beam nominal section area {area:.9g} disagrees with CAD volume/length {cad_area:.9g}.")
     use_measured = config.get("cad_section", False)
     require(type(use_measured) is bool, "cad_section must be Boolean.")
-    cad_inertias = cad_section_inertias(definition["solid_geometry"], points, rows, area, cad_area, inertia,
-                                       perimeter, inertia_tolerance=.18 if use_measured else .025,
-                                       perimeter_tolerance=area_tolerance)
+    measured_sections = cad_section_inertias(definition["solid_geometry"], points, rows, area, cad_area, inertia,
+                                            perimeter, inertia_tolerance=.18 if use_measured else .025,
+                                            perimeter_tolerance=area_tolerance)
+    definition["cad_section_binding"] = measured_sections
     if use_measured:
-        require(len(cad_inertias) == 1, "Measured section override expects one prismatic CAD body.")
-        area, inertia = cad_area, cad_inertias[0] * cad_area / area
+        require(len(measured_sections) == 1, "Measured section override expects one prismatic CAD body.")
+        area, inertia = cad_area, measured_sections[0]["polar_inertia_m4"] * cad_area / (2*area)
     return definition, points, rows, lengths, (young, young / (2 * (1 + poisson)), density, area, inertia, torsion), cad_area
 
 
@@ -342,6 +359,12 @@ def solve_beam(native, output, config):
     xy = mode_family == "xy"
     computed = min(len(free) if xy else len(free)-2, requested + max(8, requested))
     require(0 < requested <= computed, "Insufficient beam degrees of freedom.")
+    bending_axis = None
+    if mode_family == "bending":
+        axes = np.array([section["neutral_axis"] for section in definition["cad_section_binding"]])
+        bending_axis = axes[0]
+        require(np.allclose(abs(axes @ bending_axis), 1, atol=1e-8, rtol=0),
+                "Bending-only mode selection requires a shared longitudinal direction. Select the full spectrum for a frame.")
     if xy:
         require(dimensions[2] < 1e-7 and np.count_nonzero(np.isin(free % 6, XY_DOFS)) > 0,
                 "XY modal transfer requires an XY centerline plane with in-plane DOFs.")
@@ -354,7 +377,6 @@ def solve_beam(native, output, config):
     xy_vectors, xy_orders = [], []
     xy_order = 0
     cutoff = ratio * 1e-4
-    axis = dimensions.argmax()
     require(np.min(values) >= -cutoff, "Beam model has a negative elastic eigenvalue.")
     rigid = int(np.sum(np.abs(values) <= cutoff))
     if "rigid_modes" in config:
@@ -369,9 +391,10 @@ def solve_beam(native, output, config):
         squares = np.sum(translations**2, axis=0)
         components = squares/squares.sum() if squares.sum() > 1e-24 else np.zeros(3)
         peak_shape = float(np.linalg.norm(translations, axis=1).max())
-        if mode_family == "bending" and (
-                value <= cutoff or peak_shape < 1e-7 or 1-components[axis] < .99):
-            continue
+        if bending_axis is not None:
+            axial_motion = translations @ bending_axis
+            if value <= cutoff or peak_shape < 1e-7 or axial_motion @ axial_motion > .01 * squares.sum():
+                continue
         peak_node = list(points)[int(np.argmax(np.linalg.norm(translations, axis=1)))]
         entry = {"mode":len(modes)+1,"native_order_independent":i+1,"eigenvalue_rad2_s2":float(value),
                  "angular_rad_s":math.sqrt(max(0.0,value)),"hz":math.sqrt(max(0.0,value))/(2*math.pi)}
@@ -395,6 +418,7 @@ def solve_beam(native, output, config):
     spectrum = {"modes":modes,"signatures":dict(enumerate(selected,1)),"rigid_modes":rigid,
                                   "python":platform.python_version(),"numpy":np.__version__,"scipy":scipy.__version__,
                                   "section_area_m2":area,"cad_equivalent_area_m2":cad_area,
+                                  "cad_section_binding":definition["cad_section_binding"],
                                   "section_inertia_m4":inertia,"torsion_m4":torsion,"young_Pa":young,
                                   "shear_Pa":shear,"density_kg_m3":density,"line_length_m":math.fsum(lengths),
                                   "node_count":len(points),"element_count":len(rows),

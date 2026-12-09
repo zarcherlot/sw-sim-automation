@@ -6,26 +6,31 @@ using SolidWorks.Interop.cosworks;
 using SolidWorks.Interop.sldworks;
 
 public partial class StaticRunner {
-    static ICWStudy SelectStudyByIdentity(IModelDoc2 doc, int kind, string name, string configuration) {
+    static ICWStudy SelectStudyByIdentity(IModelDoc2 doc, int? kind, string name, string configuration,
+                                          Func<ICWStudy,bool> supportedMesh = null) {
         var manager = sim.ActiveDoc.StudyManager;
+        Func<ICWStudy,bool> supported = study => study != null && (!kind.HasValue || study.AnalysisType == kind.Value)
+            && (supportedMesh == null || supportedMesh(study));
         var matches = Enumerable.Range(0, manager.StudyCount).Select(manager.GetStudy)
-            .Where(study => study.AnalysisType == kind && (name == null || study.Name == name)
+            .Where(study => supported(study) && (name == null || study.Name == name)
                 && (configuration == null || study.ConfigurationName == configuration)).ToArray();
-        Require(matches.Length == 1, "Expected one study of the requested type. Specify its study name and configuration.");
+        Require(matches.Length == 1, "Found " + matches.Length
+            + " matching studies. Check the study name, configuration, analysis type and mesh type against the saved inventory.");
         name = matches[0].Name;
         configuration = matches[0].ConfigurationName;
+        int analysis = matches[0].AnalysisType, mesh = matches[0].MeshType;
+        Func<ICWStudy,bool> sameStudy = study => study != null && study.Name == name
+            && study.ConfigurationName == configuration && study.AnalysisType == analysis && study.MeshType == mesh;
         Require(doc.ConfigurationManager.ActiveConfiguration.Name == configuration || doc.ShowConfiguration2(configuration),
-                "Cannot activate the approved configuration.");
+                "Cannot activate the saved study configuration: " + configuration);
         manager = sim.ActiveDoc.StudyManager;
-        var indices = Enumerable.Range(0, manager.StudyCount).Where(index => {
-            var study = manager.GetStudy(index);
-            return study.AnalysisType == kind && study.Name == name && study.ConfigurationName == configuration;
-        }).ToArray();
+        var indices = Enumerable.Range(0, manager.StudyCount)
+            .Where(index => sameStudy(manager.GetStudy(index))).ToArray();
         Require(indices.Length == 1, "Study identity changed after configuration activation.");
         manager.ActiveStudy = indices[0];
         var selected = manager.GetStudy(manager.ActiveStudy);
-        Require(selected.AnalysisType == kind && selected.Name == name && selected.ConfigurationName == configuration
-            && doc.ConfigurationManager.ActiveConfiguration.Name == configuration, "Active study/configuration differs.");
+        Require(sameStudy(selected) && doc.ConfigurationManager.ActiveConfiguration.Name == configuration,
+                "Active study/configuration differs.");
         return selected;
     }
 

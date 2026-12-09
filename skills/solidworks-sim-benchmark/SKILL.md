@@ -13,7 +13,7 @@ description: 编排 SOLIDWORKS Simulation 算例盲测与 Codex 会话接续。�
 - 接续示例「用 $solidworks-sim-benchmark 继续批次 <批次 ID>。由主 session 追踪当前件并下发同件评测，需要启动下一件时另开仿真 session。」只有一个明确相关的未完批次时，可由数据集或当前上下文定位。
 - 遵循用户指定的数据集、算例、数量和停止条件。用户委托选件且只要求试跑时默认选一件。固定版本的批次沿用同一份技能。只有用户要求逐件迭代时才在完成回归后将新版本用于下一件，并逐件记录版本。
 - 按用户的批次启动或接续授权，由主 session 创建每件的仿真 session。对已验封算例的评测与沉淀指令发给同一件的 session。需要用户完成的工具批准交给用户。
-- 新建台账后及恢复时，读取[批次台账与交接约定](references/batch-records.md)，用本技能的 `scripts/batch_state.py` 执行 `next` 和阶段落账。每一步按命令返回的下一步继续。完整批次以 `next` 返回 `complete` 作为结束条件。用户明确限定只盲算或只评分时，按该阶段交付。
+- 新建台账后及恢复时，用本技能的 `scripts/batch_state.py --batch <台账路径>` 执行 `next` 和阶段落账。以所选台账登记的冻结运行时核对交付。完整批次以 `next` 返回 `complete` 为结束条件。用户明确限定只盲算或只评分时，按该阶段交付。[批次台账与交接约定](references/batch-records.md)
 
 ## 准备原始输入
 

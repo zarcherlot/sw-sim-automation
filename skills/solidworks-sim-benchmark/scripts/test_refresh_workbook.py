@@ -82,24 +82,44 @@ class MetricVerdictTests(unittest.TestCase):
             content = {"dataset": "shared", "batch_id": "release-one",
                        "cases": [{"task_id": "part", "stage": "prepared"}]}
             digest = hashlib.sha256(raw).hexdigest()
-            for binding, expected_attempts, pending in (
-                ({}, (0, 0), True),
-                ({"source_catalog_sha256": digest}, (0, 0), True),
-                ({"source_root": "../v1"}, (1, 0), False),
-                ({"source_root": "../v1", "source_catalog_sha256": digest.upper()}, (1, 0), False),
-                ({"source_root": "../v2", "source_catalog_sha256": digest}, (0, 1), False),
-                ({"source_root": "../v1", "source_catalog_sha256": "f"*64}, (0, 0), False),
+            missing = ("missing_release_root",) * 2
+            for binding, expected_attempts, reasons in (
+                ({}, (0, 0), missing),
+                ({"source_catalog_sha256": digest}, (0, 0), missing),
+                ({"source_root": "../v1"}, (1, 0), (None, None)),
+                ({"source_root": "../v1", "source_catalog_sha256": digest.upper()}, (1, 0), (None, None)),
+                ({"source_root": "../v2", "source_catalog_sha256": digest}, (0, 1), (None, None)),
+                ({"source_root": "../v1", "source_catalog_sha256": "f"*64}, (0, 0), ("catalog_digest_mismatch", None)),
             ):
                 with self.subTest(binding=binding):
-                    for catalog, attempts in zip(catalogs, expected_attempts):
+                    for catalog, attempts, reason in zip(catalogs, expected_attempts, reasons):
                         sources = {catalog: catalog.read_bytes(), ledger: json.dumps(content | binding).encode()}
                         result = collect({"dataset": "shared"}, catalog, sources, [], [ledger])
                         self.assertEqual(result["overview"][0]["attempts"], attempts)
                         self.assertEqual(result["unbound_ledgers"], [
-                            {"path": ledger.as_posix(), "reason": "missing_release_root"}] if pending else [])
+                            {"path": ledger.as_posix(), "reason": reason}] if reason else [])
+
+            old = json.dumps(content).encode()
+            bound = {"source_root": root/"v1", "catalog_sha256": digest,
+                     "ledger_sha256": hashlib.sha256(old).hexdigest()}
+            config = {"dataset": "shared", "legacy_release_bindings": {ledger:bound}}
+            for catalog, data, attempts in ((catalogs[0], old, 1), (catalogs[1], old, 0), (catalogs[0], old+b" ", 0)):
+                with self.subTest(legacy_catalog=catalog, legacy_attempts=attempts):
+                    result = collect(config,catalog,{catalog:raw,ledger:data},[],[ledger])
+                    self.assertEqual(result["overview"][0]["attempts"],attempts)
+                    self.assertEqual(result["unbound_ledgers"], [] if attempts else [
+                        {"path":ledger.as_posix(),"reason":"legacy_release_binding_mismatch"}])
 
 
 class PublicationMetricTests(unittest.TestCase):
+    def test_descriptive_csv_rows_carry_the_recorded_pairing_issue(self):
+        metric = {"unit": "Hz", "value": 42, "published_value": 41,
+                  "source_csv": {"path": "measurements.csv"}, "difference_kind": "descriptive",
+                  "pairing_issues": ["发布表缺少振型标识。"]}
+        row = metric_result("frequency", metric, {}, "modal", VERDICTS["indeterminate"])
+        self.assertEqual(row["note"], "发布表缺少振型标识。")
+        self.assertEqual(row["verdict"], VERDICTS["indeterminate"])
+
     def test_raster_reference_interval_containing_zero_has_no_relative_ratio(self):
         metric = {
             "value": -0.0266, "reference_value": -0.0546, "unit": "°F",

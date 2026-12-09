@@ -8,7 +8,9 @@
 2. 逐档保留网格设置和求解状态、保存模型及结果数据库。求解器写出 CWR 之后若应用退出，另存原作业日志。先保存网格，再从干净副本重跑。分别重开取场和取网格，匹配研究名、配置、步号和 CWR 摘要。重新取得的位移、反力和几何节点集随结果封存。
 3. 两臂靠销传力时，从保存研究读回两个圆柱面、轴向留置与转动定义、滑移或自由接触、载荷方向及力臂。在同一参考点核算力与力矩，记录固定端运动。圆柱面节点集应来自组件上下文中的 CAD 面。
 
-在新目录输出 `assembly-static.json` 和带摘要的 `nodes.csv`、`tet10.csv`、`displacements.csv`。请求的 `face_groups` 可用 `item`、零基 `selection_index` 与 `component` 定位研究选面，或再传 `face_id` 指定该实例中的原生面 ID。选区通过组件上下文核对后归档到 `face-node-groups.json`。
+在新目录输出 `assembly-static.json`。`geometry_identity` 记录绑定到 CAD 摘要的实例实体总体积和边界面积，实体按出现次数计入。`geometry_readback` 报告量测范围或接口故障。这两项量测能证明数值不同的几何，无法区分总体积与边界面积均相同的装配。用 `"include_boundary_inventory": true` 查看原生边界名称、状态、已报告的槽位与可读面 ID。槽位读回缺失时，结合批准定义核对对应选区。
+
+读场时，`results` 给出原生研究实际使用的 CWR 路径及摘要，并归档带摘要的 `nodes.csv`、`tet10.csv`、`displacements.csv`。`face_groups` 用 `item`、零基 `selection_index` 和 `component` 定位已启用的研究选面。附加 `face_id` 时，该 ID 必须解析为同一实例上的同一个保存选面。独立几何测区可用 `"selection_source": "cad_face"` 和该实例的 `face_id`，此时条目名和槽号用于标记测区。用独立名称与 `face_id` 提交的旧请求也沿用此方式。`face-node-groups.json` 记录选区来源、实体归属和已与全局网格核对的节点。
 
 ## 离线取值
 

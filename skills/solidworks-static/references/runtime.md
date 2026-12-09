@@ -59,7 +59,7 @@ pwsh -File $tool -Action import-step -InputFile $step -OutputDirectory $newDirec
 
 ## 复算保存的研究
 
-结构化 `inspect` 请求用绝对路径 `model`，可选 `model_sha256`、`configuration` 和 `study`。指定研究时，实体及纯壳静力的 `study_definition` 记录实际材料和边界读回。其他类型返回 `requires_specialized_readback`。路径模式返回模型清单，实体面和壳边分别使用 `face_id` 和 `edge_id` 固定到本次 CAD 与配置。
+结构化 `inspect` 请求用绝对路径 `model`，可选 `model_sha256`、`configuration` 和 `study`。指定研究时按保存名称和显式配置匹配。仅有一个同名研究时会切到其所属配置，再核对研究和网格类型。未指定研究时，可用 `configuration` 指定几何清单的配置，省略则读取打开时的活动配置。实体及纯壳静力的 `study_definition` 记录实际材料和边界，其他类型返回 `requires_specialized_readback`。实体面和壳边的 `face_id` 和 `edge_id` 绑定本次 CAD 与配置。
 
 对小位移、实体网格的静力零件，`rerun` 接受一份 UTF-8 JSON 请求。`model` 为 SLDPRT 绝对路径。`study` 和 `configuration` 按原名精确匹配，只有一个适用研究时可省略。可用 `model_sha256` 固定批准的 CAD 版本。`mesh_scale` 默认为 1，沿用原研究网格参数。正比例因子作用于全局长度及曲率网格的尺寸界限，已存的局部网格控制保留原定义。每档使用独立副本。
 

@@ -9,7 +9,7 @@ description: 在本机 SOLIDWORKS Simulation 中检查零件、建立适用的�
 
 先从用户要求、批准 CAD 和原生定义确定配置、研究、单位、材料、支承、连接、载荷、结果步及取值口径。需要判断设计裕量时，另外登记工程阈值及来源。仅影响当前计算或判断的歧义需要补证。[输入解析](references/input-intake.md) · [分析约定](references/analysis-plan.md)
 
-用 `inspect` 的零件路径模式枚举配置、研究、实体面和壳自由边。指定已有静力研究时，改用 JSON 请求写明 `model`、`study` 和适用的 `configuration`，从 `study_definition` 读取实际可读字段。遇到其他分析类型，使用其专项读回。STEP 经 `import-step` 后核对单位、体数、尺寸和与工况相关的拓扑。长短薄壁件、等截面中面或疑似误缝合时，再用多站截线和端边对照。[原生入口](references/native-tools.md) · [STEP 截面](references/step-sections.md) · [薄壁 STEP](references/thin-wall-step.md)
+用 `inspect` 的零件路径模式枚举配置、研究、实体面和壳自由边。读取指定研究时，用 JSON 写明 `model` 和 `study`。有多项匹配时补上 `configuration`。实体和纯壳静力的可读定义在 `study_definition`，其他分析类型使用专项读回。STEP 经 `import-step` 后核对单位、体数、尺寸和与工况相关的拓扑。薄壁截面或缝合存在歧义时，再用多站截线和端边对照。[原生入口](references/native-tools.md) · [STEP 截面](references/step-sections.md) · [薄壁 STEP](references/thin-wall-step.md)
 
 ## 选择已有入口
 
@@ -18,7 +18,7 @@ description: 在本机 SOLIDWORKS Simulation 中检查零件、建立适用的�
 | 已有实体或纯壳静力研究 | 用 `rerun` 或 `rerun-shell` 在副本上重划网格、求解并重开取场。用研究和配置锁定实际定义。壳场未生成时交付明确的网格证据。改厚度与压力的壳分支只覆盖约定的单一居中壳和均布压力。[运行手册](references/runtime.md) · [保存壳研究](references/saved-shell.md) |
 | 从单实体新建静力研究 | 固定选区和均匀重力用 `plan / solve`。优先从批准模型的 `inspect` 记录选择 CAD 面 ID，可选多个面和任意全局单位投影方向。坐标极值面选择器可沿用。固定与均布面总力用 `prepare-face-force / rerun`，按 CAD 面 ID 或受支持的修剪面几何绑定。[静力入口](references/runtime.md) · [有符号面力](references/face-force.md) |
 | 从单片等厚中面新建静力研究 | `shell-gravity` 支持批准的自由边集合和重力向量。旧端带方案用于横向自重。 `shell-bending` 用批准自由边或端带约束支承，在一条直自由边施加均布总力。等截面开放曲面因误缝合需要重建时，再检查拉伸轴与截线条件。[壳自重](references/shell-gravity.md) · [壳边载](references/shell-bending.md) |
-| 静力专项取证 | `read-solid-fields` 可读实体场、支承反力和符合条件的面力、环面弯矩或惯性释放工况。单个无摩擦接触对用 `read-contact-pair`。已保存的直接装配实体静力场用 `read-assembly-static` 重开。按明确几何测区复核截面、圆柱坐标和带符号分量。[面力与截面](references/face-force.md) · [圆柱位移](references/cylindrical-displacement.md) · [接触](references/solid-contact.md) · [自由体](references/free-body-static.md) |
+| 静力专项取证 | `read-solid-fields` 可读实体场、支承反力和符合条件的面力、环面弯矩或惯性释放工况。单个无摩擦接触对用 `read-contact-pair`。直接装配实体用 `read-assembly-static` 核对实例和已存 CWR，研究选区可按保存条目和槽位绑定。按明确几何测区复核截面、圆柱坐标和带符号分量。[面力与截面](references/face-force.md) · [装配与圆柱位移](references/cylindrical-displacement.md) · [接触](references/solid-contact.md) · [自由体](references/free-body-static.md) |
 | 屈曲 | 按预载、单元类型、载荷缩放与振型选择实体、梁柱或壳专项解。核对几何域、支承和参考载荷。含弹塑性预载时先验证材料切线及历史。[实体](references/solid-buckling.md) · [梁柱](references/beam-buckling.md) · [壳及层合壳](references/shell-buckling.md) |
 | 模态及线性响应 | 导出重开的原生网格，并核实材料、连接、夹具参考系与预载来源。原生装配入口归档实例与网格。独立移交使用有明确处理方式的相互作用。阶跃、曲线、扫频及 PSD 核对模态基、输入相关性、时间或频带和测点。[保存模态](references/saved-modal.md) · [梁与轴向桁架](references/saved-beam-static.md) |
 | 非线性与断裂 | 授权失败由 `verify-nonlinear-block` 核对网格和过程证据。按已接受状态、几何对称、载荷类型和材料模型选择独立复算或历程取证。裂纹按物理前缘、唇面和带符号取值匹配。[非线性历程](references/nonlinear-solid-history.md) · [梁端载](references/nonlinear-beam-tip.md) · [平板](references/nonlinear-flat-plate.md) · [浅圆柱壳](references/nonlinear-cylindrical-pressure.md) · [圆板](references/axisymmetric-circular-plate.md) · [面内薄壳](references/nonlinear-inplane-shell.md) · [裂唇](references/mixed-mode-crack-opening.md) · [椭圆前缘](references/elliptical-front-j.md) · [轴对称热裂纹](references/axisymmetric-thermoelastic-j.md) |

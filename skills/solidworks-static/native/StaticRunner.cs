@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using SolidWorks.Interop.sldworks;
 using SolidWorks.Interop.cosworks;
+using SolidWorks.Interop.swconst;
 
 public partial class StaticRunner {
     static object NativeFileReference(string directory, string name) {
@@ -153,9 +154,9 @@ public partial class StaticRunner {
     static Dictionary<int,double[]> Nodes(ICWMesh mesh, IFace2 face) {
         int count;
         var values=Numbers(mesh.GetNodeDataFromEntity(face,out count));
-        Require(count>0 && values.Length==count*4, "Unexpected face node layout: "+count+"/"+values.Length);
+        Require(count>0 && values.Length==count*4 && values.All(Finite), "Unexpected face node layout: "+count+"/"+values.Length);
         var nodes=new Dictionary<int,double[]>();
-        for(int i=0;i<values.Length;i+=4) nodes.Add((int)values[i],new[]{values[i+1],values[i+2],values[i+3]});
+        for(int i=0;i<values.Length;i+=4) nodes.Add(PositiveMeshIndex(values[i]),new[]{values[i+1],values[i+2],values[i+3]});
         return nodes;
     }
     static Dictionary<int,double[]> RegionNodes(ICWMesh mesh, IFace2[] faces) {
@@ -310,25 +311,23 @@ public partial class StaticRunner {
         Require(approved==null || SameDigest(approved,digest),"Inspection model differs from the approved fingerprint.");
         bool owned; var doc=OpenPart(file,true,out owned);
         try {
-            if (configuration!=null)
-                Require(doc.ConfigurationManager.ActiveConfiguration.Name==configuration || doc.ShowConfiguration2(configuration),
-                        "Cannot activate the requested inspection configuration.");
-            var bodies=Bodies(doc); var sm=sim.ActiveDoc.StudyManager;
-            var sheets=((IPartDoc)doc).GetBodies2(1,false) as Array;
             object definition=null;
             if (studyName!=null) {
-                var config=doc.ConfigurationManager.ActiveConfiguration.Name;
-                var matches=Enumerable.Range(0,sm.StudyCount).Select(i=>sm.GetStudy(i))
-                    .Where(s=>s.Name==studyName && s.ConfigurationName==config).ToArray();
-                Require(matches.Length==1,"Expected one named study in the inspected configuration.");
-                var selected=matches[0];
-                if (selected.AnalysisType==0 && selected.MeshType==0)
-                    definition=new { status="read", fields=SavedDefinition(doc,SelectSavedStudy(doc,studyName,config)) };
-                else if (selected.AnalysisType==0 && (selected.MeshType==1 || selected.MeshType==2))
-                    definition=new { status="read", fields=ReadArchivedShellDefinition(doc,SelectShellArchiveStudy(doc,studyName,config)) };
+                var selected=SelectStudyByIdentity(doc,null,studyName,configuration);
+                bool staticStudy=selected.AnalysisType==(int)swsAnalysisStudyType_e.swsAnalysisStudyTypeStatic;
+                if (staticStudy && selected.MeshType==(int)swsMeshType_e.swsMeshTypeSolid)
+                    definition=new { status="read", fields=SavedDefinition(doc,selected) };
+                else if (staticStudy && IsShellArchiveStudy(selected))
+                    definition=new { status="read", fields=ReadArchivedShellDefinition(doc,selected) };
                 else
                     definition=new { status="requires_specialized_readback", analysis_type=selected.AnalysisType,mesh_type=selected.MeshType };
+            } else if (configuration!=null) {
+                Require((doc.ConfigurationManager.ActiveConfiguration.Name==configuration || doc.ShowConfiguration2(configuration))
+                    && doc.ConfigurationManager.ActiveConfiguration.Name==configuration,
+                    "Cannot activate the requested inspection configuration: "+configuration);
             }
+            var bodies=Bodies(doc); var sm=sim.ActiveDoc.StudyManager;
+            var sheets=((IPartDoc)doc).GetBodies2((int)swBodyType_e.swSheetBody,false) as Array;
             var partSheets = sheets == null ? new IBody2[0] : sheets.Cast<IBody2>().ToArray();
             var result=new {model=Path.GetFullPath(file),sha256=digest,configuration=doc.ConfigurationManager.ActiveConfiguration.Name,
                 geometry_identity=PartGeometryIdentity(bodies,partSheets,digest),

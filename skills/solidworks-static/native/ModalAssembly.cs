@@ -312,47 +312,119 @@ public partial class StaticRunner {
             open_warnings=openWarnings,reopen_warnings=reopenWarnings,native_solver_invoked=false,live,reopened});
     }
 
-    static object[] AssemblyStaticFaceGroups(IModelDoc2 doc, ICWStudy study, object input,
+    static ICWLoadsAndRestraints[] AssemblyStaticBoundaries(ICWStudy study) {
+        var manager=study.LoadsAndRestraintsManager;
+        return Enumerable.Range(0,manager.Count).Select(index=>{
+            int code;
+            var item=manager.GetLoadsAndRestraints(index,out code);
+            Check(code,"Read assembly boundary at index "+index);
+            Require(item!=null,"Assembly boundary is unavailable at index "+index);
+            return item;
+        }).ToArray();
+    }
+
+    static string AssemblyFaceId(IModelDoc2 doc, IFace2 face) {
+        var persist=doc.Extension.GetPersistReference3(face) as byte[];
+        return persist==null || persist.Length==0 ? null : Convert.ToBase64String(persist);
+    }
+
+    static string AssemblyEntityInstance(object entity) {
+        var owner=entity as IEntity;
+        var component=owner==null ? null : owner.IGetComponent2();
+        return component==null ? null : component.Name2;
+    }
+
+    static object AssemblyStaticBoundaryInventory(IModelDoc2 doc, ICWLoadsAndRestraints item) {
+        var selections=new List<object>();
+        int? count=null;
+        try {
+            count=item.EntityCount;
+            for (int slot=0;slot<count.Value;slot++) {
+                try {
+                    int code;
+                    var entity=item.GetEntityAt(slot,out code);
+                    var face=entity as IFace2;
+                    selections.Add(new {selection_index=slot,selection_code=code,component=AssemblyEntityInstance(entity),
+                        face_id=face==null ? null : AssemblyFaceId(doc,face),
+                        status=face!=null ? "face" : entity!=null ? "non_face" : "unavailable"});
+                } catch (COMException error) {
+                    selections.Add(new {selection_index=slot,status="query_failed",error.Message,error.HResult});
+                }
+            }
+        } catch (COMException error) {
+            return new {item.Name,item.Type,item.State,status="count_unavailable",error.Message,error.HResult};
+        }
+        return new {item.Name,item.Type,item.State,reported_entity_count=count,selections};
+    }
+
+    static object AssemblyStaticGeometry(IModelDoc2 doc, string digest, out object status) {
+        try {
+            var components=(Array)((IAssemblyDoc)doc).GetComponents(true);
+            var solids=new List<IBody2>();
+            foreach (var component in components.Cast<IComponent2>()) {
+                object bodyInfo;
+                var bodies=component.GetBodies3((int)swBodyType_e.swSolidBody,out bodyInfo) as Array;
+                Require(bodies!=null && bodies.Length>0,"No solid CAD bodies were returned for "+component.Name2);
+                solids.AddRange(bodies.Cast<IBody2>());
+            }
+            var identity=PartGeometryIdentity(solids.ToArray(),new IBody2[0],digest);
+            status=new {status="read",scope="direct_instance_solid_boundaries",instances=components.Length,bodies=solids.Count};
+            return identity;
+        } catch (Exception error) {
+            if (!(error is COMException) && !(error is InvalidDataException)) throw;
+            status=new {status="unavailable",error.Message,error.HResult};
+            return null;
+        }
+    }
+
+    static object[] AssemblyStaticFaceGroups(IModelDoc2 doc, ICWStudy study, ICWLoadsAndRestraints[] boundaries, object input,
              Dictionary<string,ModalInstance> instances, Dictionary<int,double[]> positions) {
         var list=input as IList;
         Require(list!=null && list.Count>0,"Provide the approved assembly face groups.");
-        var manager=study.LoadsAndRestraintsManager;
-        var active=new List<ICWLoadsAndRestraints>();
-        for (int i=0;i<manager.Count;i++) {
-            int error;
-            var item=manager.GetLoadsAndRestraints(i,out error);
-            Check(error,"Read assembly boundary for face groups");
-            if (item.State==0) active.Add(item);
-        }
         var used=new HashSet<Tuple<string,int,string>>();
         return list.Cast<object>().Select(raw=>{
             var request=ObjectAt(raw,"assembly face group");
-            Keys(request,"item selection_index component","face_id");
+            Keys(request,"item selection_index component","face_id selection_source");
             string name=TextField(request,"item"), instance=TextField(request,"component");
             double index=Number(request["selection_index"],"selection_index");
             Require(instances.ContainsKey(instance) && index>=0 && index<=int.MaxValue && index==Math.Truncate(index),
                     "Face group needs an approved instance and nonnegative integer selection index.");
             int slot=(int)index, status;
             Require(used.Add(Tuple.Create(name,slot,instance)),"Duplicate assembly face group.");
-            object entity;
-            if (request.ContainsKey("face_id")) {
-                entity=doc.Extension.GetObjectByPersistReference3(DecodeCadId(TextField(request,"face_id")),out status);
-                Require(status==0,"Assembly CAD face ID did not resolve.");
-            } else {
-                var matches=active.Where(item=>item.Name==name).ToArray();
-                Require(matches.Length==1 && slot<matches[0].EntityCount,"Expected a unique active assembly boundary and selection slot.");
-                entity=matches[0].GetEntityAt(slot,out status);
+            string description=name+"["+slot+"] on "+instance;
+            var matches=boundaries.Where(item=>item.Name==name).ToArray();
+            bool hasId=request.ContainsKey("face_id");
+            string source=request.ContainsKey("selection_source") ? TextField(request,"selection_source")
+                : hasId && matches.Length==0 ? "cad_face" : "saved_study";
+            Require(source=="saved_study" || source=="cad_face","Use selection_source saved_study or cad_face: "+description);
+            IFace2 explicitFace=null;
+            if (hasId) {
+                explicitFace=doc.Extension.GetObjectByPersistReference3(DecodeCadId(TextField(request,"face_id")),out status) as IFace2;
+                Require(status==0 && explicitFace!=null,"Assembly CAD face ID did not resolve: "+description);
             }
-            var face=entity as IFace2;
-            var owner=(entity as IEntity);
-            var component=owner==null ? null : owner.IGetComponent2();
-            Require(face!=null && component!=null && component.Name2==instance,"The face does not belong to the approved assembly instance.");
+            IFace2 face;
+            if (source=="saved_study") {
+                var active=matches.Where(item=>item.State==0).ToArray();
+                Require(active.Length==1 && slot<active[0].EntityCount,
+                    "Expected a unique active assembly boundary and selection slot: "+description);
+                face=active[0].GetEntityAt(slot,out status) as IFace2;
+            } else {
+                Require(hasId,"An independent geometry selection requires face_id: "+description);
+                face=explicitFace;
+            }
+            Require(face!=null && AssemblyEntityInstance(face)==instance,
+                "The face does not belong to the approved assembly instance: "+description);
+            if (source=="saved_study" && hasId)
+                Require(AssemblyEntityInstance(explicitFace)==instance && sw.IsSame(face,explicitFace)==1,
+                    "The CAD face ID does not match the saved study selection: "+description);
+            var persist=AssemblyFaceId(doc,face);
+            Require(persist!=null,"Cannot persist the bound assembly face: "+description);
             var selected=Nodes(study.Mesh,face);
-            Require(selected.Count>0 && selected.Keys.All(id=>positions.ContainsKey(id)),
-                    "Assembly face group contains missing or foreign mesh nodes.");
-            return (object)new {item=name,selection_index=slot,component=instance,
-                ids=selected.Keys.OrderBy(id=>id).ToArray(),area_mm2=face.GetArea()*1e6,
-                persist_ref=Convert.ToBase64String((byte[])doc.Extension.GetPersistReference3(face))};
+            Require(selected.All(node=>positions.ContainsKey(node.Key) &&
+                    node.Value.Zip(positions[node.Key],Close).All(equal=>equal)),
+                    "Face node IDs or coordinates differ from the reopened global mesh: "+description);
+            return (object)new {item=name,selection_index=slot,component=instance,selection_source=source,
+                ids=selected.Keys.OrderBy(id=>id).ToArray(),area_mm2=face.GetArea()*1e6,persist_ref=persist};
         }).ToArray();
     }
 
@@ -360,7 +432,8 @@ public partial class StaticRunner {
         var archived=Path.Combine(directory,"request.json");
         File.Copy(sourceRequest,archived);
         var request=ReadObject(archived);
-        Keys(request,"model model_sha256 component_sha256 study configuration","component_instances cwr cwr_sha256 face_groups");
+        Keys(request,"model model_sha256 component_sha256 study configuration",
+            "component_instances cwr cwr_sha256 face_groups include_boundary_inventory");
         string model=TextField(request,"model"), modelHash=TextField(request,"model_sha256");
         string name=TextField(request,"study"), config=TextField(request,"configuration");
         bool fields=request.ContainsKey("cwr");
@@ -375,6 +448,7 @@ public partial class StaticRunner {
         CheckModalFiles(model,modelHash,files);
         var declared=request.ContainsKey("component_instances") ? ObjectAt(request["component_instances"],"component_instances") : null;
         Require(!fields || declared!=null,"Field readback requires the approved assembly instance inventory.");
+        bool includeBoundaries=SolidFieldsFlag(request,"include_boundary_inventory");
         int warning;
         var previous=sw.IActiveDoc2;
         var doc=OpenModalAssembly(model,true,out warning);
@@ -385,6 +459,10 @@ public partial class StaticRunner {
             Require(study.MeshType==(int)swsMeshType_e.swsMeshTypeSolid && !options.LargeDisplacement2,
                     "This readback requires saved small-displacement assembly solids.");
             var instances=ModalAssemblyInstances(doc,files,declared);
+            object geometryStatus;
+            var geometry=AssemblyStaticGeometry(doc,modelHash,out geometryStatus);
+            var boundaries=includeBoundaries || request.ContainsKey("face_groups") ? AssemblyStaticBoundaries(study) : null;
+            var inventory=includeBoundaries ? boundaries.Select(item=>AssemblyStaticBoundaryInventory(doc,item)).ToArray() : null;
             object results=null;
             if (fields) {
                 string active=BoundStudyCwr(options.ResultFolder,model,name,cwr);
@@ -402,17 +480,19 @@ public partial class StaticRunner {
                     {"displacements",NativeFileReference(directory,"displacements.csv")}
                 };
                 if (request.ContainsKey("face_groups")) {
-                    var groups=AssemblyStaticFaceGroups(doc,study,request["face_groups"],instances,positions);
+                    var groups=AssemblyStaticFaceGroups(doc,study,boundaries,request["face_groups"],instances,positions);
                     Write(Path.Combine(directory,"face-node-groups.json"),new {nodes=mesh.NodeCount,elements=mesh.ElementCount,
                         selection_node_sets=groups});
                     tables.Add("selection_sets",NativeFileReference(directory,"face-node-groups.json"));
                 }
                 VerifyStudyCwr(active,cwr,cwrHash);
-                results=new {nodes=mesh.NodeCount,elements=mesh.ElementCount,result_step=1,frame="model_global",tables};
+                results=new {nodes=mesh.NodeCount,elements=mesh.ElementCount,result_step=1,frame="model_global",
+                    active_cwr=active,active_cwr_sha256=cwrHash.ToLowerInvariant(),tables};
             }
             readback=new {schema_version=1,model,model_sha256=modelHash,cwr,cwr_sha256=cwrHash,study=study.Name,
                 configuration=study.ConfigurationName,study.AnalysisType,study.MeshType,component_sha256=files,
-                component_instances=instances,open_warning=warning,native_solver_invoked=false,results};
+                component_instances=instances,geometry_identity=geometry,geometry_readback=geometryStatus,
+                boundary_inventory=inventory,open_warning=warning,native_solver_invoked=false,results};
         } finally {
             sw.CloseDoc(doc.GetTitle());
             if(previous!=null) {

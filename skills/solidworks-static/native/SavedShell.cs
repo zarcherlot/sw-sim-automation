@@ -12,22 +12,14 @@ public partial class StaticRunner {
     const int ShellMetres = (int)swsLinearUnit_e.swsLinearUnitMeters;
     const int ShellMillimetres = (int)swsLinearUnit_e.swsLinearUnitMillimeters;
 
+    static bool IsShellArchiveStudy(ICWStudy study) {
+        return study.MeshType == (int)swsMeshType_e.swsMeshTypeMidSurface ||
+               study.MeshType == (int)swsMeshType_e.swsMeshTypeSurfaces;
+    }
+
     static ICWStudy SelectShellArchiveStudy(IModelDoc2 doc, string studyName, string configuration) {
-        var manager = sim.ActiveDoc.StudyManager;
-        var indices = Enumerable.Range(0, manager.StudyCount).Where(index => {
-            var study = manager.GetStudy(index);
-            return study.Name == studyName && study.ConfigurationName == configuration && study.AnalysisType == 0 &&
-                (study.MeshType == (int)swsMeshType_e.swsMeshTypeMidSurface || study.MeshType == (int)swsMeshType_e.swsMeshTypeSurfaces);
-        }).ToArray();
-        Require(indices.Length == 1, "Expected one named saved linear static shell study.");
-        Require(doc.ConfigurationManager.ActiveConfiguration.Name == configuration || doc.ShowConfiguration2(configuration),
-            "Cannot activate saved shell configuration " + configuration);
-        manager = sim.ActiveDoc.StudyManager;
-        manager.ActiveStudy = indices[0];
-        var result = manager.GetStudy(manager.ActiveStudy);
-        Require(result.Name == studyName && result.ConfigurationName == configuration &&
-                doc.ConfigurationManager.ActiveConfiguration.Name == configuration, "Saved shell study identity differs.");
-        return result;
+        return SelectStudyByIdentity(doc, (int)swsAnalysisStudyType_e.swsAnalysisStudyTypeStatic,
+            studyName, configuration, IsShellArchiveStudy);
     }
 
     static double[] ReadOptionalShellArray(Func<object> read, int length) {

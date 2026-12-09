@@ -159,29 +159,36 @@ def check_reference(base, item):
     return path
 
 
-def check_toolchain(root, toolchain):
-    versions = read_json(root / "batch.json")["skill_versions"]
+def frozen_skill(root, versions):
+    require(all(key in versions for key in ("static_frozen_path", "static_manifest_path", "static_manifest_sha256")),
+            "The selected batch ledger does not declare the frozen static skill and manifest")
     frozen = local_path(root, versions["static_frozen_path"])
     manifest = local_path(root, versions["static_manifest_path"])
     registered, _ = read_record(manifest, versions["static_manifest_sha256"])
+    files = {entry["path"]: entry for entry in registered["files"]}
+    return frozen, manifest, files
+
+
+def check_toolchain(root, versions, toolchain):
     manifest_reference = toolchain.get("frozen_manifest")
-    if manifest_reference:
-        require(check_reference(manifest.parent, manifest_reference) == manifest,
-                "Handoff froze a different runtime manifest")
-    files = {item["path"]: item for item in registered["files"]}
     skill_references = toolchain.get("frozen_skill", [])
     if isinstance(skill_references, dict):
         skill_references = [skill_references]
     require(isinstance(skill_references, list), "Expected a frozen skill file reference or list")
-    for item in skill_references:
-        require(isinstance(item, dict) and item.get("root", "frozen_skill") == "frozen_skill",
-                "Invalid root for a frozen skill file")
-        record = {key: value for key, value in item.items() if key != "root"}
-        registered_file = files.get(record["path"])
-        if registered_file is not None:
-            record.setdefault("bytes", registered_file["bytes"])
-        require(registered_file == record, f"Handoff runtime file differs: {record['path']}")
-        check_reference(frozen, registered_file)
+    if manifest_reference or skill_references:
+        frozen, manifest, files = frozen_skill(root, versions)
+        if manifest_reference:
+            require(check_reference(manifest.parent, manifest_reference) == manifest,
+                    "Handoff froze a different runtime manifest")
+        for item in skill_references:
+            require(isinstance(item, dict) and item.get("root", "frozen_skill") == "frozen_skill",
+                    "Invalid root for a frozen skill file")
+            record = {key: value for key, value in item.items() if key != "root"}
+            registered_file = files.get(record["path"])
+            if registered_file is not None:
+                record.setdefault("bytes", registered_file["bytes"])
+            require(registered_file == record, f"Handoff runtime file differs: {record['path']}")
+            check_reference(frozen, registered_file)
     inspector = toolchain.get("approved_inspector")
     if inspector:
         path = local_path(root.parent, versions["approved_inspector"]["path"])
@@ -191,7 +198,7 @@ def check_toolchain(root, toolchain):
     return len(skill_references) + bool(manifest_reference) + bool(inspector)
 
 
-def check_handoff(root, case, result_path, expected_sha256):
+def check_handoff(root, ledger, case, result_path, expected_sha256):
     input_files = check_inputs(root, case)
     attempt = local_path(root, case["attempt_directory"])
     result, handoff = pinned_json(attempt, result_path, expected_sha256)
@@ -207,8 +214,9 @@ def check_handoff(root, case, result_path, expected_sha256):
     verified_tools = 0
     toolchain = artifacts.get("toolchain")
     external_tools = ("frozen_manifest", "frozen_skill", "approved_inspector")
+    versions = ledger.get("skill_versions", {})
     if isinstance(toolchain, dict) and any(key in toolchain for key in external_tools):
-        verified_tools = check_toolchain(root, toolchain)
+        verified_tools = check_toolchain(root, versions, toolchain)
         artifacts["toolchain"] = {key: value for key, value in toolchain.items() if key not in external_tools}
     inputs = local_path(root, case["input_directory"])
     manifest = artifacts.get("input_manifest")
@@ -234,10 +242,7 @@ def check_handoff(root, case, result_path, expected_sha256):
             check_reference(inputs, item)
         elif reference_root == "frozen_skill":
             if frozen is None:
-                versions = read_json(root / "batch.json")["skill_versions"]
-                frozen = local_path(root, versions["static_frozen_path"])
-                _, manifest = pinned_json(root, versions["static_manifest_path"], versions["static_manifest_sha256"])
-                frozen_files = {entry["path"]: entry for entry in manifest["files"]}
+                frozen, _, frozen_files = frozen_skill(root, versions)
             entry = frozen_files.get(item["path"])
             require(entry and entry["sha256"].lower() == item["sha256"].lower()
                     and ("bytes" not in item or item["bytes"] == entry["bytes"]),
@@ -317,7 +322,7 @@ def record_retry_result(args, ledger, case, root):
     require(result.name == "case-result.json" and result.parent != attempt,
             "A retry result must be in a fresh subdirectory of the current attempt")
     recovered = case | {"attempt_directory": result.parent.as_posix()}
-    receipt = check_handoff(root, recovered, result, args.sha256)
+    receipt = check_handoff(root, ledger, recovered, result, args.sha256)
     case.setdefault("retry_results", []).append(receipt | {"previous_attempt_directory": attempt.as_posix(),
                 "reason": args.reason, "recorded_utc": timestamp()})
     case["attempt_directory"] = recovered["attempt_directory"]
@@ -330,7 +335,7 @@ def record_verification(args, ledger, case, root):
     require(receipt["task_id"] == case["task_id"] and receipt["case_thread_id"] == case["thread_id"]
             and receipt["inputs_verified"] is True and receipt["native_reopen_verified"] is True,
             "Independent verification lacks native or input proof for this case session")
-    handoff = check_handoff(root, case, receipt["case_result"], receipt["case_result_sha256"])
+    handoff = check_handoff(root, ledger, case, receipt["case_result"], receipt["case_result_sha256"])
     case.update(stage="verified", verified_utc=timestamp(), case_result=handoff["path"],
                 case_result_sha256=handoff["sha256"], verification=receipt_path.as_posix(),
                 verification_sha256=digest)
@@ -606,8 +611,9 @@ def main():
         ledger = read_json(path)
         output = next_action(ledger)
     elif args.command == "check-handoff":
-        case = find_case(read_json(path), args.task_id)
-        output = check_handoff(path.parent, case, args.result, args.sha256)
+        ledger = read_json(path)
+        case = find_case(ledger, args.task_id)
+        output = check_handoff(path.parent, ledger, case, args.result, args.sha256)
     else:
         with edit_ledger(path) as ledger:
             require(next_action(ledger).get("task_id") == args.task_id,

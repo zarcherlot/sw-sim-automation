@@ -8,23 +8,8 @@ using SolidWorks.Interop.sldworks;
 
 public partial class StaticRunner {
     static ICWStudy SelectSavedStudy(IModelDoc2 doc, string name, string configuration) {
-        var manager = sim.ActiveDoc.StudyManager;
-        var indices = Enumerable.Range(0, manager.StudyCount).Where(i => {
-            var s = manager.GetStudy(i);
-            return s.AnalysisType == 0 && s.MeshType == 0 && (name == null || s.Name == name)
-                && (configuration == null || s.ConfigurationName == configuration);
-        }).ToArray();
-        Require(indices.Length == 1, "Found " + indices.Length + " matching solid static studies. Use inspect and select the saved study/configuration.");
-        var selected = manager.GetStudy(indices[0]);
-        var studyName = selected.Name;
-        var config = selected.ConfigurationName;
-        Require(doc.ConfigurationManager.ActiveConfiguration.Name == config || doc.ShowConfiguration2(config), "Cannot activate configuration " + config);
-        manager = sim.ActiveDoc.StudyManager;
-        manager.ActiveStudy = indices[0];
-        selected = manager.GetStudy(manager.ActiveStudy);
-        Require(selected.Name == studyName && selected.ConfigurationName == config
-            && doc.ConfigurationManager.ActiveConfiguration.Name == config, "Active study/configuration mismatch.");
-        return selected;
+        return SelectStudyByIdentity(doc, (int)swsAnalysisStudyType_e.swsAnalysisStudyTypeStatic, name, configuration,
+            study => study.MeshType == (int)swsMeshType_e.swsMeshTypeSolid);
     }
 
     static object DescribeSelection(IModelDoc2 doc, object entity) {

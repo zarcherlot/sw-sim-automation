@@ -2,12 +2,16 @@
 """Run, seal and independently replay a SOLIDWORKS mesh with a CalculiX modal solve."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime,timezone
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import json
 import math
+import os
 import subprocess
+import sys
 
 import numpy as np
 
@@ -138,16 +142,76 @@ def solve_level(series, calculation, engine, solver=None):
     write(series/"mode-evidence.json",{"modes":modes,"signatures":signatures})
 
 
+def run_directory(attempt, run):
+    directory = (attempt / run["series"]).resolve()
+    require(directory.is_relative_to(attempt), "Modal mesh level path escapes attempt.")
+    return directory
+
+
+def run_calculation(card, study):
+    encoded = json.dumps(study["calculation"], sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    settings = {"engine": calculation_engine(study), "calculation_sha256": sha256(encoded).hexdigest()}
+    if settings["engine"] == "ccx":
+        settings["solver_sha256"] = card["solver_sha256"].lower()
+    return settings
+
+
+def check_run_identity(card, inputs, study, run, directory, *, legacy=False):
+    request = read(directory / "native/request.json")
+    require(request == request_data(card, inputs, study, run["scale"]),
+            f"Native request differs from the approved study in {directory}. Use a new attempt for revised inputs.")
+    settings = run_calculation(card, study)
+    require(run["engine"] == settings["engine"], f"Independent solver differs from the approved mode in {directory}.")
+    if legacy and "calculation_sha256" not in run:
+        return request
+    require(all(run.get(key) == value for key, value in settings.items()),
+            f"Saved calculation settings are missing or differ in {directory}. Use a new attempt for this task card.")
+    return request
+
+
+def write_run_record(path, value):
+    with TemporaryDirectory(prefix=".modal-record-", dir=path.parent.parent) as staging:
+        staged = Path(staging) / path.name
+        write(staged, value)
+        os.replace(staged, path)
+
+
+@contextmanager
+def locked_attempt(attempt):
+    attempt.parent.mkdir(parents=True, exist_ok=True)
+    with (attempt.parent / f".{attempt.name}.modal.lock").open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise ValueError(f"Another modal command is writing {attempt}. Retry after it exits.") from error
+        yield
+
+
 def compute(inputs, attempt, scales, selected):
+    require(not (attempt/"case-result.json").exists(), "Modal attempt is already sealed. Use a new attempt to solve again.")
     card=read(inputs/"task.json")
     studies = {s.get("id", s["name"]): s for s in card["studies"]}
     require(len(studies)==len(card["studies"]) and set(selected)<=studies.keys(),
             "Requested modal study is not uniquely approved.")
     chosen = [studies[sid] for sid in selected] if selected else list(studies.values())
-    solver = approved_solver(card, inputs) if any(calculation_engine(study)=="ccx" for study in chosen) else None
-    attempt.mkdir(parents=True,exist_ok=True)
     journal=attempt/"runs.json"
     runs=read(journal) if journal.exists() else []
+    recorded = {(row["study_id"], row["scale"]): row for row in runs}
+    require(len(recorded) == len(runs), "Repeated modal level.")
+    for prior in runs:
+        sid = prior["study_id"]
+        require(sid in studies, f"Journal study {sid!r} is absent from the task card. Use a new attempt for revised inputs.")
+        check_run_identity(card, inputs, studies[sid], prior, run_directory(attempt, prior))
+    solver = approved_solver(card, inputs) if any(calculation_engine(study)=="ccx" for study in chosen) else None
+    attempt.mkdir(parents=True,exist_ok=True)
     errors=[]
     with ThreadPoolExecutor(max_workers=2) as pool:
         pending=[]
@@ -156,7 +220,7 @@ def compute(inputs, attempt, scales, selected):
             if selected and sid not in selected:
                 continue
             for scale in scales:
-                if any(row["study_id"]==sid and row["scale"]==scale for row in runs):
+                if (sid,scale) in recorded:
                     continue
                 prefix=f"s{number}-{round(scale*1000):04d}"
                 series=attempt/prefix
@@ -167,15 +231,15 @@ def compute(inputs, attempt, scales, selected):
                 series.mkdir()
                 request=series/"request.json"
                 write(request,request_data(card,inputs,study,scale))
-                engine=calculation_engine(study)
+                settings=run_calculation(card,study)
                 try:
                     native_mesh(request,series/"native",series/"native-command.json")
                 except (ValueError, subprocess.SubprocessError) as exc:
                     errors.append(str(exc))
                     break
-                record={"study_id":sid,"scale":scale,"engine":engine,
+                record={"study_id":sid,"scale":scale,**settings,
                         "series":series.relative_to(attempt).as_posix()}
-                pending.append((record,pool.submit(solve_level,series,study["calculation"],engine,solver)))
+                pending.append((record,pool.submit(solve_level,series,study["calculation"],settings["engine"],solver)))
             if errors:
                 break
         for record,future in pending:
@@ -185,7 +249,7 @@ def compute(inputs, attempt, scales, selected):
                 errors.append(f"{record['series']}: {exc}")
             else:
                 runs.append(record)
-                write(journal,runs)
+                write_run_record(journal,runs)
     require(not errors,"\n".join(errors))
 
 
@@ -196,8 +260,7 @@ def measured(card, runs, attempt):
     calculations = {study.get("id", study["name"]): study["calculation"] for study in card["studies"]}
     all_runs={}
     for row in runs:
-        folder=(attempt/row["series"]).resolve()
-        require(folder.is_relative_to(attempt),"Modal mesh level path escapes attempt.")
+        folder=run_directory(attempt,row)
         record=read(folder/"native/modal-run.json")
         mesh=read(folder/"native/mesh.json")
         modes,signature=mode_evidence(folder/row["engine"],row["engine"])
@@ -270,17 +333,22 @@ def measured(card, runs, attempt):
 
 
 def seal(inputs, attempt):
+    output=attempt/"case-result.json"
+    require(not output.exists(),"Result is already sealed.")
     manifest=inputs/"input-manifest.json"
     card=read(inputs/"task.json")
     runs=read(attempt/"runs.json")
+    studies = {study.get("id", study["name"]): study for study in card["studies"]}
+    require(len(studies) == len(card["studies"]), "The task card repeats a modal study ID.")
+    for run in runs:
+        require(run["study_id"] in studies, f"Unknown modal study in journal: {run['study_id']}.")
+        check_run_identity(card, inputs, studies[run["study_id"]], run, run_directory(attempt, run))
     metrics=measured(card,runs,attempt)
     files=[as_ref(f,attempt) for f in sorted(attempt.rglob("*")) if f.is_file()]
-    output=attempt/"case-result.json"
-    require(not output.exists(),"Result is already sealed.")
     identity = {key:card[key] for key in ("design_revision","run_id") if key in card}
     require(len(identity) in (0,2) and all(isinstance(value,str) and value for value in identity.values()),
             "Approve both design_revision and run_id when using multi-case evaluation.")
-    write(output,{"schema_version":1,"task_id":card["task_id"],"status":"sealed","input_manifest_sha256":digest(manifest),
+    write_run_record(output,{"schema_version":1,"task_id":card["task_id"],"status":"sealed","input_manifest_sha256":digest(manifest),
                   "input_files":read(manifest)["files"],"native_runs":runs,"artifacts":files,"measurements":metrics,
                   "method":card["solver_method"],**identity})
     print(json.dumps({"case_result":output.as_posix(),"sha256":digest(output)}))
@@ -358,8 +426,7 @@ def verify(inputs, attempt, reported, thread, output):
         approved=[s for s in card["studies"] if s.get("id",s["name"])==run["study_id"]]
         require(len(approved)==1,"Unknown or ambiguous study.")
         study=approved[0]
-        loc=(attempt/run["series"]).resolve()
-        require(loc.is_relative_to(attempt),"Unapproved modal output path.")
+        loc=run_directory(attempt,run)
         engine=calculation_engine(study)
         require(run["engine"]==engine,"Independent solver differs from the approved mode.")
         native,calc=loc/"native",loc/engine
@@ -372,8 +439,7 @@ def verify(inputs, attempt, reported, thread, output):
         elif "shape_points_m" in study["calculation"]:
             required_files.append(calc/"xy-shapes.json")
         require(set(required_files)<=artifacts,"The independent check found unsealed modal evidence.")
-        request=read(native/"request.json")
-        require(request==request_data(card,inputs,study,run["scale"]),"Native request differs from the approved study.")
+        request=check_run_identity(card,inputs,study,run,loc,legacy=True)
         summary=read(native/"modal-run.json")
         require(summary["study"]==request["study"] and summary["configuration"]==request["configuration"] and
                 summary["source_sha256"]==request["model_sha256"] and summary["mesh_scale"]==request["mesh_scale"] and
@@ -476,9 +542,11 @@ def main():
     if args.command=="solve":
         scales=args.scale or [1.0,0.75]
         require(all(math.isfinite(s) and s>0 for s in scales) and len(set(scales))==len(scales),"Invalid modal mesh scale.")
-        compute(inputs,attempt,scales,args.study)
+        with locked_attempt(attempt):
+            compute(inputs,attempt,scales,args.study)
     elif args.command=="seal":
-        seal(inputs,attempt)
+        with locked_attempt(attempt):
+            seal(inputs,attempt)
     elif args.command in ("step-response", "curve-response", "harmonic-response", "pressure-psd", "plate-projection"):
         path = (inputs / args.card).resolve()
         require(path.is_relative_to(inputs), "The modal response card must be inside the input directory.")
@@ -496,4 +564,8 @@ def main():
 
 
 if __name__=="__main__":
-    main()
+    try:
+        main()
+    except (KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"Modal workflow failed: {error}", file=sys.stderr)
+        sys.exit(2)

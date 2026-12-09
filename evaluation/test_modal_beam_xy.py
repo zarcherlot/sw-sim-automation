@@ -17,7 +17,7 @@ except ImportError:
     raise unittest.SkipTest("Plane-frame modal regressions require NumPy and SciPy.")
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills/solidworks-static/scripts"))
-from modal_beam import fixed_degrees, native_line_data, solve_beam, xy_subspace_alignment
+from modal_beam import cad_section_inertias, fixed_degrees, native_line_data, solve_beam, xy_subspace_alignment
 from modal_benchmark import compute, measured, seal, solve_level, verify
 from modal_ccx import digest, read, write
 
@@ -93,6 +93,76 @@ def make_native(folder, segments, config):
 
 
 class PlaneBeamModesTests(unittest.TestCase):
+    def test_inertia_binds_crossing_members_with_shared_centroid_and_trim_offset(self):
+        with TemporaryDirectory() as folder:
+            native = Path(folder)
+            config = settings()
+            make_native(native, 2, config)
+            path = native/"definition.json"
+            definition = read(path)
+            length = 2
+            transverse = AREA*length**3/12 + SECTION_INERTIA*length
+            definition["solid_geometry"] = []
+            for axis, offset in ((0, 0), (1, .004*WIDTH)):
+                moments = [transverse] * 3
+                moments[axis] = 2*SECTION_INERTIA*length
+                definition["solid_geometry"].append({"volume_m3": AREA*length,
+                    "unit_density_mass_properties": [offset, 0, Z, AREA*length, 4*WIDTH*length+2*AREA,
+                                                     AREA*length, *moments, 0, 0, 0]})
+            write(path,definition)
+            bound, *_ = native_line_data(native, config)
+            first, second = bound["cad_section_binding"]
+            np.testing.assert_allclose(np.abs(first["neutral_axis"]),[1,0,0])
+            np.testing.assert_allclose(np.abs(second["neutral_axis"]),[0,1,0])
+            self.assertAlmostEqual(second["centroid_offset_m"], .004*WIDTH)
+
+    def test_indistinguishable_parallel_lines_cannot_be_bound(self):
+        points = {1:np.array([0,0,0]), 2:np.array([1,0,0]),
+                  3:np.array([0,.002*WIDTH,0]), 4:np.array([1,.002*WIDTH,0])}
+        transverse = AREA/12 + SECTION_INERTIA
+        body = {"unit_density_mass_properties": [.5,.001*WIDTH,0,AREA,4*WIDTH+2*AREA,AREA,
+                                                 2*SECTION_INERTIA,transverse,transverse,0,0,0]}
+        with self.assertRaisesRegex(ValueError, "Multiple mesh axes"):
+            cad_section_inertias([body],points,[(1,1,2),(2,3,4)],AREA,AREA,SECTION_INERTIA,4*WIDTH,
+                                 inertia_tolerance=.025,perimeter_tolerance=.025)
+
+    def test_bending_mode_filter_follows_the_measured_rotated_beam_axis(self):
+        with TemporaryDirectory() as folder:
+            spectra = []
+            for index, angle in enumerate((0, math.pi/4)):
+                native = Path(folder)/f"beam-{index}"
+                make_native(native, 6, settings())
+                axis = np.array([math.cos(angle),math.sin(angle),0])
+                mesh = native/"mesh-reopened"
+                with (mesh/"nodes.csv").open("w", newline="", encoding="utf-8") as stream:
+                    writer = csv.writer(stream)
+                    writer.writerow(["id","x_m","y_m","z_m"])
+                    writer.writerows([i+1,*(axis*i/6)] for i in range(7))
+                    writer.writerow([8,0,0,WIDTH])
+                with (mesh/"elements.csv").open("w", newline="", encoding="utf-8") as stream:
+                    writer = csv.writer(stream)
+                    writer.writerow(["id","a","b","orientation"])
+                    writer.writerows([i,i,i+1,8] for i in range(1,7))
+                receipt = read(native/"modal-run.json")
+                receipt["reopened"].update(nodes=8, elements=6, nodes_sha256=digest(mesh/"nodes.csv"),
+                                           elements_sha256=digest(mesh/"elements.csv"))
+                write(native/"modal-run.json",receipt)
+                definition = read(native/"definition.json")
+                transverse = AREA/12 + SECTION_INERTIA
+                tensor = transverse*np.eye(3) + (2*SECTION_INERTIA-transverse)*np.outer(axis,axis)
+                definition["solid_geometry"] = [{"volume_m3":AREA,
+                    "unit_density_mass_properties":[*(axis/2),AREA,4*WIDTH+2*AREA,AREA,
+                                                   *tensor.diagonal(),tensor[0,1],tensor[2,0],tensor[1,2]]}]
+                fixture = {"kind":"swsRestraintTypeFixed","points_m":[[0,0,0]],"dofs":list(range(6))}
+                definition["boundaries"] = [{"Name":"Anchor","State":0,"Type":2,"selected":[{"nodes":[1]}],
+                    "parameters":{"kind":"restraint","restraint_type":fixture["kind"],"translation":[0]*3,"rotation":[0]*3}}]
+                write(native/"definition.json",definition)
+                config = {"section_width_m":WIDTH,"mode_count":4,"mode_family":"bending","rigid_modes":0,
+                          "supports":{"Anchor":fixture}}
+                modes, _ = solve_beam(native,native/"solve",config)
+                spectra.append([mode["hz"] for mode in modes])
+            np.testing.assert_allclose(*spectra, rtol=1e-6)
+
     def test_same_area_rectangular_beam_has_incompatible_polar_inertia(self):
         with TemporaryDirectory() as folder:
             native = Path(folder)
@@ -233,7 +303,7 @@ class PlaneBeamModesTests(unittest.TestCase):
             inputs.mkdir()
             source = inputs/"part.sldprt"
             source.write_bytes(b"approved beam geometry fixture")
-            study = {"name":"Frequency","configuration":"Fixture","calculation":dict(settings(),engine="beam")}
+            study = {"id":"Frequency","name":"Frequency","configuration":"Fixture","calculation":dict(settings(),engine="beam")}
             card = {"task_id":"beam_case","model":source.name,"model_sha256":digest(source),"studies":[study],
                     "metrics":[{"key":"first","study_id":"Frequency","modes":[1]}],
                     "frequency_mesh_relative":.02,"translation_constraint_relative":1e-8,
@@ -269,7 +339,28 @@ class PlaneBeamModesTests(unittest.TestCase):
             with patch("modal_benchmark.native_mesh",side_effect=fixture_native), \
                  patch("modal_benchmark.approved_solver",side_effect=AssertionError("CCX was consulted for a beam")):
                 compute(inputs,attempt,[1.0,.75],[])
+                original_journal = (attempt/"runs.json").read_bytes()
+                with patch("modal_benchmark.native_mesh", side_effect=AssertionError("An unchanged level was re-meshed")):
+                    compute(inputs,attempt,[1.0,.75],[])
+                task = inputs/"task.json"
+                original_task = task.read_bytes()
+                revised = read(task)
+                revised["studies"][0]["calculation"]["section_width_m"] *= 1.1
+                write(task,revised)
+                with self.assertRaisesRegex(ValueError,"calculation settings"):
+                    compute(inputs,attempt,[1.0,.75],[])
+                with self.assertRaisesRegex(ValueError,"calculation settings"):
+                    seal(inputs,attempt)
+                revised["studies"][0]["name"] = "Other Frequency"
+                write(task,revised)
+                with self.assertRaisesRegex(ValueError,"Native request differs"):
+                    compute(inputs,attempt,[1.0,.75],[])
+                self.assertEqual((attempt/"runs.json").read_bytes(),original_journal)
+                self.assertFalse((attempt/"case-result.json").exists())
+                task.write_bytes(original_task)
                 seal(inputs,attempt)
+                with self.assertRaisesRegex(ValueError,"already sealed"):
+                    compute(inputs,attempt,[1.0,.75],[])
                 verify(inputs,attempt,digest(attempt/"case-result.json"),"independent-fixture",receipt)
 
             result = read(receipt)

@@ -45,7 +45,7 @@ python -B $batchTool --batch $ledger record-review-results $taskId $comparisonJs
 ## 验封凭证
 
 - 算例会话将 `case-result.json` 写入尝试目录，字段包括 `schema_version: 1`、`task_id`、`status: sealed`、`input_manifest_sha256`。各档原生清单、请求、字段结果与核验资料用 `{"path": "相对路径", "sha256": "摘要"}` 登记。会话交付该 JSON 路径和独立报出的 SHA-256。已有无版本字段的首版交接按版本 1 核验。
-- 封存引用默认为相对尝试目录。引用批准输入时添加 `"root": "approved_input"`，按批准清单或清单自身的已登记 SHA-256 核验。若交付包含 `toolchain.frozen_skill`，使用冻结运行时清单中各文件的原记录。`toolchain.frozen_manifest` 和 `toolchain.approved_inspector` 按批次登记的实际清单和只读检查器核验。
+- 封存引用默认为相对尝试目录。引用批准输入时添加 `"root": "approved_input"`，按批准清单或清单自身的已登记 SHA-256 核验。`toolchain.frozen_skill` 使用冻结运行时清单中的文件记录。`toolchain.frozen_manifest` 和 `toolchain.approved_inspector` 依据 `--batch` 指定台账登记的清单与工具。清单路径以该台账目录解析。
 - `root: frozen_skill` 的直接依赖引用按批次冻结清单和磁盘摘要核对。可单独登记某件已批准的辅助工具。该件的 `approved_dependency_roots` 为每个工具根记录数据集内目录和指定文件的 SHA-256，验封仅接受已登记文件。
 - 已有交付的 `input_snapshot_files` 按批准输入清单校验。顶层 `input_manifest` 的旧式相对引用须精确解析到该件批准的 `input-manifest.json`。
 - `check-handoff` 核对输入和交接文件完整性。主会话按工况选择冻结运行时的验封入口。静力原生重放可用 `sw-static.ps1 -Action verify`。批次采用原生网格和独立模态求解时，使用该批次的模态验封入口核对 CWR、重开节点和连接、转译输入重放及独立模态证据，并查验材料和支承的读回记录。用 `native_result_scope` 和 `method` 记录各自来源。独立验封 JSON 至少登记 `task_id`、`case_thread_id`、`inputs_verified: true`、`native_reopen_verified: true`、`case_result`、`case_result_sha256`，以及本次工况的实际核验结论。
@@ -54,15 +54,21 @@ python -B $batchTool --batch $ledger record-review-results $taskId $comparisonJs
 
 ## 沉淀记录
 
-退出码成功的普通检查仅支撑本件或脚本测试。若 `assessment.json` 提供 `part_regressions`，每项用 `path` 和 `sha256` 指向独立的零件回归报告。报告写入版本 1、实际 `task_id`、`approved_model`、`verification`、`comparison` 文件引用及执行时的 `implementation` 文件摘要。将验封、评分、报告和批准 CAD 归档到当前台账目录下。登记 `inputs_verified`、`native_reopen_verified` 和通过的 `numerical_status`。独立验封应固定 `approved_model_sha256` 并确认物理检查，评分要绑定同一验封摘要。在报告的 `geometry.reviewed` 列出本件全部批准 CAD 的几何收据，在 `geometry.regression` 引用回归件收据。引用均带路径与 SHA-256，几何收据应从 STEP `--geometry-identity` 或原生 `inspect` 独立量测，并绑定实际 CAD 摘要。台账比较体积、面积及双方可用的表面回转惯量特征，再核对实际验封、评分和实现版本。仅重导出、重命名或改 STEP 文件头的副本不能登记为 `cross_part_verified`。已有工件不足以区分几何时保留 `case_only`。
+退出码成功的普通检查仅支撑本件或脚本测试。若 `assessment.json` 提供 `part_regressions`，每项用 `path` 和 `sha256` 指向独立回归报告。报告写入版本 1、实际 `task_id`、`approved_model`、`verification`、`comparison` 文件引用及执行时的 `implementation` 文件摘要。将验封、评分、报告和批准 CAD 归档到当前台账目录下。登记 `inputs_verified`、`native_reopen_verified` 和通过的 `numerical_status`。独立验封应固定 `approved_model_sha256` 并确认物理检查，评分要绑定同一验封摘要。
+
+在 `geometry.reviewed` 列出本件全部批准 CAD 的几何收据，在 `geometry.regression` 引用回归件收据。用 STEP `--geometry-identity`、零件 `inspect` 或适用的 `read-assembly-static` 从获批文件独立量测。保留实际配置、量测范围以及各收据的路径和 SHA-256。台账比较体积、面积及双方可用的表面回转惯量特征，再核对验封、评分和实现版本。已有工件不足以区分几何时保留 `case_only`。
 
 给每件保存 `task_id`、当前 `review_key` 和 `code`、`skill` 两项。每项包含 `decision`（`applied` 或 `no_change`）和有证据的 `reason`。已实施的项添加 `files` 列表，使用实际修改文件的绝对路径。顶层 `checks` 记录实际运行的 `command`、`exit_code` 和可选的结果说明。工具把结论、修改文件的摘要和验证结果写入台账，并按实际完成状态推进。没有通用改动时，分别写清判断依据。
 
 ## 实验 Excel
 
-`experiment-tracker.json` 配置发布清单、工作簿和已核实的旧实验。可用 `source_root` 指定发布根目录，用 `batch_ledgers` 指定台账路径列表，路径相对于配置文件解析。省略发布根时采用 `candidate/tasks.jsonl` 上两级目录。为每个发布保留独立的发布根目录，使清单字节相同的发布仍可区分。台账的 `source_root` 相对于 `batch.json` 解析，须与工作簿配置的发布根一致。台账同时提供 `source_catalog_sha256` 时再核对清单摘要。仅有相同清单摘要的旧台账由刷新结果的 `unbound_ledgers` 保留为待确认，须按原发布证据补齐 `source_root` 后才能计入。已确认发布根的旧台账仍可关联。台账状态落盘后刷新已配置的工作簿。总览显示发布清单和最近进度，实验结果保留各批次、工况和指标。台账可用 `experiment_tracker` 指定相对台账目录或绝对路径的配置文件。
+`experiment-tracker.json` 配置发布清单、工作簿和已核实的旧实验。可用 `source_root` 指定发布根目录，用 `batch_ledgers` 指定台账路径列表，路径相对于配置文件解析。省略发布根时采用 `candidate/tasks.jsonl` 上两级目录。为每个发布保留独立的发布根目录，使清单字节相同的发布仍可区分。台账的 `source_root` 相对于台账目录解析，须与工作簿配置的发布根一致。台账同时提供 `source_catalog_sha256` 时再核对清单摘要。
 
-`excel_refresh.status` 为 `updated` 时返回工作簿路径。`pending` 表示工作簿读取、构建或替换失败，返回原因，已提交的台账记录仍然有效。文件解除占用后再执行 `next` 即会补刷。台账和工作簿已同步时，`next` 直接返回当前行动。需要单独重建时，将技能目录和批次根目录的绝对路径分别设为 `$skillDir` 和 `$runsDir`。
+未登记发布根的历史台账可在工作簿配置中按原始发布与批准输入证据固定关联。用 `legacy_release_bindings` 以台账路径为键，记录同一发布的 `source_root`、`catalog_sha256` 和原始 `ledger_sha256`。台账和发布根路径相对于配置文件。关联缺失或摘要变化时，`unbound_ledgers` 保留原因。原台账可继续用其已有格式。
+
+台账状态落盘后刷新已配置的工作簿。总览显示发布清单和最近进度，实验结果保留各批次、工况和指标。台账可用 `experiment_tracker` 指定相对台账目录或绝对路径的配置文件。
+
+`excel_refresh.status` 为 `updated` 时返回工作簿路径。`unbound_ledgers` 中的 `catalog_digest_mismatch` 表示发布根匹配，当前清单与已登记摘要不同。找到原清单并核对版本后再关联。`pending` 返回读取、构建或替换失败的原因。工具更新后，令 `runtime.spreadsheet_tools` 指向已安装且包含 `set_default_font.py` 的 `container_tools`。修复故障后用 `next` 补刷。台账和工作簿已同步时，`next` 直接返回当前行动。需要单独重建时，将技能目录和批次根目录的绝对路径分别设为 `$skillDir` 和 `$runsDir`。
 
 ```powershell
 python -X utf8 -B (Join-Path $skillDir 'scripts/refresh_workbook.py') --config (Join-Path $runsDir 'experiment-tracker.json') --force
