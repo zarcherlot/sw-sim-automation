@@ -31,6 +31,12 @@ pwsh -NoProfile -File $tool -Action rerun-mixed-assembly-static -InputFile $appr
 
 对等宽等厚的横向重力控制件，可用含截面剪切变形的悬臂解比较带符号的端部与界面位移。以实际体积、密度和作用距离独立核对夹持端反力及全局原点力矩。变厚肩部应另作连续体网格和固定测区对照。按已批准的相同口径保留原门槛。
 
+### 变厚肩部
+
+同轴的 12/6/12 mm 板在两个厚度突变处存在局部三维传力。先在全实体对照中按距肩部的距离采样横向剪应力和端部有符号位移。复算已保存混合模型时，可分别改变壳公式、偏置、局部相互作用或网格控制，并检查每项变更重开后的实际定义。
+
+肩部的剪应力仍显著时，将厚度转折及其邻域保留为连续实体，在截面与应力分布稳定的等厚段耦合居中壳。用原几何核对分区后的总受力体积、壳的物理中面、固定面和重力方向，并在同一全局坐标核对夹持端力与力矩。对端面最大 UX，读取同一端站的带符号最大值。末段由居中壳表示时，取该端站的壳边节点。位移通过且自动求解的反力残差超差时，可在工作副本保存直接稀疏求解器设置，再复算并核对 `solver.json` 中实际保存的求解器选项。
+
 ## 焊缝取证
 
 `read-edge-weld-static` 接受已保存零件的 `model`、`model_sha256`、`configuration` 和 `study`。同时提供 `cwr` 和 `cwr_sha256` 时，从该静力 CWR 读取原生焊缝载荷。结果 `edge-weld-static.json` 记录两组面及相交边的持久引用、实际类型和状态。焊缝的尺寸、喉厚、各向力和弯矩，按原生 API 的最小值、最大值及均值口径登记。力和弯矩统计采用每单位焊长的口径。原生焊缝尺寸判定随工件一同保存。[原生焊缝结果](https://help.solidworks.com/2026/English/api/swsimulationapi/SolidWorks.Interop.cosworks~SolidWorks.Interop.cosworks.ICWResults~GetEdgeWeldResults.html) · [局部轴与量纲](https://help.solidworks.com/2024/English/SolidWorks/cworks/c_Edge_Weld_Definitions.htm)
@@ -39,4 +45,10 @@ pwsh -NoProfile -File $tool -Action rerun-mixed-assembly-static -InputFile $appr
 pwsh -NoProfile -File $tool -Action read-edge-weld-static -InputFile $approved -OutputDirectory $readback -NativeWaitSeconds 120
 ```
 
-已有焊接定义的混合装配从 `read-mixed-assembly-static` 的活动焊缝条目取得同一口径的字段。分别按保存的面、边和 CWR 核验，现有壳—壳试件用于确认读取合同。新定义的壳—实体接头还须确认选区提交及保存后重开。
+已保存的混合装配也可使用 `read-edge-weld-static`。按混合静力请求提交 `component_sha256` 和 `component_instances`。省略 CWR 字段可独立重开定义，读取面所属实例、持久引用、平面全局法向和交边端点。提交 CWR 及摘要可读取同一研究中的焊缝力与弯矩。
+
+装配请求可用 `expected_welds` 固定整个活动焊缝集合。每条记录包含 `name`、`weld_type`、`face_1`、`face_2` 和 `edges`。两组面为包含 `instance` 与 `face_id` 的数组，交边为包含 `instance` 与 `edge_id` 的数组。用批准的原生选区及所属实例填入持久引用，并独立验证实际保存的定义。改交边、实例或焊缝类型时重新批准请求。
+
+`rerun-mixed-assembly-static` 接受相同的 `expected_welds`，在划网前对照来源与工作副本，并将工作副本的读回记录为 `welds-work.json`。随后用独立进程重开 CWR，`read-mixed-assembly-static` 的活动焊缝条目保留相同口径的字段。按焊边长度、全局支反力和焊缝局部轴的带符号力矩做独立对照。沿焊线的原生最小值、最大值与均值可用于比例核验。做自由体对照时以共同参考点核对合力及合力矩。
+
+在 SOLIDWORKS 2026 SP5.2 的双面角焊 T 形试件上，`AddEdgeWeldConnector` 对实际重合的选区返回 5。可在工作副本的 Simulation 连接树中打开原生边焊缝属性管理器，依次选择终止壳面及横跨焊线的完整实体面，确认自动生成的壳侧参考边后保存。实测原生列表中两个面使用标记 1 与 8，自动交边使用标记 16，类型为 `swSelREFEDGES`。用定义重开验证保存的结果，再提交新的原生求解。将实体面在焊线处分割后只选择一侧的试件曾在属性管理器中被拒绝。直接替换已有焊缝选区有原生退出记录。保留原生创建码、保存状态及独立重开结果。[边焊缝属性管理器](https://help.solidworks.com/2026/English/SolidWorks/cworks/HIDD_EDGE_WELD_CONNECTOR.htm)

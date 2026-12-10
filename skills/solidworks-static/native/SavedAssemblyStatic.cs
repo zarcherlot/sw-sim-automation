@@ -451,7 +451,7 @@ public partial class StaticRunner {
             else if (action=="rerun-mixed-assembly-static") RerunMixedAssemblyStatic(path,directory,ref stage);
             else if (action=="read-edge-weld-static") {
                 stage="reopen saved weld faces, edges and force results";
-                ReadPartEdgeWeldStatic(path,directory);
+                ReadEdgeWeldStatic(path,directory);
             }
             else if (action=="reopen-assembly-static") ReplayAssemblyStatic(path,directory,ref stage);
             else RunAssemblyStatic(path,directory,action=="create-assembly-static",ref stage);

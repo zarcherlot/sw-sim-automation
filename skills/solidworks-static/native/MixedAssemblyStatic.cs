@@ -89,8 +89,9 @@ public partial class StaticRunner {
         string frozen=Path.Combine(directory,"request.json");
         File.Copy(requestPath,frozen);
         var request=ReadObject(frozen);
-        Keys(request,"model model_sha256 configuration study component_sha256 component_instances cwr cwr_sha256");
+        Keys(request,"model model_sha256 configuration study component_sha256 component_instances cwr cwr_sha256","expected_welds");
         var input=MixedAssemblyInput(request);
+        var expectedWelds=ApprovedWelds(request);
         string cwr=TextField(request,"cwr"),cwrDigest=TextField(request,"cwr_sha256");
         Require(Path.IsPathRooted(cwr) && AssemblyFileType(cwr,".cwr"),"Expected an absolute mixed CWR path.");
         CheckModalFiles(input.model,input.model_hash,input.files);
@@ -134,9 +135,12 @@ public partial class StaticRunner {
             var materials=MixedAssemblyMaterials(doc,study);
             var contactRecord=new AssemblyDefinitionReadback();
             var contacts=AssemblyContactDefinition(doc,study,contactRecord,null,false);
-            var boundaries=AssemblyStaticBoundaries(study).Select(item=>
+            var nativeBoundaries=AssemblyStaticBoundaries(study);
+            CheckApprovedWeldNames(nativeBoundaries,expectedWelds);
+            var boundaries=nativeBoundaries.Select(item=>
                 new {definition=AssemblyStaticBoundaryInventory(doc,item),parameters=item.State!=0 ? null :
-                    item.Type==AssemblyEdgeWeldType ? ReadSavedEdgeWeld(doc,study,item,true) : SavedBoundaryParameters(doc,item)})
+                    item.Type==AssemblyEdgeWeldType ? ReadSavedEdgeWeld(doc,study,item,true,
+                        expectedWelds==null ? null : expectedWelds[item.Name]) : SavedBoundaryParameters(doc,item)})
                 .ToArray();
             VerifyStudyCwr(currentCwr,cwr,cwrDigest);
             var tables=new[]{"nodes.csv","elements-native.csv","displacements.csv","reactions.csv","stress-native.csv"}
@@ -159,8 +163,9 @@ public partial class StaticRunner {
         File.Copy(requestPath,frozen);
         var request=ReadObject(frozen);
         Keys(request,"model model_sha256 configuration study component_sha256 component_instances mesh_scale",
-            "cwr cwr_sha256 gravity_m_s2");
+            "cwr cwr_sha256 gravity_m_s2 expected_welds");
         var input=MixedAssemblyInput(request);
+        var expectedWelds=ApprovedWelds(request);
         input.scale=Number(request["mesh_scale"],"mesh scale");
         Require(input.scale>0,"Expected a positive mixed mesh scale.");
         var acceleration=request.ContainsKey("gravity_m_s2") ? AssemblyVector(request["gravity_m_s2"],"gravity_m_s2") : null;
@@ -182,8 +187,11 @@ public partial class StaticRunner {
                 string active=BoundStudyCwr(study.StaticStudyOptions.ResultFolder,input.model,study.Name,sourceCwr);
                 VerifyStudyCwr(active,sourceCwr,TextField(request,"cwr_sha256"));
             }
-            Write(Path.Combine(directory,"definition-source.json"),new {study.Name,study.ConfigurationName,study.MeshType,
-                warning,materials=MixedAssemblyMaterials(doc,study)});
+            var definition=new Dictionary<string,object> {
+                {"Name",study.Name},{"ConfigurationName",study.ConfigurationName},{"MeshType",study.MeshType},
+                {"warning",warning},{"materials",MixedAssemblyMaterials(doc,study)}};
+            if (expectedWelds!=null) definition.Add("welds",ReadActiveEdgeWelds(doc,study,false,expectedWelds));
+            Write(Path.Combine(directory,"definition-source.json"),definition);
         });
         CheckModalFiles(input.model,input.model_hash,input.files);
         stage="persist mixed work copy references";
@@ -197,18 +205,32 @@ public partial class StaticRunner {
                 SetMixedAssemblyGravity(doc,SelectMixedAssemblyStudy(doc,input),acceleration,directory);
             });
         }
+        if (expectedWelds!=null) {
+            stage="reopen the mixed work copy and bind approved weld selections";
+            WithAssemblyPackage(model,input,true,(doc,warning)=>{
+                ModalAssemblyInstances(doc,components,input.instances);
+                var study=SelectMixedAssemblyStudy(doc,input);
+                var welds=ReadActiveEdgeWelds(doc,study,false,expectedWelds);
+                Write(Path.Combine(directory,"welds-work.json"),new {warning,welds});
+            });
+        }
         SolveAssemblyPackage(input,model,cwr,directory,components,doc=>SelectMixedAssemblyStudy(doc,input),digest=>{
             string modelHash=Hash(model);
             CheckModalFiles(model,modelHash,components);
             CheckModalFiles(input.model,input.model_hash,input.files);
             Require(SameDigest(AssemblyCwrDigest(directory,cwr,true),digest),"Mixed CWR changed during native save.");
             string reopenRequest=Path.Combine(directory,"reopen-request.json");
-            Write(reopenRequest,new {model,model_sha256=modelHash,cwr,cwr_sha256=digest,input.study,input.configuration,
-                component_sha256=components,component_instances=input.instances});
-            var files=new[]{"request.json","definition-source.json","reopen-request.json","mesh.json","solver.json",
-                            "save.json",input.CwrFile,"work/"+input.ModelFile}
+            var handoff=new Dictionary<string,object> {
+                {"model",model},{"model_sha256",modelHash},{"cwr",cwr},{"cwr_sha256",digest},
+                {"study",input.study},{"configuration",input.configuration},
+                {"component_sha256",components},{"component_instances",input.instances}};
+            if (expectedWelds!=null) handoff.Add("expected_welds",request["expected_welds"]);
+            Write(reopenRequest,handoff);
+            var files=new[]{"request.json","definition-source.json","reopen-request.json","mesh.json","mesh-basis.json",
+                            "save-mesh.json","solver-start.json","solver.json","save.json",input.CwrFile,"work/"+input.ModelFile}
                 .Concat(components.Keys.Select(file=>"work/"+file));
             if (acceleration!=null) files=files.Concat(new[]{"gravity-change.json","save-gravity.json"});
+            if (expectedWelds!=null) files=files.Concat(new[]{"welds-work.json"});
             string receipt=Path.Combine(directory,"mixed-static-solve.json");
             Write(receipt,new {schema="mixed-assembly-static-solve/1",native_solver_invoked=true,
                 native_adapter_process_id=System.Diagnostics.Process.GetCurrentProcess().Id,saved_references=references,
