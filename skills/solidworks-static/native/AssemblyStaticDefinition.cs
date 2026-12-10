@@ -205,7 +205,7 @@ public partial class StaticRunner {
     }
 
     static object AssemblyContactDefinition(IModelDoc2 doc, ICWStudy study,
-            AssemblyDefinitionReadback record, Dictionary<string,object> approvedIds) {
+            AssemblyDefinitionReadback record, Dictionary<string,object> approvedIds, bool allowSurfaceContact) {
         var contact=study.ContactManager;
         int globalType, globalOption;
         contact.GetGlobalContact(out globalType,out globalOption);
@@ -213,7 +213,8 @@ public partial class StaticRunner {
             "Expected bonded or free assembly contact.");
         var sets=Enumerable.Range(0,contact.ContactSetCount).Select(i=>{
             var set=contact.GetContactSetAt(i);
-            Require(set.State!=0 || set.ContactSetType==LocalAssemblyBonded || set.ContactSetType==LocalAssemblyFree,
+            bool surfaceContact=set.ContactSetType==LocalAssemblyNoPenetration && allowSurfaceContact;
+            Require(set.State!=0 || set.ContactSetType==LocalAssemblyBonded || set.ContactSetType==LocalAssemblyFree || surfaceContact,
                 "Unsupported active local contact: "+set.ContactName);
             var source=Enumerable.Range(0,set.SourceEntityCount).Select(j=>{
                 int code;
@@ -225,7 +226,10 @@ public partial class StaticRunner {
                 return AssemblyDefinitionSelection(doc,set.GetTargetEntityAt(j,out code),code,
                     "contacts/"+i+"/target/"+j,record,approvedIds);
             }).ToArray();
-            return new {set.ContactName,set.ContactSetType,set.State,set.Options,source,target};
+            if (!surfaceContact || set.State!=0) return (object)new {set.ContactName,set.ContactSetType,set.State,set.Options,source,target};
+            return new {set.ContactName,set.ContactSetType,set.State,set.Options,source,target,
+                friction=set.IncludeFriction2,friction_coefficient=set.IncludeFriction2 ? set.FrictionValue : 0,
+                gap_type=set.GapType,clearance_value=set.ClearanceValue,clearance_unit=set.ClearanceUnit};
         }).ToArray();
         var components=Enumerable.Range(0,contact.ContactComponentCount).Select(i=>{
             var row=contact.GetContactComponentAt(i);
@@ -248,6 +252,10 @@ public partial class StaticRunner {
     static AssemblyStaticDefinition ReadAssemblyStaticDefinition(IModelDoc2 doc, ICWStudy study,
             AssemblyStaticInputs input, Dictionary<string,string> files, Dictionary<string,object> approved) {
         var options=study.StaticStudyOptions;
+        bool localContact=input.creation!=null && input.creation.contact!=null;
+        if (localContact)
+            Require(!options.IncludeGlobalFriction2 && !options.IgnoreClearanceForSurfaceContact2,
+                "Expected local friction and clearance semantics on the no-penetration pair.");
         var settings=new {options.SolverType,options.LargeDisplacement2,options.UseSoftSpring2,options.UseInertialRelief2,
             options.UseInPlaneEffect2,options.AdaptiveMethodType,options.IncompatibleBondingOption,options.ThermalResults,
             options.CheckFlowPressure2};
@@ -270,7 +278,7 @@ public partial class StaticRunner {
         var record=new AssemblyDefinitionReadback();
         var readback=new AssemblyStaticDefinition {record=record,instances=instances};
         var ids=approved==null ? null : ObjectAt(approved["selection_ids"],"source selection IDs");
-        var contacts=AssemblyContactDefinition(doc,study,record,ids);
+        var contacts=AssemblyContactDefinition(doc,study,record,ids,localContact);
         var boundaries=AssemblyStaticBoundaries(study);
         var rows=boundaries.Select((item,index)=>{
             string name=item.Name;

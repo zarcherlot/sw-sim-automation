@@ -5,7 +5,7 @@ using System.Linq;
 
 public partial class StaticRunner {
     // Local static contact sets and global component interactions use different enums.
-    const int LocalAssemblyBonded = 1, LocalAssemblyFree = 3, GlobalAssemblyFree = 1;
+    const int LocalAssemblyNoPenetration = 0, LocalAssemblyBonded = 1, LocalAssemblyFree = 3, GlobalAssemblyFree = 1;
 
     sealed class AssemblyCreationFace {
         public string instance, id;
@@ -26,6 +26,11 @@ public partial class StaticRunner {
         public double[] location_m, force_N, moment_Nm;
     }
 
+    sealed class AssemblyNoPenetrationPair {
+        public AssemblyCreationFace source, target;
+        public double coefficient;
+    }
+
     sealed class NewAssemblyStaticInputs {
         public MaterialInput material;
         public AssemblyCreationFace[] fixed_faces;
@@ -36,11 +41,13 @@ public partial class StaticRunner {
         public AssemblyElasticFoundation[] elastic;
         public AssemblyRemoteWrench[] remote;
         public double[] gravity;
+        public AssemblyNoPenetrationPair contact;
 
         public IEnumerable<AssemblyCreationFace> SelectedFaces() {
-            return fixed_faces.Concat(face_forces.Select(load=>load.Item1))
+            var faces=fixed_faces.Concat(face_forces.Select(load=>load.Item1))
                 .Concat(bonded_pairs.SelectMany(pair=>new[]{pair.Item1,pair.Item2})).Concat(pressures.Select(load=>load.Item1))
                 .Concat(prescribed.Select(load=>load.face)).Concat(elastic.Select(load=>load.face)).Concat(remote.Select(load=>load.face));
+            return contact==null ? faces : faces.Concat(new[]{contact.source,contact.target});
         }
     }
 
@@ -62,7 +69,7 @@ public partial class StaticRunner {
     static NewAssemblyStaticInputs ReadNewAssemblyStaticInputs(object raw, AssemblyStaticInputs input) {
         var request=ObjectAt(raw,"create");
         Keys(request,"material fixed_faces face_forces bonded_pairs",
-            "pressure_loads gravity_m_s2 prescribed_displacements elastic_supports remote_loads");
+            "pressure_loads gravity_m_s2 prescribed_displacements elastic_supports remote_loads no_penetration_pair");
         var material=ObjectAt(request["material"],"material");
         Keys(material,"name young_pa poisson density_kg_m3");
         var result=new NewAssemblyStaticInputs {material=new MaterialInput {
@@ -123,6 +130,14 @@ public partial class StaticRunner {
             return new AssemblyRemoteWrench {face=face(row["face"]),location_m=AssemblyVector(row["location_m"],"location_m"),
                 force_N=force,moment_Nm=moment};
         }).ToArray();
+        if (request.ContainsKey("no_penetration_pair")) {
+            var pair=ObjectAt(request["no_penetration_pair"],"no_penetration_pair");
+            Keys(pair,"source target friction_coefficient");
+            result.contact=new AssemblyNoPenetrationPair {source=face(pair["source"]),target=face(pair["target"]),
+                coefficient=Number(pair["friction_coefficient"],"friction_coefficient")};
+            Require(result.contact.source.instance!=result.contact.target.instance && result.contact.coefficient>=0,
+                "No-penetration contact requires two distinct instances and a nonnegative friction coefficient.");
+        }
         Require(result.fixed_faces.Length+result.elastic.Length+result.prescribed.Length>0,"Provide a supported external restraint.");
         Require(result.face_forces.Length+result.pressures.Length+result.remote.Length>0 || result.gravity!=null ||
             result.prescribed.Any(m=>m.translation_mm.Any(v=>v.GetValueOrDefault()!=0)),"Provide an applied load or nonzero prescribed movement.");
@@ -160,15 +175,30 @@ public partial class StaticRunner {
         var interactions=ObjectAt(state["contacts"],"study interactions");
         var sets=AssemblyEvidenceRows(interactions["sets"],"local interactions");
         Require(Number(interactions["global_type"],"global interaction")==GlobalAssemblyFree &&
-            sets.Length==input.bonded_pairs.Length,"Expected explicit bonds with global interaction set to free.");
+            sets.Length==input.bonded_pairs.Length+(input.contact==null ? 0 : 1),
+            "Expected explicit interactions with global interaction set to free.");
+        int bond=0;
         for (int i=0;i<sets.Length;i++) {
             var set=sets[i];
-            Require(Number(set["State"],"bond state")==0 && Number(set["ContactSetType"],"bond type")==LocalAssemblyBonded,
-                "Expected an active bonded contact set.");
-            var pair=input.bonded_pairs[i];
-            checkFace(AssemblyEvidenceRows(set["source"],"bond source").Single(),"contacts/"+i+"/source/0",pair.Item1);
-            checkFace(AssemblyEvidenceRows(set["target"],"bond target").Single(),"contacts/"+i+"/target/0",pair.Item2);
+            Require(Number(set["State"],"contact state")==0,"Expected an active local interaction.");
+            AssemblyCreationFace source, target;
+            if (Number(set["ContactSetType"],"contact type")==LocalAssemblyBonded) {
+                Require(bond<input.bonded_pairs.Length,"An unexpected bonded contact set was found.");
+                source=input.bonded_pairs[bond].Item1;
+                target=input.bonded_pairs[bond++].Item2;
+            } else {
+                Require(input.contact!=null && Number(set["ContactSetType"],"contact type")==LocalAssemblyNoPenetration &&
+                    Number(set["Options"],"contact formulation")==2 &&
+                    Equals(set["friction"],input.contact.coefficient>0) &&
+                    Close(Number(set["friction_coefficient"],"friction coefficient"),input.contact.coefficient),
+                    "Saved surface contact or friction differs from approval.");
+                source=input.contact.source;
+                target=input.contact.target;
+            }
+            checkFace(AssemblyEvidenceRows(set["source"],"contact source").Single(),"contacts/"+i+"/source/0",source);
+            checkFace(AssemblyEvidenceRows(set["target"],"contact target").Single(),"contacts/"+i+"/target/0",target);
         }
+        Require(bond==input.bonded_pairs.Length,"A requested bonded interaction is absent.");
         CheckNewAssemblyBoundaries(input,AssemblyEvidenceRows(state["boundaries"],"new study boundaries"),checkFace);
     }
 

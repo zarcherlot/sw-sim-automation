@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using SolidWorks.Interop.cosworks;
 using SolidWorks.Interop.sldworks;
 
@@ -34,6 +35,43 @@ public partial class StaticRunner {
                                        bool maximum) {
         int node=ids.Aggregate((a,b)=>(maximum ? value(b)>value(a) : value(b)<value(a)) ? b : a);
         return new {node,value=value(node),xyz_m=positions[node]};
+    }
+
+    static object ReadAssemblyContactResult(IModelDoc2 doc, ICWStudy study, string directory, AssemblyStaticInputs input) {
+        var pair=input.creation==null ? null : input.creation.contact;
+        if (pair==null) return null;
+        int[] types=pair.coefficient>0 ? new[]{0,1} : new[]{0};
+        var sides=new[]{pair.source,pair.target};
+        var codes=new int[2,types.Length];
+        var vectors=new double[2][][];
+        for (int i=0;i<sides.Length;i++) {
+            var face=ResolveNewAssemblyFace(doc,sides[i]);
+            vectors[i]=new double[types.Length][];
+            for (int j=0;j<types.Length;j++) {
+                int code;
+                double[] values;
+                try { values=Numbers(study.Results.GetContactForcesAndFriction(1,null,new object[]{face},types[j],AssemblySI,out code)); }
+                catch (COMException error) { code=error.ErrorCode; values=new double[0]; }
+                codes[i,j]=code;
+                if (code==0 && values.Length==4 && values.All(Finite)) vectors[i][j]=values.Take(3).ToArray();
+            }
+        }
+        var observations=Enumerable.Range(0,types.Length).Select(i=>{
+            var a=vectors[0][i];
+            var b=vectors[1][i];
+            var residual=a!=null && b!=null ? a.Zip(b,(f,g)=>f+g).ToArray() : null;
+            return new {type=types[i]==0 ? "normal" : "friction",source_N=a,target_N=b,residual_N=residual,
+                source_code=codes[0,i],target_code=codes[1,i]};
+        }).ToArray();
+        var normal=observations[0];
+        string activation=normal.residual_N==null ? "unavailable" :
+            Math.Max(Norm(normal.source_N),Norm(normal.target_N))>input.force_tolerance ? "active" : "below_force_tolerance";
+        var record=new {step=1,frame="assembly_global",source_instance=pair.source.instance,target_instance=pair.target.instance,
+            friction_coefficient=pair.coefficient,activation,observations};
+        Write(Path.Combine(directory,"contact-result.json"),record);
+        Require(observations.All(item=>item.residual_N!=null && Norm(item.residual_N)<=input.force_tolerance),
+            "Missing local contact forces or contact action–reaction exceeds the approved tolerance.");
+        return record;
     }
 
     static void ReadAssemblyRerunResults(IModelDoc2 doc, ICWStudy study, AssemblyStaticInputs input,
@@ -112,6 +150,12 @@ public partial class StaticRunner {
                 force_residual_norm_N=Norm(forceResidual),moment_residual_norm_Nm=Norm(momentResidual),
                 force_tolerance_N=input.force_tolerance,moment_tolerance_Nm=input.moment_tolerance}};
         var path=Path.Combine(directory,"result.json");
-        Write(path,result);
+        var contactResult=ReadAssemblyContactResult(doc,study,directory,input);
+        if (contactResult==null) Write(path,result);
+        else {
+            var report=ObjectAt(Json.DeserializeObject(Json.Serialize(result)),"assembly contact result");
+            report.Add("local_contact",contactResult);
+            Write(path,report);
+        }
     }
 }

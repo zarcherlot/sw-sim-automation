@@ -126,6 +126,25 @@ public partial class StaticRunner {
             Check(code,"Create bonded contact pair "+(i+1));
             Require(set!=null,"No native contact set was created.");
         }
+        if (create.contact!=null) {
+            options.IgnoreClearanceForSurfaceContact2=false;
+            options.IncludeGlobalFriction2=false;
+            var source=ResolveNewAssemblyFace(doc,create.contact.source);
+            var target=ResolveNewAssemblyFace(doc,create.contact.target);
+            Require(source.IGetSurface().IsPlane() && target.IGetSurface().IsPlane(),
+                "The current no-penetration readback requires two planar contact faces.");
+            var set=contact.CreateContactSet(LocalAssemblyNoPenetration,new object[]{source},new object[]{target},out code);
+            Write(Path.Combine(directory,"create-contact.json"),new {code});
+            Check(code,"Create no-penetration contact pair");
+            Require(set!=null,"The native no-penetration set was not created.");
+            set.ContactSetBeginEdit();
+            set.Options=(int)swsNoPenetrationOption_e.swsNoPenetrationOptionSurfaceToSurface;
+            set.IncludeFriction2=create.contact.coefficient>0;
+            if (set.IncludeFriction2) set.FrictionValue=create.contact.coefficient;
+            int edit=set.ContactSetEndEdit();
+            Write(Path.Combine(directory,"commit-contact.json"),new {code=edit});
+            Check(edit,"Commit local surface contact");
+        }
         SaveAssemblyStaticCopy(doc,Path.Combine(directory,"save-created.json"));
     }
 }

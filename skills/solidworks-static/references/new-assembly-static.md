@@ -48,6 +48,12 @@ pwsh -NoProfile -File $tool -Action create-assembly-static -InputFile $approved 
 
 重开时用支承节点并集核算反力和反力矩。调取按夹具列出的带符号反力来检验强制位移和弹性支承。验证远程载荷时，把作用点产生的力臂矩和输入力偶都换算到装配原点。
 
+## 单个无穿透接触对
+
+用 `create.no_penetration_pair` 指定 `source`、`target` 以及 `friction_coefficient`。两侧各绑定不同实例上的一个平面。无摩擦验证使用系数 0。夹具和载荷须使各接触状态下的模型具有所需的静力约束。实际保存的面面接触设置、间隙字段和实例归属见 `definition-reopened.json`。
+
+`contact-result.json` 读回第 1 步的接触合力，按装配全局 XYZ 记录两侧原生返回码并核对作用与反作用。对照本件的初始间隙、载荷方向和位移证明所需接触状态。此项实机资格由同轴受压、接触面初始贴合的双实体工况给出。
+
 ## 根据重开记录判定
 
 按[装配验封](saved-assembly-static.md#取值与验封)核对运行输出的清单摘要。把同一批准请求和清单摘要绑定到独立的 `reopen-assembly-static` 请求。分别对支承、粘结两侧和加载面比较带符号位移、应力与反力。给定网格级别的力、力矩残差按批准请求判定。粘结界面的局部应力按相同测区及恢复口径检查网格敏感性。
