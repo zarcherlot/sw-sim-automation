@@ -45,7 +45,8 @@ python -B scripts/steady_solid_thermal.py nodes.csv elements.csv request.json --
 | 字段 | 取值约定 |
 | --- | --- |
 | `mesh_manifest_sha256` | 原生热网格清单摘要。 |
-| `temperature_receipt_sha256` 和 `temperature_sha256` | 稳态导热报告和节点温度表摘要。报告绑定同一网格。 |
+| `temperature_receipt_sha256` 和 `temperature_sha256` | 稳态导热回执和实际输出的节点温度表摘要。两者通过回执的 `output_sha256.temperature` 配对。 |
+| `thermal_request_sha256` | 批准的稳态导热请求文件摘要。须与导热回执的 `input_sha256.request` 一致。 |
 | `young_Pa`、`poisson`、`expansion_per_K`、`zero_strain_temperature_K` | 线性各向同性材料和零应变温度。 |
 | `fixtures` | 每条夹具给出清单中零基 `face_index`，及全局平移 `directions` 的子集，例如 `["X"]`。所有夹具均为零位移。 |
 
@@ -53,7 +54,7 @@ python -B scripts/steady_solid_thermal.py nodes.csv elements.csv request.json --
 python -B $thermalTransfer $nativeArchive $temperatureCsv $thermalReport $request $newRun $ccx --ccx-sha256 $approvedSolverSha
 ```
 
-移交报告绑定原始 CWR、稳态温度、实际结构求解器、C3D10 输入和 FRD，核对输出温度与传入温度。用指定位置的带符号应力与位移检查膨胀，并对全身反力和原点力矩核对平衡。均匀升温控制件可用端面限轴向和两个横向对称面的解析解。非均匀场以及接触、温变或不可逆材料的等价性按相应工况单独验证。
+稳态导热回执固定实际生成的温度表、两份原生网格表和热工况请求。缺少输出摘要的旧回执需从批准的热工况重新生成。移交报告绑定原始 CWR、稳态温度、实际结构求解器、C3D10 输入和 FRD，核对输出温度与传入温度。用指定位置的带符号应力与位移检查膨胀，并对全身反力和原点力矩核对平衡。均匀升温控制件可用端面限轴向和两个横向对称面的解析解。非均匀场以及接触、温变或不可逆材料的等价性按相应工况单独验证。
 
 ## 装配热接触
 

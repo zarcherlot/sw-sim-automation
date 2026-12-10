@@ -524,8 +524,12 @@ def main():
     result["input_sha256"] = {key: hashlib.sha256(blob).hexdigest() for key, blob in
                               zip(("nodes", "elements", "request", "temperature"), data)}
     if args.fields:
-        np.savetxt(args.fields, np.column_stack((ids, field)), delimiter=",", fmt=["%d", "%.17g"],
+        stream = io.StringIO()
+        np.savetxt(stream, np.column_stack((ids, field)), delimiter=",", fmt=["%d", "%.17g"],
                    header="id,temperature_K", comments="")
+        temperature_bytes = stream.getvalue().encode("ascii")
+        args.fields.write_bytes(temperature_bytes)
+        result["output_sha256"] = {"temperature": hashlib.sha256(temperature_bytes).hexdigest()}
     if args.weights:
         np.savetxt(args.weights, np.column_stack((face_ids, weights, weights/weights.sum())), delimiter=",",
                    fmt=["%d", "%.17g", "%.17g"], header="id,integral_N_m2,mean_weight", comments="")

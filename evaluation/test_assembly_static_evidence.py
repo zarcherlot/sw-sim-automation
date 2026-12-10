@@ -88,11 +88,26 @@ class AssemblyStaticEvidence(unittest.TestCase):
                 "study": "Static", "configuration": "Default", "component_instances": self.instances
             }))
 
-    def verify(self, code, message):
-        files = [dict(path=path.relative_to(self.run).as_posix(), length=path.stat().st_size,
-                      sha256=digest(path)) for path in sorted(self.run.rglob("*"))
-                 if path.is_file() and path != self.manifest]
-        write_json(self.manifest, dict(schema="saved-assembly-static/1", files=files))
+    def inventory(self):
+        return [dict(path=path.relative_to(self.run).as_posix(), length=path.stat().st_size,
+                     sha256=digest(path)) for path in sorted(self.run.rglob("*"))
+                if path.is_file() and path != self.manifest]
+
+    def prepare_separate_reopen(self, process):
+        shutil.rmtree(self.run / "live")
+        (self.run / "definition-reopened.json").rename(self.run / "reopened/definition-reopened.json")
+        write_json(self.run / "save.json", dict(saved=True, errors=0))
+        receipt = self.run / "assembly-static-solve.json"
+        entries = [entry for entry in self.inventory() if not entry["path"].startswith("reopened/")]
+        write_json(receipt, dict(schema="saved-assembly-static-solve/1", native_adapter_process_id=100, files=entries))
+        write_json(self.run / "reopened/verification.json", dict(
+            schema="saved-assembly-static/2", study="Static", configuration="Default",
+            solve_receipt_sha256=digest(receipt), model_sha256=digest(self.run / "work/Root.SLDASM"),
+            cwr_sha256=digest(self.cwr), native_adapter_process_id=process,
+            native_solver_invoked=False, reopen_matched=True))
+
+    def verify(self, code, message, schema="saved-assembly-static/1"):
+        write_json(self.manifest, dict(schema=schema, files=self.inventory()))
         result = subprocess.run([PWSH, "-NoProfile", "-File", CLI, "-Action", "verify",
                                  "-InputFile", self.manifest, "-ExpectedSha256", digest(self.manifest),
                                  "-InputsFile", self.approved, "-RunDirectory", self.run],
@@ -102,6 +117,21 @@ class AssemblyStaticEvidence(unittest.TestCase):
 
     def test_verified_nested_run(self):
         self.verify(0, '"ok":true')
+
+    def test_sealing_the_separate_native_reopen(self):
+        self.prepare_separate_reopen(process=200)
+        self.verify(0, '"schema":"saved-assembly-static/2"', schema="saved-assembly-static/2")
+
+    def test_claiming_solver_process_as_reopen_is_rejected(self):
+        self.prepare_separate_reopen(process=100)
+        self.verify(2, "does not match the separately saved solve", schema="saved-assembly-static/2")
+
+    def test_rehashing_manifest_does_not_override_solve_receipt(self):
+        self.prepare_separate_reopen(process=200)
+        self.cwr.write_bytes(b"other solved database")
+        write_json(self.run / "solver.json", dict(code=0, solved_cwr_sha256=digest(self.cwr),
+                   mesh_only_cwr_sha256=self.mesh_hash))
+        self.verify(2, "Assembly evidence fingerprint differs", schema="saved-assembly-static/2")
 
     def test_old_mesh_database_is_rejected_even_with_a_new_file_inventory(self):
         self.cwr.write_bytes(b"mesh-only database")

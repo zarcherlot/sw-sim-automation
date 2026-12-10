@@ -16,7 +16,8 @@ param(
     [string]$RemoteLoadEvidenceSha256,
     [ValidateRange(0,2147483)][int]$NativeWaitSeconds = 0,
     [switch]$CheckSolverListing,
-    [switch]$ImportAsMultibodyPart
+    [switch]$ImportAsMultibodyPart,
+    [switch]$SolveOnly
 )
 $ErrorActionPreference = 'Stop'
 if (([bool]$RemoteLoadEvidenceFile -ne [bool]$RemoteLoadEvidenceSha256) -or ($RemoteLoadEvidenceFile -and $Action -ne 'verify')) {
@@ -24,6 +25,8 @@ if (([bool]$RemoteLoadEvidenceFile -ne [bool]$RemoteLoadEvidenceSha256) -or ($Re
 }
 if ($CheckSolverListing -and $Action -ne 'read-level') { throw '-CheckSolverListing requires read-level' }
 if ($ImportAsMultibodyPart -and $Action -ne 'import-step') { throw '-ImportAsMultibodyPart requires import-step' }
+$assemblySolve = $Action -in 'create-assembly-static','rerun-assembly-static'
+if ($SolveOnly -and !$assemblySolve) { throw '-SolveOnly requires create-assembly-static or rerun-assembly-static' }
 function FullPath([string]$PathValue) {
     $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PathValue)
 }
@@ -126,7 +129,21 @@ try {
         $nativeArgs = @($Action, $inputPath, $outputPath, $NativeWaitSeconds)
         if ($CheckSolverListing) { $nativeArgs += 'check-solver-listing' }
         if ($ImportAsMultibodyPart) { $nativeArgs += 'import-as-multibody-part' }
-        & $exe @nativeArgs
+        if ($assemblySolve -and !$SolveOnly) {
+            $solveOutput = & $exe @nativeArgs
+            $solveCode = $LASTEXITCODE
+            if ($solveCode -eq 0) {
+                $solved = $solveOutput | Select-Object -Last 1 | ConvertFrom-Json
+                $reopenRequest = Join-Path $build 'assembly-reopen.json'
+                @{solve_receipt = $solved.receipt; solve_receipt_sha256 = $solved.sha256; approved_request = $inputPath} |
+                    ConvertTo-Json | Set-Content -LiteralPath $reopenRequest -Encoding utf8NoBOM
+                $reopenDirectory = $outputPath + '.native-reopen-' + [guid]::NewGuid().ToString('N').Substring(0,8)
+                & $exe 'reopen-assembly-static' $reopenRequest $reopenDirectory $NativeWaitSeconds
+            }
+            if ($LASTEXITCODE -ne 0) { $solveOutput }
+        } else {
+            & $exe @nativeArgs
+        }
     } else { & $exe $Action $inputPath $outputPath $runPath $inspectionPath $listPath $ExpectedSha256 $remoteEvidencePath $remoteEvidenceDigest }
     $code = $LASTEXITCODE
 } finally {

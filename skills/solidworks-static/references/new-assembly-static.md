@@ -50,7 +50,7 @@ pwsh -NoProfile -File $tool -Action create-assembly-static -InputFile $approved 
 
 ## 单个无穿透接触对
 
-用 `create.no_penetration_pair` 指定 `source`、`target` 以及 `friction_coefficient`。两侧各绑定不同实例上的一个平面。无摩擦验证使用系数 0。夹具和载荷须使各接触状态下的模型具有所需的静力约束。实际保存的面面接触设置、间隙字段和实例归属见 `definition-reopened.json`。
+用 `create.no_penetration_pair` 指定 `source`、`target` 以及 `friction_coefficient`。两侧各绑定不同实例上的一个平面。无摩擦验证使用系数 0。夹具和载荷须使各接触状态下的模型具有所需的静力约束。实际保存的面面接触设置、间隙字段和实例归属见 `reopened/definition-reopened.json`。
 
 `contact-result.json` 读回第 1 步的接触合力，按装配全局 XYZ 记录两侧原生返回码并核对作用与反作用。对照本件的初始间隙、载荷方向和位移证明所需接触状态。此项实机资格由同轴受压、接触面初始贴合的双实体工况给出。
 

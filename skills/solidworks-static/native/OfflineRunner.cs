@@ -36,11 +36,11 @@ public partial class StaticRunner {
                 return 0;
             }
             Require(remotePath=="-","Remote-load evidence applies to saved-study manifests.");
-            if(pinned!=null && pinned.ContainsKey("schema") && object.Equals(pinned["schema"],AssemblyStaticSchema)) {
+            if(pinned!=null && pinned.ContainsKey("schema") && IsAssemblyStaticSchema(pinned["schema"])) {
                 Require(SamePath(input,bundle.Local(AssemblyStaticManifest)),
                     "Verify the assembly static manifest in its run directory.");
                 var verified=VerifyAssemblyStaticManifest(pinned,bundle,inputList);
-                Console.WriteLine(Json.Serialize(new {ok=true,schema=AssemblyStaticSchema,files=bundle.files.Count,
+                Console.WriteLine(Json.Serialize(new {ok=true,schema=pinned["schema"],files=bundle.files.Count,
                     study=verified.input.study,configuration=verified.input.configuration,cwr_sha256=verified.cwr_hash}));
                 return 0;
             }

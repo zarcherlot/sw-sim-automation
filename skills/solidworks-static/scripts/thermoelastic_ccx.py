@@ -2,6 +2,9 @@
 
 import argparse
 import csv
+from hashlib import sha256
+import io
+import json
 import math
 import os
 from pathlib import Path
@@ -12,42 +15,59 @@ import numpy as np
 from modal_ccx import check_frd_geometry, digest, ordered_elements, read, read_ascii_frd_fields, require, write
 
 
-def keyed_rows(path, header, convert):
-    with path.open(encoding="utf-8-sig", newline="") as stream:
+def keyed_rows(data, label, header, convert):
+    with io.StringIO(data.decode("utf-8-sig"), newline="") as stream:
         reader = csv.reader(stream)
-        require(next(reader) == header, f"Unexpected table columns in {path.name}.")
+        require(next(reader, None) == header, f"Unexpected table columns in {label}.")
         result = {}
         for row in reader:
-            require(len(row) == len(header), f"Incomplete row in {path.name}.")
+            require(len(row) == len(header), f"Incomplete row in {label}.")
             node = int(row[0])
-            require(node > 0 and node not in result, f"Duplicate or invalid ID in {path.name}.")
+            require(node > 0 and node not in result, f"Duplicate or invalid ID in {label}.")
             result[node] = convert(row[1:])
-    require(bool(result), f"Empty table {path.name}.")
+    require(bool(result), f"Empty table {label}.")
     return result
 
 
+def pinned_bytes(path, expected, message):
+    data = path.read_bytes()
+    require(sha256(data).hexdigest() == expected, message)
+    return data
+
+
 def load_inputs(archive, request, temperature_path, source_report):
-    manifest = archive / "thermal-solid-mesh.json"
-    require(digest(manifest) == request["mesh_manifest_sha256"], "Thermal mesh manifest differs from approval.")
-    mesh = read(manifest)
-    thermal = read(source_report)
-    require(digest(source_report) == request["temperature_receipt_sha256"], "Temperature receipt differs from approval.")
+    mesh = json.loads(pinned_bytes(archive / "thermal-solid-mesh.json", request["mesh_manifest_sha256"],
+                                   "Thermal mesh manifest differs from approval."))
+    thermal = json.loads(pinned_bytes(source_report, request["temperature_receipt_sha256"],
+                                      "Temperature receipt differs from approval."))
+    require(thermal.get("schema_version") == 1 and
+            thermal.get("method") == "independent isoparametric Tet10 steady conduction",
+            "Expected a steady Tet10 conduction solve receipt.")
+    temperature_hash = request["temperature_sha256"]
+    require(thermal.get("output_sha256", {}).get("temperature") == temperature_hash,
+            "Nodal temperature field differs from the steady thermal solve receipt.")
+    inputs = thermal["input_sha256"]
+    thermal_request_hash = request.get("thermal_request_sha256")
+    require(isinstance(thermal_request_hash, str) and len(thermal_request_hash) == 64 and
+            all(c in "0123456789abcdef" for c in thermal_request_hash) and inputs["request"] == thermal_request_hash,
+            "The steady thermal conditions differ from the approved thermal request.")
     require(mesh["schema_version"] == 1 and mesh["representation"] == "Tet10", "Expected a pinned Tet10 thermal mesh.")
     for key in ("model", "cwr"):
         require(digest(Path(mesh[key])) == mesh[key + "_sha256"], f"Native thermal {key} differs from approval.")
-    for file, key, report_key in (
-        ("nodes.csv", "nodes_sha256", "nodes"), ("tet10.csv", "elements_sha256", "elements"),
-    ):
-        require(digest(archive / file) == mesh[key] == thermal["input_sha256"][report_key],
-                f"Temperature source uses a different mesh table: {file}.")
-    require(digest(temperature_path) == request["temperature_sha256"], "Nodal temperature field differs from approval.")
-    xyz = keyed_rows(archive / "nodes.csv", ["id", "x_mm", "y_mm", "z_mm"],
+    require(mesh["nodes_sha256"] == inputs["nodes"] and mesh["elements_sha256"] == inputs["elements"],
+            "Temperature source uses a different native mesh.")
+    nodes = pinned_bytes(archive / "nodes.csv", mesh["nodes_sha256"], "Native thermal node table differs.")
+    elements = pinned_bytes(archive / "tet10.csv", mesh["elements_sha256"], "Native thermal element table differs.")
+    field = pinned_bytes(temperature_path, temperature_hash, "Nodal temperature field differs from approval.")
+    xyz = keyed_rows(nodes, "nodes.csv", ["id", "x_mm", "y_mm", "z_mm"],
                      lambda row: np.array(row, dtype=float) / 1000)
-    topology = keyed_rows(archive / "tet10.csv", ["id"] + [f"n{i}" for i in range(1, 11)],
+    topology = keyed_rows(elements, "tet10.csv", ["id"] + [f"n{i}" for i in range(1, 11)],
                           lambda row: [int(x) for x in row])
-    temperatures = keyed_rows(temperature_path, ["id", "temperature_K"], lambda row: float(row[0]))
+    temperatures = keyed_rows(field, temperature_path.name, ["id", "temperature_K"], lambda row: float(row[0]))
     require(xyz.keys() == temperatures.keys() and len(xyz) == mesh["NodeCount"] and
-            len(topology) == mesh["ElementCount"], "Temperature field or topology is incomplete.")
+            len(topology) == mesh["ElementCount"] and
+            thermal["node_count"] == len(xyz) and thermal["element_count"] == len(topology),
+            "Temperature field or topology is incomplete.")
     require(np.isfinite(list(xyz.values())).all() and all(math.isfinite(t) and t >= 0 for t in temperatures.values()),
             "Invalid model position or Kelvin temperature.")
     cells = ordered_elements(xyz, [[eid, *nodes] for eid, nodes in topology.items()], "solid", True)
@@ -135,7 +155,8 @@ def solve(archive, temperature, source_report, request_path, output, executable,
     report = dict(schema_version=1, method="CalculiX static thermoelasticity, identical native Tet10 nodes",
                   native_model_sha256=mesh["model_sha256"], native_cwr_sha256=mesh["cwr_sha256"],
                   mesh_manifest_sha256=request["mesh_manifest_sha256"], temperature_source=str(source_report),
-                  temperature_receipt_sha256=digest(source_report), temperature_sha256=digest(temperature),
+                  temperature_receipt_sha256=request["temperature_receipt_sha256"],
+                  thermal_request_sha256=request["thermal_request_sha256"], temperature_sha256=request["temperature_sha256"],
                   solver=str(executable), solver_sha256=solver_sha256, solver_code=process.returncode,
                   deck_sha256=digest(deck), frd_sha256=digest(frd), geometry=geometry, supporting_faces=support,
                   max_imported_temperature_error_K=temperature_error, min_temperature_K=min(temps.values()),

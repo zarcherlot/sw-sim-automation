@@ -5,8 +5,15 @@ using System.IO;
 using System.Linq;
 
 public partial class StaticRunner {
-    const string AssemblyStaticSchema = "saved-assembly-static/1";
+    const string LegacyAssemblyStaticSchema = "saved-assembly-static/1";
+    const string AssemblyStaticSchema = "saved-assembly-static/2";
     const string AssemblyStaticManifest = "assembly-static-manifest.json";
+    const string AssemblySolveSchema = "saved-assembly-static-solve/1";
+    const string AssemblySolveReceipt = "assembly-static-solve.json";
+
+    static bool IsAssemblyStaticSchema(object schema) {
+        return Equals(schema,AssemblyStaticSchema) || Equals(schema,LegacyAssemblyStaticSchema);
+    }
 
     static bool AssemblyFileType(string file, string extension) {
         return string.Equals(Path.GetExtension(file),extension,StringComparison.OrdinalIgnoreCase);
@@ -113,7 +120,7 @@ public partial class StaticRunner {
         public AssemblyStaticInputs input;
         public string model, model_hash, cwr, cwr_hash;
         public Dictionary<string,string> components;
-        public Dictionary<string,object> definition, reopened;
+        public Dictionary<string,object> definition, work_definition, mesh, reopened;
     }
 
     static void CheckAssemblyBalance(Dictionary<string,object> row, AssemblyStaticInputs input) {
@@ -137,10 +144,7 @@ public partial class StaticRunner {
         }
     }
 
-    static VerifiedAssemblyStatic VerifyAssemblyStaticManifest(Dictionary<string,object> manifest, Bundle bundle,
-                                                                string approvedRequest) {
-        Keys(manifest,"schema files");
-        Require(TextField(manifest,"schema")==AssemblyStaticSchema,"Unsupported assembly static evidence schema.");
+    static void AttachAssemblyInventory(Dictionary<string,object> manifest, Bundle bundle) {
         Require((File.GetAttributes(bundle.root)&FileAttributes.ReparsePoint)==0,"The assembly evidence directory is a link.");
         var entries=manifest["files"] as IList;
         Require(entries!=null && entries.Count>0,"Assembly manifest has no files.");
@@ -156,8 +160,26 @@ public partial class StaticRunner {
             Require(actual.bytes==Number(entry["length"],"length") && SameDigest(actual.sha256,TextField(entry,"sha256")),
                 "Assembly evidence fingerprint differs: "+path);
         }
-        Require(new HashSet<string>(AssemblyRunFiles(bundle,bundle.root),StringComparer.Ordinal).SetEquals(bundle.files.Keys),
-            "Assembly run files differ from the manifest.");
+    }
+
+    static bool AssemblyReopenedFile(string path) {
+        return path.StartsWith("reopened/",StringComparison.Ordinal);
+    }
+
+    static Dictionary<string,object> ReadAssemblySolveReceipt(Bundle bundle, string digest) {
+        var receipt=ReadPinned(bundle.Local(AssemblySolveReceipt),digest);
+        Keys(receipt,"schema files native_adapter_process_id");
+        Require(TextField(receipt,"schema")==AssemblySolveSchema &&
+            Number(receipt["native_adapter_process_id"],"solve adapter process ID")>0,
+            "Invalid native assembly solve receipt.");
+        AttachAssemblyInventory(receipt,bundle);
+        Require(bundle.files.Keys.All(path=>path!=AssemblySolveReceipt && !AssemblyReopenedFile(path)),
+            "A solve receipt cannot include reopen evidence or itself.");
+        return receipt;
+    }
+
+    static VerifiedAssemblyStatic VerifyAssemblyStaticJob(Bundle bundle, string approvedRequest, bool persisted) {
+        var result=new VerifiedAssemblyStatic();
         string approvedHash=Hash(approvedRequest);
         Require(SameDigest(approvedHash,bundle.files["request.json"].sha256),"Assembly request differs from the approved copy.");
         var input=ReadAssemblyStaticInputs(ReadPinned(approvedRequest,approvedHash));
@@ -195,8 +217,6 @@ public partial class StaticRunner {
                 "New study is not bound to the original CAD and its approved configuration.");
             CheckNewAssemblyDefinition(input.creation,definition,null);
         }
-        Require(SameJson(definition["definition"],record("definition-reopened.json")["definition"]),
-            "Saved study definition differs on reopen.");
         var state=ObjectAt(definition["definition"],"study definition");
         Require(TextField(state,"study")==input.study && TextField(state,"configuration")==input.configuration,
             "Study identity differs from the request.");
@@ -223,22 +243,69 @@ public partial class StaticRunner {
             (meshDigest==null || (SameDigest(meshDigest,meshDigest) && !SameDigest(meshDigest,database.sha256))) &&
             SameDigest(TextField(solver,"solved_cwr_sha256"),database.sha256),
             "Solver record does not bind a fresh successful CWR.");
-        var live=record("live/result.json");
+        if (persisted) {
+            var save=record("save.json");
+            Require(Equals(Field(save,"saved"),true) && Number(Field(save,"errors"),"save errors")==0,
+                "The native assembly result was not saved successfully.");
+        }
+        result.input=input;
+        result.model=bundle.Local(model);
+        result.model_hash=bundle.files[model].sha256;
+        result.cwr=cwr;
+        result.cwr_hash=database.sha256;
+        result.components=components.ToDictionary(pair=>pair.Key,pair=>(string)pair.Value,StringComparer.OrdinalIgnoreCase);
+        result.definition=input.creation==null ? record("definition-source.json") : definition;
+        result.work_definition=definition;
+        result.mesh=mesh;
+        return result;
+    }
+
+    static VerifiedAssemblyStatic VerifyAssemblyStaticManifest(Dictionary<string,object> manifest, Bundle bundle,
+                                                                string approvedRequest) {
+        Keys(manifest,"schema files");
+        Require(IsAssemblyStaticSchema(manifest["schema"]),"Unsupported assembly static evidence schema.");
+        bool legacy=Equals(manifest["schema"],LegacyAssemblyStaticSchema);
+        AttachAssemblyInventory(manifest,bundle);
+        Require(new HashSet<string>(AssemblyRunFiles(bundle,bundle.root),StringComparer.Ordinal).SetEquals(bundle.files.Keys),
+            "Assembly run files differ from the manifest.");
+        var verified=VerifyAssemblyStaticJob(bundle,approvedRequest,!legacy);
+        var input=verified.input;
+        var mesh=verified.mesh;
+        Func<string,Dictionary<string,object>> record=name=>ReadPinned(bundle.Local(name),bundle.files[name].sha256);
+        string phaseDefinition=legacy ? "definition-reopened.json" : "reopened/definition-reopened.json";
+        Require(SameJson(verified.work_definition["definition"],record(phaseDefinition)["definition"]),
+            "Saved study definition differs on reopen.");
+        if (!legacy) {
+            string receiptHash=bundle.files[AssemblySolveReceipt].sha256;
+            var solved=new Bundle(bundle.root);
+            var receipt=ReadAssemblySolveReceipt(solved,receiptHash);
+            Require(solved.files.All(pair=>SameDigest(pair.Value.sha256,bundle.files[pair.Key].sha256)),
+                "The sealed files differ from the saved solve receipt.");
+            var status=record("reopened/verification.json");
+            Require(SameDigest(TextField(status,"solve_receipt_sha256"),receiptHash) &&
+                SameDigest(TextField(status,"model_sha256"),verified.model_hash) &&
+                SameDigest(TextField(status,"cwr_sha256"),verified.cwr_hash) &&
+                TextField(status,"schema")==AssemblyStaticSchema &&
+                TextField(status,"study")==input.study && TextField(status,"configuration")==input.configuration &&
+                Equals(Field(status,"native_solver_invoked"),false) && Equals(Field(status,"reopen_matched"),true) &&
+                Number(Field(status,"native_adapter_process_id"),"reopen adapter process ID")>0 &&
+                !SameJson(status["native_adapter_process_id"],receipt["native_adapter_process_id"]),
+                "Independent reopen does not match the separately saved solve.");
+        }
         var reopened=record("reopened/result.json");
-        Require(SameJson(live,reopened) && SameDigest(TextField(reopened,"cwr_sha256"),database.sha256) &&
+        Require((!legacy || SameJson(record("live/result.json"),reopened)) &&
+            SameDigest(TextField(reopened,"cwr_sha256"),verified.cwr_hash) &&
             TextField(reopened,"study")==input.study && TextField(reopened,"configuration")==input.configuration &&
             Number(reopened["result_step"],"result step")==1 && SameJson(mesh["nodes"],reopened["nodes"]) &&
             SameJson(mesh["elements"],reopened["elements"]),"Reopen evidence differs from the solved study.");
         var tables=ObjectAt(reopened["tables"],"tables");
         Keys(tables,"nodes.csv tet10.csv displacements.csv equivalent-stress.csv reactions.csv face-node-groups.json");
         foreach (var table in tables)
-            foreach (string phase in new[]{"live","reopened"})
+            foreach (string phase in legacy ? new[]{"live","reopened"} : new[]{"reopened"})
                 Require(SameDigest(table.Value as string,bundle.files[phase+"/"+table.Key].sha256),
                     "Result table differs: "+phase+"/"+table.Key);
         CheckAssemblyBalance(reopened,input);
-        return new VerifiedAssemblyStatic {input=input,model=bundle.Local(model),model_hash=bundle.files[model].sha256,
-            cwr=cwr,cwr_hash=database.sha256,components=components.ToDictionary(pair=>pair.Key,pair=>(string)pair.Value,
-            StringComparer.OrdinalIgnoreCase),definition=input.creation==null ? record("definition-source.json") : definition,
-            reopened=reopened};
+        verified.reopened=reopened;
+        return verified;
     }
 }

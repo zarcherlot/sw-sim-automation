@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -159,6 +160,12 @@ public partial class StaticRunner {
         VerifyStudyCwr(active,cwr,digest);
     }
 
+    static object[] AssemblyInventory(Bundle bundle, IEnumerable<string> entries) {
+        return entries.OrderBy(file=>file,StringComparer.Ordinal)
+            .Select(file=>(object)new {path=file,length=new FileInfo(bundle.Local(file)).Length,sha256=Hash(bundle.Local(file))})
+            .ToArray();
+    }
+
     static void ReopenAssemblyStatic(AssemblyStaticInputs input, string model, string modelHash, string cwr, string cwrHash,
             Dictionary<string,string> components, Dictionary<string,object> sourceDefinition, string directory) {
         string work=Path.GetDirectoryName(model);
@@ -221,7 +228,6 @@ public partial class StaticRunner {
         string work=Path.Combine(directory,"work");
         var components=CopyAssemblyPackage(input,work,graph,directory);
         string model=Path.Combine(work,input.ModelFile), cwr=Path.Combine(directory,input.CwrFile);
-        string solvedHash=null;
         if (create) {
             stage="create and persist the native study";
             WithAssemblyPackage(model,input,false,(doc,warning)=>{
@@ -232,10 +238,9 @@ public partial class StaticRunner {
         }
         stage="verify the copied study";
         string reboundHash=Hash(model);
-        AssemblyStaticDefinition workDefinition=null;
         WithAssemblyPackage(model,input,true,(doc,warning)=>{
             var study=SelectSavedStudy(doc,input.study,input.configuration);
-            workDefinition=ReadAssemblyStaticDefinition(doc,study,input,components,approvedDefinition);
+            var workDefinition=ReadAssemblyStaticDefinition(doc,study,input,components,approvedDefinition);
             string workDefinitionPath=Path.Combine(directory,"definition-work.json");
             Write(workDefinitionPath,workDefinition.record);
             if (create) {
@@ -246,6 +251,7 @@ public partial class StaticRunner {
             Write(Path.Combine(directory,"open-work.json"),new {warning});
         });
         CheckModalFiles(model,reboundHash,components);
+        var savedReferences=CheckStoredAssemblyReferences(work,graph,true);
 
         // Keep definition enumeration out of the writable solver document.
         string nativeStage="open the approved solve copy";
@@ -253,7 +259,7 @@ public partial class StaticRunner {
             WithAssemblyPackage(model,input,false,(doc,warning)=>{
                 var study=SelectSavedStudy(doc,input.study,input.configuration);
                 var options=study.StaticStudyOptions;
-                var instances=ModalAssemblyInstances(doc,components,input.instances);
+                ModalAssemblyInstances(doc,components,input.instances);
                 Write(Path.Combine(directory,"open-solve.json"),new {warning});
                 nativeStage="create mesh";
                 options.ResultFolder=directory;
@@ -296,60 +302,127 @@ public partial class StaticRunner {
                     mesh_only_cwr_sha256=meshHash,solved_cwr_sha256=outputHash});
                 ArchiveSolverLogs(directory,true);
                 Check(resultCode,"Run native assembly study");
-                solvedHash=AssemblyCwrDigest(directory,cwr,true);
+                string solvedHash=AssemblyCwrDigest(directory,cwr,true);
+                Require(SameDigest(solvedHash,outputHash),"CWR changed after successful native analysis.");
                 Require(meshHash==null || !SameDigest(solvedHash,meshHash),"CWR still contains the mesh-stage bytes.");
 
-                nativeStage="save native results and read live fields";
+                nativeStage="save native results and record the disk handoff";
                 SaveAssemblyStaticCopy(doc,Path.Combine(directory,"save.json"));
-                VerifyAssemblyActiveCwr(study,model,cwr,solvedHash);
-                ReadAssemblyRerunResults(doc,study,input,instances,workDefinition,Path.Combine(directory,"live"),solvedHash);
+                // The solver's study/result COM objects are no longer used once the CAD is saved.
+                // Persist the handoff before closing so a new adapter can finish if session cleanup fails.
+                string modelHash=Hash(model);
+                CheckModalFiles(model,modelHash,components);
+                Require(SameDigest(AssemblyCwrDigest(directory,cwr,true),solvedHash),"CWR changed during native save.");
+                Write(Path.Combine(directory,"cad.json"),new {source_model_sha256=input.model_hash,model_sha256=modelHash,
+                    component_sha256=components,saved_references=savedReferences});
+                string receipt=Path.Combine(directory,AssemblySolveReceipt);
+                // Solver scratch files (such as .DSP) may disappear as the native document closes.
+                var durable=new[]{"request.json","cad.json","mesh.json","mesh-basis.json","save-mesh.json",
+                    "save.json","solver-start.json","solver.json","definition-work.json",input.CwrFile,
+                    create ? "creation-source.json" : "definition-source.json","work/"+input.ModelFile}
+                    .Concat(components.Keys.Select(file=>"work/"+file));
+                Write(receipt,new {schema=AssemblySolveSchema,native_adapter_process_id=Process.GetCurrentProcess().Id,
+                    files=AssemblyInventory(new Bundle(directory),durable)});
+                Console.WriteLine(Json.Serialize(new {receipt,sha256=Hash(receipt),cwr,cwr_sha256=solvedHash,
+                    native_solver_invoked=true,native_reopen_succeeded=false}));
+                nativeStage="close the solved assembly package";
             });
         } catch {
             stage=nativeStage;
             throw;
         }
-        string modelHash=Hash(model);
-        var savedReferences=CheckStoredAssemblyReferences(work,graph,true);
-        Write(Path.Combine(directory,"cad.json"),new {source_model_sha256=input.model_hash,model_sha256=modelHash,
-            component_sha256=components,saved_references=savedReferences});
+    }
 
-        stage="independently reopen and compare the saved assembly";
-        ReopenAssemblyStatic(input,model,modelHash,cwr,solvedHash,components,approvedDefinition,directory);
-        Require(SameJson(ReadObject(Path.Combine(directory,"live/result.json")),ReadObject(Path.Combine(directory,"reopened/result.json"))),
-            "Native mesh, displacement, stress, reactions or connector loads differ on reopen.");
+    static void RequireExternalAssemblyReplay(Bundle bundle, string directory) {
+        Require(!SameModalPath(bundle.root,directory) &&
+            !Path.GetFullPath(directory).StartsWith(bundle.root+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase),
+            "Use a replay directory outside the native run.");
+    }
+
+    static void CompleteAssemblyStatic(Dictionary<string,object> request, string directory, ref string stage) {
+        Keys(request,"solve_receipt solve_receipt_sha256 approved_request");
+        string file=TextField(request,"solve_receipt"), approved=TextField(request,"approved_request");
+        Require(Path.IsPathRooted(file) && Path.IsPathRooted(approved) &&
+            string.Equals(Path.GetFileName(file),AssemblySolveReceipt,StringComparison.OrdinalIgnoreCase),
+            "Provide the absolute solve receipt and approved request paths.");
+        var bundle=new Bundle(Path.GetDirectoryName(file));
+        RequireExternalAssemblyReplay(bundle,directory);
+        string manifest=bundle.Local(AssemblyStaticManifest);
+        Require(!File.Exists(manifest),"This assembly is already sealed. Reopen using the manifest request.");
+        string receiptHash=TextField(request,"solve_receipt_sha256");
+        var receipt=ReadAssemblySolveReceipt(bundle,receiptHash);
+        int process=Process.GetCurrentProcess().Id;
+        Require(Number(receipt["native_adapter_process_id"],"solve adapter process ID")!=process,
+            "The saved native solve must be reopened by a separate adapter process.");
+        var job=VerifyAssemblyStaticJob(bundle,approved,true);
+        var input=job.input;
+        Require(SameDigest(AssemblyCwrDigest(bundle.root,job.cwr,true),job.cwr_hash),
+            "The run no longer contains only the solved CWR bound to the receipt.");
+
+        stage="independently reopen the saved native solve";
+        ReopenAssemblyStatic(input,job.model,job.model_hash,job.cwr,job.cwr_hash,job.components,job.definition,directory);
         CheckModalFiles(input.model,input.model_hash,input.files);
+        string reopened=Path.Combine(directory,"reopened");
+        var result=ReadObject(Path.Combine(reopened,"result.json"));
         stage="check force and moment balance";
-        CheckAssemblyBalance(ReadObject(Path.Combine(directory,"reopened/result.json")),input);
+        CheckAssemblyBalance(result,input);
+        var status=new {schema=AssemblyStaticSchema,solve_receipt_sha256=receiptHash,model_sha256=job.model_hash,
+            cwr_sha256=job.cwr_hash,study=input.study,configuration=input.configuration,native_adapter_process_id=process,
+            native_solver_invoked=false,reopen_matched=true};
 
         stage="seal assembly static evidence";
-        var bundle=new Bundle(directory);
-        var files=AssemblyRunFiles(bundle,directory).OrderBy(file=>file,StringComparer.Ordinal)
-            .Select(file=>new {path=file,length=new FileInfo(bundle.Local(file)).Length,sha256=Hash(bundle.Local(file))}).ToArray();
-        string manifest=Path.Combine(directory,AssemblyStaticManifest);
-        Write(manifest,new {schema=AssemblyStaticSchema,files});
+        string published=bundle.Local("reopened");
+        if (!Directory.Exists(published)) {
+            // Keep an incomplete publication outside the package and publish the reopen directory at once.
+            string staging=Path.Combine(Path.GetDirectoryName(bundle.root),".assembly-reopen-"+Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(staging);
+            try {
+                foreach (string path in Directory.EnumerateFiles(reopened))
+                    File.Copy(path,Path.Combine(staging,Path.GetFileName(path)));
+                foreach (string name in new[]{"definition-reopened.json","open-reopened.json"})
+                    File.Copy(Path.Combine(directory,name),Path.Combine(staging,name));
+                Write(Path.Combine(staging,"verification.json"),status);
+                Directory.Move(staging,published);
+            } finally {
+                if (Directory.Exists(staging)) Directory.Delete(staging,true);
+            }
+        }
+        Require(SameJson(result,ReadObject(Path.Combine(published,"result.json"))),
+            "Independent native readback differs from the published reopen.");
+        var completeBundle=new Bundle(bundle.root);
+        var inventory=new {schema=AssemblyStaticSchema,files=AssemblyInventory(completeBundle,AssemblyRunFiles(completeBundle,completeBundle.root))};
+        VerifyAssemblyStaticManifest(ObjectAt(Json.DeserializeObject(Json.Serialize(inventory)),"assembly manifest"),
+            new Bundle(bundle.root),approved);
+        Write(manifest,inventory);
+        Write(Path.Combine(directory,"verification.json"),status);
         Console.WriteLine(Json.Serialize(new {study=input.study,configuration=input.configuration,
-            manifest,sha256=Hash(manifest),cwr,cwr_sha256=solvedHash,reopen_matched=true}));
+            manifest,sha256=Hash(manifest),cwr=job.cwr,cwr_sha256=job.cwr_hash,solve_receipt_sha256=receiptHash,
+            reopen_matched=true}));
     }
 
     static void ReplayAssemblyStatic(string requestPath, string directory, ref string stage) {
         string archived=Path.Combine(directory,"request.json");
         File.Copy(requestPath,archived);
         var request=ReadObject(archived);
+        if (request.ContainsKey("solve_receipt")) {
+            CompleteAssemblyStatic(request,directory,ref stage);
+            return;
+        }
         Keys(request,"manifest manifest_sha256 approved_request");
         string file=TextField(request,"manifest"), approved=TextField(request,"approved_request");
         Require(Path.IsPathRooted(file) && Path.IsPathRooted(approved) &&
             string.Equals(Path.GetFileName(file),AssemblyStaticManifest,StringComparison.OrdinalIgnoreCase),
             "Provide the absolute assembly manifest and approved request paths.");
         var bundle=new Bundle(Path.GetDirectoryName(file));
-        Require(!Path.GetFullPath(directory).StartsWith(bundle.root+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase),
-            "Use a replay directory outside the sealed run.");
-        var verified=VerifyAssemblyStaticManifest(ReadPinned(file,TextField(request,"manifest_sha256")),bundle,approved);
+        RequireExternalAssemblyReplay(bundle,directory);
+        var manifest=ReadPinned(file,TextField(request,"manifest_sha256"));
+        var verified=VerifyAssemblyStaticManifest(manifest,bundle,approved);
         stage="reopen the independently verified assembly";
         ReopenAssemblyStatic(verified.input,verified.model,verified.model_hash,verified.cwr,verified.cwr_hash,
             verified.components,verified.definition,directory);
         Require(SameJson(verified.reopened,ReadObject(Path.Combine(directory,"reopened/result.json"))),
             "Independent native readback differs from sealed results.");
-        Write(Path.Combine(directory,"verification.json"),new {schema=AssemblyStaticSchema,
+        Write(Path.Combine(directory,"verification.json"),new {schema=manifest["schema"],native_adapter_process_id=Process.GetCurrentProcess().Id,
             manifest_sha256=TextField(request,"manifest_sha256"),model_sha256=verified.model_hash,cwr_sha256=verified.cwr_hash,
             study=verified.input.study,configuration=verified.input.configuration,reopen_matched=true,native_solver_invoked=false});
     }
@@ -368,7 +441,8 @@ public partial class StaticRunner {
             else if (action=="reopen-assembly-static") ReplayAssemblyStatic(path,directory,ref stage);
             else RunAssemblyStatic(path,directory,action=="create-assembly-static",ref stage);
         } catch (Exception error) {
-            Write(Path.Combine(directory,"failure.json"),new {stage,error.Message,error.HResult});
+            string failure=stage=="close the solved assembly package" ? "close-failure.json" : "failure.json";
+            Write(Path.Combine(directory,failure),new {stage,error.Message,error.HResult});
             throw;
         }
     }

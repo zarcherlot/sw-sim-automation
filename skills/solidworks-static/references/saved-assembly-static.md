@@ -40,7 +40,7 @@ pwsh -NoProfile -File $tool -Action rerun-assembly-static -InputFile $approved -
 
 执行器在原生会话锁内打开批准配置，读回材料、选区、载荷、夹具和连接。在 `work/` 复制批准文件并改写装配引用，再核对磁盘依赖、实际加载路径、实例配置、变换及选区持久 ID。按保存的网格器与网格控制划网。无网格且无保存尺寸时采用原生几何默认长度。倍率只作用于全局尺寸和对应容差或下限，逐案核对实际网格计数与关心的结果量。[磁盘引用读回 API](https://help.solidworks.com/2023/english/api/sldworksapi/SOLIDWORKS.Interop.sldworks~SOLIDWORKS.Interop.sldworks.ISldWorks~GetDocumentDependencies2.html)
 
-`mesh.json`、`solver.json` 和 `save*.json` 保存不同阶段的原生回执。`solver-logs/` 留存本次生成的原生日志，实际方程求解器字段仅在可配对的 OUT 出现时填写。求解写入本次目录的研究专用 CWR。关闭装配与组件文档后从磁盘重开，按本次路径、文件摘要、研究和配置定向读取。失败请保留 `failure.json`、已生成的阶段回执和原生日志，并用新目录复跑。
+`mesh.json`、`solver.json` 和 `save*.json` 保存各阶段的原生返回码。`solver-logs/` 留存本次生成的原生日志，实际方程求解器字段在可配对的 OUT 出现时填写。`assembly-static-solve.json` 在保存后的关闭操作前固定批准请求、工作 CAD、原生回执和新 CWR 的摘要。求解进程关模并退出后，启动另一个原生适配器进程从磁盘重开，按本次路径、摘要、研究和配置定向读取。两次原生操作沿用同一 SOLIDWORKS 会话锁。重开详情保留在同级独立运行目录。
 
 ## 取值与验封
 
@@ -48,7 +48,7 @@ pwsh -NoProfile -File $tool -Action rerun-assembly-static -InputFile $approved -
 
 固定面节点反力以 N 记录。力矩由节点位置叉乘反力加原生节点力偶，统一取装配全局原点，单位为 N·m。平衡用保存载荷和几何独立换算的合力与合矩加固定面节点并集的反力与反力矩。共享节点的各夹具值可能重叠，总平衡每节点只计一次。销传力记录原生剪力、轴力、弯矩、扭矩及原始数组。每组数组保留原生索引，选面实例按保存顺序登记。检查跨实例传力时应先核对本案轴和符号约定，整体平衡以外载和外部支承为准。[原生连接件载荷 API](https://help.solidworks.com/2026/English/api/swsimulationapi/SolidWorks.Interop.cosworks~SolidWorks.Interop.cosworks.ICWResults~GetConnectorForces2.html)
 
-`assembly-static-manifest.json` 的版本为 `saved-assembly-static/1`。保留调用输出中的清单 SHA-256，独立传给普通 `verify` 入口。验封检查批准请求、持久化引用、成功网格及求解阶段、求解前后 CWR 摘要、重开字段和力矩平衡。
+`assembly-static-manifest.json` 的新版本为 `saved-assembly-static/2`，验封及重开兼容版本 1。保留调用输出中的清单 SHA-256，独立传给普通 `verify` 入口。验封检查批准请求、持久化引用、成功网格及求解阶段、求解前后 CWR 摘要、另一原生进程取得的重开字段和力矩平衡。已封存的重开定义在 `reopened/definition-reopened.json`，进程和回执绑定在 `reopened/verification.json`。
 
 ```powershell
 pwsh -NoProfile -File $tool -Action verify -InputFile "$run/assembly-static-manifest.json" -RunDirectory $run -InputsFile $approved -ExpectedSha256 $manifestSha
@@ -66,6 +66,16 @@ pwsh -NoProfile -File $tool -Action verify -InputFile "$run/assembly-static-mani
 
 ```powershell
 pwsh -NoProfile -File $tool -Action reopen-assembly-static -InputFile $replayRequest -OutputDirectory $replay -NativeWaitSeconds 120
+```
+
+如需分开执行，给新建或复算命令传 `-SolveOnly`，保存标准输出中的求解回执摘要。已生成求解回执但关闭或重开中断时，保留原运行目录，继续使用 `reopen-assembly-static` 和新的输出目录。请求使用以下字段。重开通过后命令在原运行目录生成验封清单。
+
+```json
+{
+  "solve_receipt": "D:/runs/level-075/assembly-static-solve.json",
+  "solve_receipt_sha256": "<从原求解输出独立取得的 SHA-256>",
+  "approved_request": "D:/runs/approved-075.json"
+}
 ```
 
 封存证明一个档位的同工况重开一致性。网格敏感性和发布参考应各按明确的测区、分量、符号、聚合方式及适用容差判断。发布容差或测点不足时，保留描述性差值与待定原因。
