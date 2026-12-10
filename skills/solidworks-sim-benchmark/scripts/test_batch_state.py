@@ -326,6 +326,43 @@ class BatchStateTests(unittest.TestCase):
         launched = self.run_cli("record-thread", task, "--thread-id", "second-session", "--host-id", "local")
         self.assertEqual((launched["action"], launched["thread_id"]), ("wait_or_verify", "second-session"))
 
+    def test_terminal_retry_resolves_ledger_relative_attempt(self):
+        relative = {key: Path(self.first[key]).relative_to(self.root).as_posix()
+                    for key in ("input_directory", "attempt_directory")}
+        self.setup_ledger(self.first | relative)
+        task = self.first["task_id"]
+        self.run_cli("begin-dispatch", task)
+        self.run_cli("record-thread", task, "--thread-id", "original", "--host-id", "local")
+        result = self.run_cli("retry-blind", task, "--thread-id", "original", "--turn-id", "ended",
+                              "--reason", "native solver was interrupted")
+        previous = Path(self.first["attempt_directory"])
+        self.assertEqual(Path(result["attempt_directory"]), previous.with_name("attempt-02"))
+        archived = json.loads(self.ledger.read_text(encoding="utf-8"))["cases"][0]["blind_attempts"][0]
+        self.assertEqual(Path(archived["attempt_directory"]), previous)
+
+    def test_seal_retry_output_can_be_registered_directly(self):
+        current = dict(self.first, stage="running", thread_id="fixture-thread")
+        self.setup_ledger(current)
+        attempt = Path(current["attempt_directory"])
+        previous = attempt / "case-result.json"
+        old_sha = digest(previous)
+        task = current["task_id"]
+        retry = attempt / "retry-01"
+        write(retry / "evidence.json", {"recovered": True})
+        write(retry / "draft.json", {"artifacts": ["evidence.json"]})
+        self.run_cli("seal-handoff", task, "draft.json", "--retry-directory", attempt.parent, code=2)
+        unchanged = digest(self.ledger)
+        sealed = self.run_cli("seal-handoff", task, "draft.json", "--retry-directory", retry.name)
+        self.assertEqual(digest(self.ledger), unchanged)
+        result = Path(sealed["path"])
+        self.assertEqual(result, retry / "case-result.json")
+        self.assertEqual(json.loads(result.read_text(encoding="utf-8"))["artifacts"][0]["path"], "evidence.json")
+        recorded = self.run_cli("record-retry-result", task, result, sealed["sha256"],
+                                "--thread-id", "fixture-thread", "--reason", "solver recovered")
+        self.assertEqual(Path(recorded["attempt_directory"]), retry)
+        self.assertEqual(self.run_cli("check-handoff", task, result, sealed["sha256"])["verified_files"], 2)
+        self.assertEqual(digest(previous), old_sha)
+
     def test_nested_handoff_hashes_are_checked(self):
         self.setup_ledger(self.first)
         attempt = Path(self.first["attempt_directory"])

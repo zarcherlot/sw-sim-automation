@@ -48,14 +48,12 @@ def replay_run(entry, case_id, revision, run_id):
 
 
 def observation_from(run, model_hash, metric_id, expected_metric):
-    observations, physical, _ = run
+    observations, _, _ = run
     if metric_id not in observations:
         return None
     row = observations[metric_id]
     require(row["model"]["sha256"].lower() == model_hash, "Result belongs to another approved model")
     require(decision.matches_metric(expected_metric, row["metric"]), "Criterion metric scope mismatch")
-    if not physical or row.get("numerically_valid") is not True:
-        return None
     return row
 
 
@@ -81,23 +79,28 @@ def item_decision(criterion, model_hash, selected, available, revision, cache):
         if row is None:
             return dict(report, **decision.decide(criterion["limit"], None, criterion["decision_basis"],
                                                  validity="insufficient", reason="METRIC_EVIDENCE_MISSING"))
-        results = [row]
-        attached = {run_id}
+        results = [(run_id, row, primary[1])]
         for support_id in selected["supporting_run_ids"]:
             if support_id not in available:
                 continue
-            supporting = observation_from(load_run(support_id), model_hash, metric_id, expected_metric)
+            support_run = load_run(support_id)
+            supporting = observation_from(support_run, model_hash, metric_id, expected_metric)
             if supporting is not None:
                 require(all(supporting[key] == row[key] for key in ("model", "load_case", "metric")),
                         "Supporting observation describes a different physical binding")
-                results.append(supporting)
-                attached.add(support_id)
+                results.append((support_id, supporting, support_run[1]))
         check_ids = criterion["required_checks"]
-        statuses = [{record.get("checks", {}).get(check) for record in results} for check in check_ids]
-        if any("fail" in status for status in statuses):
+        if any(record.get("checks", {}).get(check) == "fail"
+               for _, record, _ in results for check in check_ids):
             return dict(report, **decision.decide(criterion["limit"], None, criterion["decision_basis"],
                                                  validity="invalid", reason="REQUIRED_CHECK_FAILED"))
-        if any("pass" not in status for status in statuses):
+        usable = {key: record for key, record, physical in results
+                  if physical and record.get("numerically_valid") is True}
+        if run_id not in usable:
+            return dict(report, **decision.decide(criterion["limit"], None, criterion["decision_basis"],
+                                                 validity="insufficient", reason="METRIC_EVIDENCE_MISSING"))
+        if any(all(record.get("checks", {}).get(check) != "pass" for record in usable.values())
+               for check in check_ids):
             return dict(report, **decision.decide(criterion["limit"], None, criterion["decision_basis"],
                                                  validity="insufficient", reason="REQUIRED_CHECK_MISSING"))
         band = None
@@ -107,7 +110,7 @@ def item_decision(criterion, model_hash, selected, available, revision, cache):
             require(isinstance(evidence["method"], str) and evidence["method"].strip() and
                     isinstance(related, list) and run_id in related and len(set(related)) == len(related),
                     "Band needs a method and unique evidence run IDs including its nominal run")
-            if set(related) <= attached:
+            if set(related) <= usable.keys():
                 band = [evidence["lower"], evidence["upper"]]
         result = decision.decide(criterion["limit"], row["value"], criterion["decision_basis"], band)
         report["verdict_ref"] = str(primary[2])

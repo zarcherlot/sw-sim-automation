@@ -267,8 +267,13 @@ def artifact_record(base, name):
     return {"path": path.relative_to(base).as_posix(), "bytes": path.stat().st_size, "sha256": sha256(path)}
 
 
-def seal_handoff(root, ledger, case, draft_path):
+def seal_handoff(root, ledger, case, draft_path, *, retry_directory=None):
     attempt = local_path(root, case["attempt_directory"])
+    if retry_directory is not None:
+        retry = local_path(attempt, retry_directory)
+        require(retry.is_dir() and retry != attempt, "Choose a fresh subdirectory of the current attempt for the retry")
+        attempt = retry
+        case = case | {"attempt_directory": attempt.as_posix()}
     result = attempt / "case-result.json"
     require(not result.exists(), f"Handoff already exists: {result}")
     draft = read_json(local_path(attempt, draft_path))
@@ -356,7 +361,9 @@ def retry_blind(args, ledger, case, root):
     require(args.turn_id.strip() and args.reason.strip(), "Record the terminal turn and observed reason")
     check_inputs(root, case)
     case_root = local_path(root, case["input_directory"]).parent
-    previous = local_path(case_root, case["attempt_directory"])
+    previous = local_path(root, case["attempt_directory"])
+    require(previous != case_root and previous.is_relative_to(case_root),
+            f"The current attempt is outside the case directory: {previous}")
     number = case["attempt"] + 1
     attempt = case_root / f"attempt-{number:02d}"
     require(not attempt.exists(), f"The new attempt directory is already in use: {attempt}")
@@ -666,6 +673,8 @@ def main():
     parsers["check-handoff"].add_argument("result", type=Path)
     parsers["check-handoff"].add_argument("sha256")
     parsers["seal-handoff"].add_argument("draft", type=Path)
+    parsers["seal-handoff"].add_argument("--retry-directory", type=Path,
+                                         help="Seal in this subdirectory of the current attempt; resolve draft and artifacts there")
     parsers["record-verification"].add_argument("receipt", type=Path)
     parsers["record-score"].add_argument("comparison", type=Path)
     parsers["record-review-results"].add_argument("comparison", type=Path)
@@ -683,7 +692,7 @@ def main():
         if args.command == "check-handoff":
             output = check_handoff(path.parent, ledger, case, args.result, args.sha256)
         else:
-            output = seal_handoff(path.parent, ledger, case, args.draft)
+            output = seal_handoff(path.parent, ledger, case, args.draft, retry_directory=args.retry_directory)
     else:
         with edit_ledger(path) as ledger:
             require(next_action(ledger).get("task_id") == args.task_id,

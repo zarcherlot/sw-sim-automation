@@ -3,8 +3,9 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from refresh_workbook import VERDICTS, collect, ledger_experiment, metric_result
+from refresh_workbook import VERDICTS, collect, ledger_experiment, metric_result, refresh
 
 
 class MetricVerdictTests(unittest.TestCase):
@@ -35,16 +36,50 @@ class MetricVerdictTests(unittest.TestCase):
 
     def test_verified_temperature_uses_absolute_scale_with_celsius_reporting(self):
         observation = {"value":293.15,"metric":{"unit":"K"}}
-        reference = {"value":19,"metric":{"unit":"C"}}
+        reference = {"value":19,"metric":{"unit":"C"},"tolerance":{"absolute":0.1,"relative":0.01,"unit":"C"}}
         score = {"compliance":"met","observation":observation,"reference":reference,
                  "comparison":{"target":19,"value":20,"unit":"C","allowed_difference":2,
                                "relative_scale_in_reported_units":292.15}}
         row = metric_result("thermometer",score,{},"thermal",VERDICTS["met"])
         self.assertEqual((row["actual"],row["reference"],row["errorDenominator"]),(20,19,292.15))
+        self.assertEqual((row["unit"], row["relativeTolerance"], row["absoluteTolerance"]), ("C", 0.01, 0.1))
         unpaired = metric_result("thermometer",dict(score,comparison=None,compliance="indeterminate"),
                                  {},"thermal",VERDICTS["indeterminate"])
         self.assertEqual((unpaired["actual"],unpaired["reference"],unpaired["unit"]),(293.15,None,"K"))
         self.assertTrue(unpaired["skipRelativeComparison"])
+
+    def test_ordinary_refresh_rechecks_comparison_without_a_ledger_edit(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "catalog.jsonl").write_text('{"task_id":"part","status":"active"}\n', encoding="utf-8")
+            comparison = root / "comparison.json"
+            record = b'{"metrics":{"tip":{"value":0.05,"reference_value":0.05,"unit":"mm"}}}'
+            case = {"task_id": "part", "stage": "scored", "score": "met", "comparison": comparison.name,
+                    "comparison_sha256": hashlib.sha256(record).hexdigest()}
+            ledger = root / "batch.json"
+            ledger.write_text(json.dumps({"batch_id": "batch", "source_root": ".", "cases": [case]}), encoding="utf-8")
+            original = ledger.read_bytes()
+            config = root / "tracker.json"
+            config.write_text(json.dumps({"workbook": "results.xlsx", "catalog": "catalog.jsonl", "source_root": ".",
+                                          "dataset": "fixture", "batch_ledgers": [ledger.name]}), encoding="utf-8")
+
+            def fake_build(_config, model, output, _previews):
+                output.write_text(json.dumps(model["results"]), encoding="utf-8")
+
+            with patch("refresh_workbook.build", side_effect=fake_build) as build:
+                refresh(config)
+                unavailable = build.call_args.args[1]["results"][0]
+                self.assertEqual(unavailable["verdict"], VERDICTS["indeterminate"])
+                comparison.write_bytes(record)
+                self.assertEqual(refresh(config)["status"], "updated")
+                restored = build.call_args.args[1]["results"][0]
+                self.assertEqual((restored["actual"], restored["reference"], restored["verdict"]),
+                                 (0.05, 0.05, VERDICTS["met"]))
+                self.assertIsNone(refresh(config))
+                comparison.write_bytes(b"{}")
+                self.assertEqual(refresh(config)["status"], "updated")
+                self.assertEqual(build.call_args.args[1]["results"][0], unavailable)
+                self.assertEqual(ledger.read_bytes(), original)
 
     def test_explicit_catalog_and_ledger_have_independent_layouts(self):
         with TemporaryDirectory() as folder:

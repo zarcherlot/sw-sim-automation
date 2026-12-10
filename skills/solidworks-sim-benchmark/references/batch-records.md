@@ -38,9 +38,14 @@ python -B $batchTool --batch $ledger record-review-results $taskId $comparisonJs
 
 评测回合结束后若交付需要补做，用 `retry-review <taskId> --thread-id <id> --turn-id <terminal-turn-id> --reason <reason>` 返回待派发。确认发送失败且从未产生回合时可省略 `--turn-id`。新评测回合沿用该件 session，使用新的 `review_key`。确定受阻的算例可执行 `record-blocked`，随后用 `record-consolidation` 记录实际可完成的沉淀。用户限定只评分时，在评测回合完成后用 `record-score`。中断恢复及重复调用前先用 `next` 复查当前行动。
 
-盲算回合内部恢复暂时性错误时，保留已有日志，并在本次尝试的新子目录交付可验封结果。该回合结束后，主 session 用 `record-retry-result <taskId> <resultJson> <reportedSha256> --thread-id <id> --reason <reason>` 核验候选输入、封存及附件并登记重试目录，然后按该目录独立验封。
+盲算回合内部恢复暂时性错误时，保留已有日志，并在本次尝试的新子目录交付可验封结果。先在子目录保存草稿，草稿和 `artifacts` 的相对路径均从该子目录解析。`--retry-directory` 从当前尝试目录解析。封存命令返回的 `path` 和 `sha256` 可直接提交给 `record-retry-result`。该回合结束后，主 session 登记重试目录，再按该目录独立验封。
 
-盲算回合结束且需要跨会话重做时，先从应用确认该回合已终止，再执行 `retry-blind <taskId> --thread-id <id> --turn-id <terminal-turn-id> --reason <reason>`。如果恢复需要独立记录的适配器，可用 `--adapter <manifest>` 登记其摘要。该命令保留原会话、目录与日志，分配新的尝试编号并把本件退回待派发。主 session 按下一步新建仿真 session，再核验新尝试。
+```powershell
+python -B $batchTool --batch $ledger seal-handoff $taskId handoff-draft.json --retry-directory retry-01
+python -B $batchTool --batch $ledger record-retry-result $taskId $resultJson $reportedSha256 --thread-id $threadId --reason $reason
+```
+
+盲算回合结束且需要跨会话重做时，先从应用确认该回合已终止，再执行 `retry-blind <taskId> --thread-id <id> --turn-id <terminal-turn-id> --reason <reason>`。如果恢复需要独立记录的适配器，可用 `--adapter <manifest>` 登记其摘要。输入和当前尝试的相对路径均从 `batch.json` 所在目录解析，尝试须在本件目录内。该命令保留原会话、目录与日志，分配新的尝试编号并把本件退回待派发。主 session 按下一步新建仿真 session，再核验新尝试。
 
 ## 验封凭证
 
@@ -79,13 +84,13 @@ python -B $batchTool --batch $ledger record-review-results $taskId $comparisonJs
 
 台账状态落盘后刷新已配置的工作簿。总览显示发布清单和最近进度，实验结果保留各批次、工况和指标。台账可用 `experiment_tracker` 指定相对台账目录或绝对路径的配置文件。
 
-`excel_refresh.status` 为 `updated` 时返回工作簿路径。`unbound_ledgers` 中的 `catalog_digest_mismatch` 表示发布根匹配，当前清单与已登记摘要不同。找到原清单并核对版本后再关联。`pending` 返回读取、构建或替换失败的原因。工具更新后，令 `runtime.spreadsheet_tools` 指向已安装且包含 `set_default_font.py` 的 `container_tools`。修复故障后用 `next` 补刷。台账和工作簿已同步时，`next` 直接返回当前行动。需要单独重建时，将技能目录和批次根目录的绝对路径分别设为 `$skillDir` 和 `$runsDir`。
+`excel_refresh.status` 为 `updated` 时返回工作簿路径。`unbound_ledgers` 中的 `catalog_digest_mismatch` 表示发布根匹配，当前清单与已登记摘要不同。找到原清单并核对版本后再关联。`pending` 返回读取、构建或替换失败的原因。工具更新后，令 `runtime.spreadsheet_tools` 指向已安装且包含 `set_default_font.py` 的 `container_tools`。普通刷新会重查台账登记的凭证，比较凭证缺失时表中结论为不可判定。恢复正确凭证后运行 `next` 或普通刷新即可补入读数。台账和工作簿已同步时，`next` 直接返回当前行动。需要单独刷新时，将技能目录和批次根目录的绝对路径分别设为 `$skillDir` 和 `$runsDir`。
 
 ```powershell
-python -X utf8 -B (Join-Path $skillDir 'scripts/refresh_workbook.py') --config (Join-Path $runsDir 'experiment-tracker.json') --force
+python -X utf8 -B (Join-Path $skillDir 'scripts/refresh_workbook.py') --config (Join-Path $runsDir 'experiment-tracker.json')
 ```
 
-新评测优先把各项报告数值写到 `comparison.json` 的 `metrics`，按候选输出键保存 `unit`、`value`、`reference_value`、`relative_tolerance` 或 `absolute_tolerance`。多工况另写 `study_id` 对应验封记录。旧评测的位移字段仍可汇入。历史记录时间取来源文件的保存时间，批次记录采用阶段落账时间，均在 Excel 中显示为北京时间。
+新评测优先把各项报告数值写到 `comparison.json` 的 `metrics`，按候选输出键保存 `unit`、`value`、`reference_value` 和已声明的 `relative_tolerance`、`absolute_tolerance`。`compare-metrics` 报告中的两列容差直接取自 `reference.tolerance`，相对容差按百分比显示，绝对容差使用指标单位。按参考值算得的综合允许误差保存在比较凭证的 `allowed_difference`。多工况另写 `study_id` 对应验封记录。旧评测的位移字段仍可汇入。历史记录时间取来源文件的保存时间，批次记录采用阶段落账时间，均在 Excel 中显示为北京时间。
 
 逐项用 `value` 记录与发布参考同口径的比较值。发布采用幅值时，从已验封的带符号数值取幅值，在 `native_signed_value` 保留原值并注明取幅值的出处。发布表的符号约定无法确认时，记录实际载荷方向和原生分量，幅值差标为描述性差值。
 

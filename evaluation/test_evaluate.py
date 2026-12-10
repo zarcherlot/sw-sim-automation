@@ -51,14 +51,15 @@ class DecisionTests(unittest.TestCase):
                 path.write_text(json.dumps(value),encoding="utf-8")
                 return {"path":str(path),"sha256":hashlib.sha256(path.read_bytes()).hexdigest()}
 
-            def pinned_run(case, run, value, design="revision-2", band=None):
+            def pinned_run(case, run, value, design="revision-2", band=None, *, physical=True,
+                           numerical=True, check="pass"):
                 seal = write(run+"-seal.json",dict(task_id=case,status="sealed",input_manifest_sha256=digest,
                                                    design_revision=design,run_id=run))
                 obs = dict(model={"sha256":digest},load_case={"id":case},metric=metric,value=value,
-                           numerically_valid=True,checks={gate:"pass"},band=band)
+                           numerically_valid=numerical,checks={gate:check},band=band)
                 return {"verification":write(run+"-verify.json",dict(schema_version=1,task_id=case,
                         case_result=seal["path"],case_result_sha256=seal["sha256"],input_manifest_sha256=digest,
-                        inputs_verified=True,native_reopen_verified=True,physical_checks_passed=True,
+                        inputs_verified=True,native_reopen_verified=True,physical_checks_passed=physical,
                         run_id=run,design_revision=design,observations={"tip":obs}))}
 
             def run_cli(selection, registry, name, via_wrapper=False):
@@ -70,7 +71,7 @@ class DecisionTests(unittest.TestCase):
                                "-ContractFile",contract["path"],"-ContractSha256",contract["sha256"],
                                "-InputsFile",registry["path"],"-InputsSha256",registry["sha256"],"-OutputFile",str(out)]
                 else:
-                    command = [sys.executable,"-B",str(HERE/"grade.py"),"evaluate","--output",str(out)]
+                    command = [sys.executable,"-X","utf8","-B",str(HERE/"grade.py"),"evaluate","--output",str(out)]
                     for role, ref in (("evaluation-set",selection),("contract",contract),("runs",registry)):
                         command.extend(("--"+role,ref["path"],"--"+role+"-sha256",ref["sha256"]))
                 p = subprocess.run(command,capture_output=True,text=True,check=False)
@@ -107,6 +108,20 @@ class DecisionTests(unittest.TestCase):
             _,result=run_cli(selection,registry,"band-crosses.json",via_wrapper=True)
             self.assertEqual(result["items"][1]["compliance"],"indeterminate")
             self.assertEqual(result["items"][1]["nominal_margin"],.0002)
+
+            for physical, numerical, check, reason in (
+                    (False, False, "fail", "REQUIRED_CHECK_FAILED"),
+                    (True, False, "fail", "REQUIRED_CHECK_FAILED"),
+                    (False, True, "fail", "REQUIRED_CHECK_FAILED"),
+                    (False, False, "pass", "BAND_MISSING")):
+                with self.subTest(physical=physical, numerical=numerical, check=check):
+                    rows["a2b"] = pinned_run("case-a", "a2b", .0999, physical=physical,
+                                             numerical=numerical, check=check)
+                    registry = write("runs.json", dict(schema_version=1, runs=rows))
+                    _, result = run_cli(selection, registry, f"support-{physical}-{numerical}-{check}.json")
+                    self.assertEqual(result["items"][1]["reason_code"], reason)
+                    if check == "fail":
+                        self.assertEqual(result["items"][1]["validity"], "invalid")
 
 
 if __name__ == "__main__":

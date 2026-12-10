@@ -80,13 +80,16 @@ def difference(value, reading):
 
 
 def extrema(times, values, rows, start, end, sign):
-    inside = rows[(times[rows] > start) & (times[rows] < end)]
-    left = rows[times[rows] <= start]
-    right = rows[times[rows] >= end]
-    if len(inside) and len(left) and len(right):
-        best = inside[np.argmin(sign * values[inside])]
-        if sign * values[best] < min(sign * values[left[-1]], sign * values[right[0]]):
-            return state(times, values, best)
+    signed = sign * values[rows]
+    # Changes bracket both single samples and equal-valued plateaus.
+    changes = np.flatnonzero(signed[1:] != signed[:-1]) + 1
+    first, after = changes[:-1], changes[1:]
+    turns = (signed[first] < signed[first-1]) & (signed[first] < signed[after])
+    inside = (times[rows[first]] > start) & (times[rows[after-1]] < end)
+    candidates = first[turns & inside]
+    if candidates.size:
+        best = candidates[np.argmin(signed[candidates])]
+        return state(times, values, rows[best])
     return None
 
 

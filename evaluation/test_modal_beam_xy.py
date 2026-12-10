@@ -73,7 +73,7 @@ def make_native(folder, segments, config):
     fixtures = []
     for name, item in config["supports"].items():
         mask = [dof in item["dofs"] for dof in range(6)]
-        fixtures.append({"Name": name, "State": 0, "Type": 2, "selected": [{"nodes": None}],
+        fixtures.append({"Name": name, "State": 0, "Type": 2, "selected": [],
                          "reference": {"plane_transform": np.eye(3).ravel().tolist() + [0, 0, 0, 1]},
                          "parameters": {"kind": "restraint", "restraint_type": REFERENCE_TYPE, "coordinate_type": 1,
                                         "translation_enabled": mask[:3], "rotation_enabled": mask[3:],
@@ -278,12 +278,13 @@ class PlaneBeamModesTests(unittest.TestCase):
             first = math.pi/2 * math.sqrt(E*WIDTH**2/(12*DENSITY))
             self.assertAlmostEqual(full["modes"][0]["hz"]/first, 1.0, places=4)
             legacy = dict(config)
-            del legacy["mode_family"]
+            for key in ("mode_family", "shape_points_m", "xy_subspace_mac_min"):
+                del legacy[key]
             old_modes, _ = solve_beam(root/"level-9/native", root/"legacy", legacy)
             self.assertNotIn("family", old_modes[0])
             np.testing.assert_allclose([row["hz"] for row in old_modes],
                                        [row["hz"] for row in full["modes"]], rtol=1e-7)
-            card = {"studies": [{"name": "frequency", "calculation": config}],
+            card = {"studies": [{"name": "frequency", "calculation": dict(config, engine="beam")}],
                     "metrics": [{"key": "two", "study_id": "frequency", "modes": [10, 11]}],
                     "frequency_mesh_relative": 0.02, "translation_constraint_relative": 1e-8}
             result, = measured(card, runs, root)
@@ -365,6 +366,7 @@ class PlaneBeamModesTests(unittest.TestCase):
 
             result = read(receipt)
             self.assertTrue(result["physical_checks_passed"])
+            self.assertTrue(result["checks"]["modal_xy_subspaces"])
             self.assertEqual(result["input_manifest_sha256"],digest(inputs/"input-manifest.json"))
             observation = result["observations"]["first"]
             reference_value = math.pi/2 * math.sqrt(E*WIDTH**2/(12*DENSITY))
@@ -396,6 +398,73 @@ class PlaneBeamModesTests(unittest.TestCase):
             definition["boundaries"][0]["reference"]["plane_transform"][:9] = [0, 1, 0, 1, 0, 0, 0, 0, 1]
             with self.assertRaisesRegex(ValueError, "aligned with global axes"):
                 fixed_degrees(definition, points, rows, config)
+
+    def test_full_spectrum_uses_rotated_fixture_components(self):
+        local = settings()
+        for key in ("mode_family", "shape_points_m", "xy_subspace_mac_min"):
+            del local[key]
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            for name, basis, dofs in (
+                    ("quarter_turn", [0, 0, -1, 0, 1, 0, 1, 0, 0], [0, 4, 5]),
+                    ("cyclic", [0, 1, 0, 0, 0, 1, 1, 0, 0], [0, 4, 5])):
+                with self.subTest(frame=name):
+                    rotated, aligned = root/name, root/(name + "_global")
+                    expected = copy.deepcopy(local)
+                    expected["supports"]["Center"]["dofs"] = dofs
+                    make_native(rotated, 6, local)
+                    make_native(aligned, 6, expected)
+                    path = rotated/"definition.json"
+                    definition = read(path)
+                    center = next(row for row in definition["boundaries"] if row["Name"] == "Center")
+                    center["reference"]["plane_transform"][:9] = basis
+                    write(path, definition)
+                    actual, _ = solve_beam(rotated, rotated/"solved", local)
+                    control, _ = solve_beam(aligned, aligned/"solved", expected)
+                    self.assertEqual(read(rotated/"solved/spectrum.json")["constraints"]["1"], dofs)
+                    np.testing.assert_allclose([m["hz"] for m in actual], [m["hz"] for m in control], rtol=1e-8)
+            angle = math.sqrt(.5)
+            center["reference"]["plane_transform"][:9] = [angle, 0, -angle, 0, 1, 0, angle, 0, angle]
+            write(path, definition)
+            with self.assertRaisesRegex(ValueError, "not global-axis aligned"):
+                solve_beam(rotated, rotated/"oblique", local)
+
+    def test_native_selection_must_cover_exactly_the_approved_joints(self):
+        config = settings()
+        with TemporaryDirectory() as temp:
+            native = Path(temp)
+            make_native(native, 6, config)
+            path = native/"definition.json"
+            definition = read(path)
+            pins = next(row for row in definition["boundaries"] if row["Name"] == "Pins")
+            points = config["supports"]["Pins"]["points_m"]
+            pins["selected"] = [{"nodes": [7]}, *[{"nodes": None, "geometry": {"kind": "vertex", "xyz_m": point}}
+                                                for point in points[1:3]]]
+            write(path, definition)
+            with self.assertRaisesRegex(ValueError, r"Missing nodes: \[25\]"):
+                solve_beam(native, native/"bad", config)
+            config["supports"]["Pins"]["points_m"] = points[:3]
+            solve_beam(native, native/"three", config)
+            self.assertNotIn("25", read(native/"three/spectrum.json")["constraints"])
+            pins["selected"].append({"nodes": None})
+            write(path, definition)
+            with self.assertRaisesRegex(ValueError, "Incomplete native beam joint evidence"):
+                solve_beam(native, native/"unresolved", config)
+
+    def test_declared_subspace_gate_requires_stations_before_meshing(self):
+        with TemporaryDirectory() as temp:
+            inputs = Path(temp)
+            calculation = dict(settings(), engine="beam")
+            del calculation["shape_points_m"]
+            card = {"studies": [{"name": "Frequency", "calculation": calculation}],
+                    "metrics": [{"key": "first", "study_id": "Frequency", "modes": [1]}]}
+            write(inputs/"task.json", card)
+            untouched = inputs/"attempt"
+            with self.assertRaisesRegex(ValueError, "shape_points_m"):
+                compute(inputs, untouched, [1.0, .75], [])
+            self.assertFalse(untouched.exists())
+            with self.assertRaisesRegex(ValueError, "shape_points_m"):
+                measured(card, [], untouched)
 
     def test_degenerate_subspace_is_independent_of_basis(self):
         points = [[0, 0, 0], [1, 0, 0]]

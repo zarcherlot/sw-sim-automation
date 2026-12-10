@@ -66,9 +66,8 @@ $remoteEvidenceDigest = if ($RemoteLoadEvidenceSha256) { $RemoteLoadEvidenceSha2
 $native = Join-Path (Split-Path $PSScriptRoot) 'native'
 $compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (!(Test-Path -LiteralPath $compiler -PathType Leaf)) { throw "The Windows x64 .NET Framework compiler is required: $compiler" }
-$buildParent = if ($online) { Split-Path $outputPath } else { [IO.Path]::GetTempPath() }
-$build = Join-Path $buildParent ('.sw-runtime-' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $build -Force | Out-Null
+$build = Join-Path ([IO.Path]::GetTempPath()) ('.sw-runtime-' + [guid]::NewGuid().ToString('N'))
+[IO.Directory]::CreateDirectory($build) | Out-Null
 $exe = Join-Path $build 'sw-static.exe'
 $references = @('/reference:System.Web.Extensions.dll')
 $sources = @((Join-Path $native 'StudyData.cs'),(Join-Path $native 'ShellBendingData.cs'))
@@ -124,9 +123,11 @@ try {
     } else { & $exe $Action $inputPath $outputPath $runPath $inspectionPath $listPath $ExpectedSha256 $remoteEvidencePath $remoteEvidenceDigest }
     $code = $LASTEXITCODE
 } finally {
-    if (!$online) {
-        [IO.File]::Delete($exe)
+    try {
+        foreach ($file in [IO.Directory]::EnumerateFiles($build)) { [IO.File]::Delete($file) }
         [IO.Directory]::Delete($build)
+    } catch {
+        Write-Warning "Could not remove temporary adapter build at ${build}. $($_.Exception.Message)"
     }
 }
 exit $code

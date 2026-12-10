@@ -32,4 +32,13 @@ description: 在本机 SOLIDWORKS Simulation 中检查零件、建立适用的�
 
 先绑定 CAD 版本、选区和输入摘要，再在独立输出目录操作工作副本。对求解结果核对实际工况、适用的力或热量平衡、网格差与控制位置。分别记录原生求解、原生网格移交和独立计算的来源。存在超出当前适配器的条件时，在进入该分支前指出缺失的证据或求解能力。[规则和停止条件](references/gates.md)
 
-交付单位、符号、坐标系、工况、档位和工件摘要。已实施的静力路线按 `check / seal / verify` 验封。对已有独立验封的其他指标，可在配套仓库用 `evaluation/grade.py compare-metrics` 对照独立参考包。多工况按冻结合同和各案批准证据运行 `evaluate`，逐项保留有效性、达标状态与后续所需证据。无可配对的完整工况或容差时记录描述性差及不可判定原因。[独立参考配对](references/gates.md#独立参考配对)
+交付单位、符号、坐标系、工况、档位和工件摘要。按实际使用的静力入口核验。
+
+| 路线 | 重开与验封 |
+| --- | --- |
+| `plan / solve` 实体自重 | 用 `read-level` 重开 `level.json`。使用 `check / seal / verify` 核对系列摘要、批准输入和封存凭证。[运行手册](references/runtime.md#从工况到封存) |
+| `shell-gravity` 壳自重 | 用 `read-level` 重开 `shell-result.json`，多档用 `shell_series.py` 求解并核对各档，交付摘要、模型、CWR、重开记录与门槛结论。[壳自重](references/shell-gravity.md) |
+| `shell-bending` 壳边载 | 用 `read-level` 重开 `level-N/level.json`。对 `summary.json` 执行专用 `check / seal`，再用 `verify` 核对封存及批准请求。[壳边载](references/shell-bending.md) |
+| `rerun / rerun-shell` 已保存研究 | 在副本复算和重开。用批准请求、运行目录和独立取得的清单摘要执行 `verify`，输入为 `rerun-manifest.json`。壳仅有网格时交付 `shell-mesh-only.json` 和对应网格证据。[实体](references/runtime.md#复算保存的研究) · [保存壳研究](references/saved-shell.md) |
+
+对已有独立验封的其他指标，可在配套仓库用 `evaluation/grade.py compare-metrics` 对照独立参考包。多工况按冻结合同和各案批准证据运行 `evaluate`，逐项保留有效性、达标状态与后续所需证据。无可配对的完整工况或容差时记录描述性差及不可判定原因。[独立参考配对](references/gates.md#独立参考配对)

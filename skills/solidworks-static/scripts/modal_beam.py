@@ -11,7 +11,7 @@ from scipy import sparse
 from scipy.linalg import eigh, svdvals
 from scipy.sparse.linalg import eigsh
 
-from modal_ccx import load_mesh, read, require, write
+from modal_ccx import axis_of, load_mesh, read, reference_basis, require, write
 
 
 XY_DOFS = (0, 1, 5)
@@ -154,6 +154,29 @@ def native_line_data(native, config):
     return definition, points, rows, lengths, (young, young / (2 * (1 + poisson)), density, area, inertia, torsion), cad_area
 
 
+def beam_joint_at(points, coordinate):
+    coordinate = np.asarray(coordinate, dtype=float)
+    require(coordinate.shape == (3,) and np.isfinite(coordinate).all(), "Expected a finite 3D beam joint.")
+    matches = [node for node, point in points.items() if np.linalg.norm(point - coordinate) < 1e-6]
+    require(len(matches) == 1, f"Beam joint {coordinate} does not map to one physical mesh node.")
+    return matches[0]
+
+
+def selected_beam_joints(selection, points, name):
+    joints = set()
+    for item in selection:
+        nodes = set(item.get("nodes") or [])
+        geometry = item.get("geometry") or {}
+        if geometry.get("kind") == "vertex":
+            joint = beam_joint_at(points, geometry.get("xyz_m"))
+            require(nodes.intersection(points) <= {joint}, f"Native vertex and node evidence differ for {name}.")
+            joints.add(joint)
+        else:
+            require(nodes and nodes <= points.keys(), f"Incomplete native beam joint evidence for {name}.")
+            joints.update(nodes)
+    return joints
+
+
 def fixed_degrees(definition, points, rows, config):
     active = [b for b in definition["boundaries"] if b["State"] == 0]
     require(all(b["Type"] == 2 and b["parameters"]["kind"] == "restraint" for b in active),
@@ -171,10 +194,6 @@ def fixed_degrees(definition, points, rows, config):
         require(p["restraint_type"] == condition["kind"] and
                 all(abs(n) < 1e-12 for n in p["translation"] + p["rotation"]),
                 "Saved beam support type or value differs.")
-        if b["selected"]:
-            assigned = sorted({i for item in b["selected"] for i in (item.get("nodes") or []) if i in points})
-        else:
-            assigned = []
         expected_valence = condition.get("joint_valence")
         requested = condition.get("points_m")
         if expected_valence is not None:
@@ -195,21 +214,25 @@ def fixed_degrees(definition, points, rows, config):
                 requested = [list(coordinates[np.argmin(coordinates[:,axis])])] if selector != "end" else []
                 if selector != "start":
                     requested.append(list(coordinates[np.argmax(coordinates[:,axis])]))
-        target = []
-        for coordinate in requested:
-            exact = [i for i, pt in points.items() if np.linalg.norm(pt - np.array(coordinate)) < 1e-6]
-            require(len(exact) == 1, f"Approved beam joint {coordinate} does not map to one physical mesh node.")
-            target.extend(exact)
-        require(target and (not assigned or set(assigned).issubset(target)), "Saved beam support does not match the input joints.")
+        target = {beam_joint_at(points, coordinate) for coordinate in requested}
+        require(target, "The approved beam support has no joints.")
+        if b["selected"]:
+            assigned = selected_beam_joints(b["selected"], points, b["Name"])
+            require(assigned == target,
+                    f"Saved beam support {b['Name']} does not match the input joints. "
+                    f"Missing nodes: {sorted(target - assigned)}. Extra nodes: {sorted(assigned - target)}.")
+        dofs = condition["dofs"]
         if condition["kind"] == "swsRestraintTypeReferenceGeometry":
             flags = [i for i, on in enumerate(p["translation_enabled"] + p["rotation_enabled"]) if on]
-            require(p["coordinate_type"] == 1 and flags == condition["dofs"],
+            require(p["coordinate_type"] == 1 and flags == dofs,
                     "Saved joint support component flags differ.")
+            # Each row is a fixture axis in model coordinates. Homogeneous DOFs are
+            # insensitive to sign, but a permutation changes the restrained components.
+            basis = reference_basis(b.get("reference") or {}, 1, None, None)
             if config.get("mode_family") == "xy":
-                transform = (b.get("reference") or {}).get("plane_transform")
-                require(transform is not None and len(transform) >= 9 and
-                        np.allclose(np.abs(transform[:9]), np.eye(3).ravel(), rtol=0, atol=1e-9),
+                require(np.allclose(np.abs(basis), np.eye(3), rtol=0, atol=1e-9),
                         "XY modal transfer requires fixture axes aligned with global axes.")
+            dofs = [3 * (i // 3) + axis_of(basis[i % 3]) - 1 for i in flags]
         elif config.get("mode_family") == "xy":
             require((condition["kind"], tuple(condition["dofs"])) in (
                 ("swsRestraintTypeFixed", tuple(range(6))), ("swsRestraintTypeImmovable", (0, 1, 2))),
@@ -220,7 +243,7 @@ def fixed_degrees(definition, points, rows, config):
             else:
                 require(valence[i] == expected_valence,
                         f"Beam joint at node {i} has {valence[i]} incident elements, expected {expected_valence}.")
-            degrees.setdefault(i, set()).update(condition["dofs"])
+            degrees.setdefault(i, set()).update(dofs)
     return degrees
 
 
@@ -285,11 +308,16 @@ def xy_eigenpairs(stiffness, mass, dofs, count, shift):
     return np.asarray(values)[order], np.concatenate(vectors, axis=1)[:, order], [families[i] for i in order], coupling
 
 
-def sample_xy_shapes(points, rows, stations, modes):
-    """Evaluate global UX and UY at the same approved locations on any line mesh."""
+def xy_shape_stations(stations):
     stations = np.asarray(stations, dtype=float)
     require(stations.ndim == 2 and stations.shape[1] == 3 and len(stations) > 0 and np.isfinite(stations).all(),
             "shape_points_m must be a nonempty list of finite 3D coordinates.")
+    return stations
+
+
+def sample_xy_shapes(points, rows, stations, modes):
+    """Evaluate global UX and UY at the same approved locations on any line mesh."""
+    stations = xy_shape_stations(stations)
     coordinates = np.array(list(points.values()))
     index = {node: i for i, node in enumerate(points)}
     start, end = np.array([(index[row[1]], index[row[2]]) for row in rows]).T

@@ -89,8 +89,10 @@ def metric_result(key, metric, proof, study_id, overall):
         metric = metric | {"numerical_status":metric["compliance"], "pairable":paired is not None,
                            "pairing_issues":[f"{item['field']} ({item['reason']})" for item in issues]}
         if paired is not None:
+            tolerance = (metric.get("reference") or {}).get("tolerance") or {}
             metric.update(value=paired["value"],reference_value=paired["target"],unit=paired["unit"],
-                          absolute_tolerance=paired["allowed_difference"],
+                          relative_tolerance=number(tolerance.get("relative"), metric.get("relative_tolerance")),
+                          absolute_tolerance=number(tolerance.get("absolute"), metric.get("absolute_tolerance")),
                           denominator_in_metric_units=paired.get("relative_scale_in_reported_units"))
             metric.pop("reference",None)
         else:
@@ -218,6 +220,8 @@ def ledger_experiment(batch, ledger_path, case):
             annotations = annotation["studies"]
     except (KeyError, OSError, ValueError):
         note = "台账所列凭证缺失或摘要不符。"
+        if case.get("comparison") and not score:
+            verdict = event["verdict"] = VERDICTS["indeterminate"]
 
     studies = proof.get("studies") or ([proof] if proof else [])
     by_id = {study.get("id", "static"): study for study in studies}
@@ -520,18 +524,21 @@ def refresh(config_path, *, force=False, previews=None):
         if config.get("source_register"):
             register = (root / config["source_register"]).resolve(strict=True)
             sources[register] = register.read_bytes()
+        model = collect(config, catalog, sources, history, ledgers)
+        if register is not None:
+            model["source_records"] = json.loads(sources[register].decode("utf-8-sig"))["records"]
         signature = sha256(settings)
         for script in (Path(__file__), Path(__file__).with_name("build_workbook.mjs")):
             signature.update(sha256(script.read_bytes()).digest())
         for path, data in sorted(sources.items()):
             signature.update(os.fsencode(path))
             signature.update(sha256(data).digest())
+        # Collection rechecks the pinned receipts even when the ledgers are byte-identical.
+        inputs = {key: value for key, value in model.items() if key != "updated"}
+        signature.update(json.dumps(inputs, sort_keys=True, allow_nan=False).encode("utf-8"))
         revision = signature.hexdigest()
         if not force and previews is None and outfile.is_file() and stamp.is_file() and stamp.read_text() == revision:
             return None
-        model = collect(config, catalog, sources, history, ledgers)
-        if register is not None:
-            model["source_records"] = json.loads(sources[register].decode("utf-8-sig"))["records"]
         with TemporaryDirectory(prefix=".tracker-", dir=outfile.parent) as directory:
             staged = Path(directory) / outfile.name
             build(config, model, staged, previews)

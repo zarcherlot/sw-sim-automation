@@ -15,7 +15,7 @@ import sys
 
 import numpy as np
 
-from modal_beam import solve_beam, xy_subspace_alignment
+from modal_beam import solve_beam, xy_shape_stations, xy_subspace_alignment
 from modal_ccx import (
     check_frd_geometry, digest, export_deck, parse_spectrum, read, read_ascii_frd_fields,
     read_binary_displacements, require, solve, write
@@ -124,6 +124,25 @@ def calculation_engine(study):
     return engine
 
 
+def xy_subspace_thresholds(card):
+    thresholds = {}
+    for study in card["studies"]:
+        calculation = study["calculation"]
+        if "xy_subspace_mac_min" not in calculation:
+            continue
+        sid = study.get("id", study["name"])
+        threshold = calculation["xy_subspace_mac_min"]
+        require(type(threshold) in (int, float) and 0 < threshold <= 1,
+                f"XY subspace MAC threshold for {sid} must be in (0, 1].")
+        require(calculation_engine(study) == "beam" and calculation.get("mode_family") == "xy",
+                f"XY subspace MAC threshold for {sid} requires the XY beam solver.")
+        xy_shape_stations(calculation.get("shape_points_m"))
+        require(any(target["study_id"] == sid for target in card["metrics"]),
+                f"XY subspace MAC threshold for {sid} requires an approved modal metric group.")
+        thresholds[sid] = threshold
+    return thresholds
+
+
 def approved_solver(card, inputs):
     entry = card.get("solver_path")
     solver = (inputs / entry).resolve() if entry else CCX
@@ -201,6 +220,7 @@ def compute(inputs, attempt, scales, selected):
     studies = {s.get("id", s["name"]): s for s in card["studies"]}
     require(len(studies)==len(card["studies"]) and set(selected)<=studies.keys(),
             "Requested modal study is not uniquely approved.")
+    xy_subspace_thresholds(card)
     chosen = [studies[sid] for sid in selected] if selected else list(studies.values())
     journal=attempt/"runs.json"
     runs=read(journal) if journal.exists() else []
@@ -258,6 +278,7 @@ def measured(card, runs, attempt):
     require(keys and all(isinstance(key,str) and key.strip() for key in keys) and len(set(keys))==len(keys),
             "Declare unique nonempty modal metric IDs.")
     calculations = {study.get("id", study["name"]): study["calculation"] for study in card["studies"]}
+    thresholds = xy_subspace_thresholds(card)
     all_runs={}
     for row in runs:
         folder=run_directory(attempt,row)
@@ -319,13 +340,12 @@ def measured(card, runs, attempt):
                         "mesh_gate":grew and spectral<=card["frequency_mesh_relative"],
                         "translation_constraint_residual":field,
                         "translation_constraint_gate":field<=card["translation_constraint_relative"]})
-        if xy_shapes:
-            require(len(xy_shapes) == len(series), "Incomplete XY shape coverage across beam meshes.")
+        threshold = thresholds.get(sid)
+        if threshold is not None or xy_shapes:
+            require(len(xy_shapes) == len(series), f"Incomplete XY shape coverage for {target['key']} across beam meshes.")
             alignment = xy_subspace_alignment(*xy_shapes[-2:], target["modes"])
             alignment["mesh_scales"] = [coarse["mesh_scale"], fine["mesh_scale"]]
-            threshold = calculations[sid].get("xy_subspace_mac_min")
             if threshold is not None:
-                require(0 < threshold <= 1, "XY subspace MAC threshold must be in (0, 1].")
                 results[-1]["xy_subspace_gate"] = min(alignment["mac"]) >= threshold
                 alignment["threshold"] = threshold
             results[-1]["xy_subspace"] = alignment
@@ -405,6 +425,7 @@ def verify(inputs, attempt, reported, thread, output):
     sealed=read(result)
     require(digest(result)==reported and sealed["status"]=="sealed" and sealed["task_id"]==card["task_id"]
             and digest(manifest)==sealed["input_manifest_sha256"],"Seal or case identity differs.")
+    thresholds = xy_subspace_thresholds(card)
     identity = {key:sealed[key] for key in ("design_revision","run_id") if key in sealed}
     require(identity=={key:card[key] for key in ("design_revision","run_id") if key in card},
             "Sealed modal run identity differs from the approved task.")
@@ -499,9 +520,8 @@ def verify(inputs, attempt, reported, thread, output):
     checks={"all_published_metrics_sampled":len(metrics)==len(card["metrics"]),
             "frequency_mesh_gates":all(row["mesh_gate"] for row in metrics),
             "modal_translation_constraints":all(row["translation_constraint_gate"] for row in metrics)}
-    subspace_gates = [row["xy_subspace_gate"] for row in metrics if "xy_subspace_gate" in row]
-    if subspace_gates:
-        checks["modal_xy_subspaces"] = all(subspace_gates)
+    if thresholds:
+        checks["modal_xy_subspaces"] = all(row["xy_subspace_gate"] for row in metrics if row["study_id"] in thresholds)
     physical_checks_passed=all(checks.values())
     observations=verified_observations(card,metrics,{key:value[1] for key,value in definitions.items()},physical_checks_passed)
     output.parent.mkdir(parents=True,exist_ok=True)

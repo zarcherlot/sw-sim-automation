@@ -83,6 +83,24 @@ class TransientProbeComparisonTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SHA-256 differs"):
             evaluate(self.request, self.base)
 
+    def test_window_between_samples_uses_adjacent_steps_for_local_turns(self):
+        trace = self.base / "trace.csv"
+        trace.write_text("time,uy\n0,0\n1,5\n2,4\n3,2\n4,4\n5,8\n", encoding="utf-8")
+        history = self.request["history"]
+        del history["rate_column"]
+        history["sha256"] = hashlib.sha256(trace.read_bytes()).hexdigest()
+        self.request["reporting_clock"] = {"start_s": 0, "end_s": 4, "step_s": 2}
+        self.request["events"] = [
+            {"key": "aligned", "kind": "minimum", "window_s": [1, 4]},
+            {"key": "between", "kind": "minimum", "window_s": [0.8, 4.2]},
+            {"key": "maximum", "kind": "maximum", "window_s": [0.8, 4.2]},
+        ]
+        aligned, between, maximum = evaluate(self.request, self.base)["events"]
+        self.assertEqual(aligned["accepted"], between["accepted"])
+        self.assertEqual((between["accepted"]["time_s"], between["accepted"]["signed_value"]), (3, 2))
+        self.assertEqual((maximum["accepted"]["time_s"], maximum["accepted"]["signed_value"]), (1, 5))
+        self.assertIsNone(between["reported"])
+
     def test_monotone_window_and_duplicate_events_are_rejected(self):
         original = self.request["events"].copy()
         self.request["events"][0] = {**original[0], "window_s": [0.0, 0.001]}
