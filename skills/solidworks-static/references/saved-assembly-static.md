@@ -1,0 +1,71 @@
+# 复算已保存的装配静力研究
+
+`rerun-assembly-static` 从批准的 SLDASM 与组件文件生成一档 SOLIDWORKS Simulation 静力结果。一个请求锁定一项研究、一个 CAD 配置和一个网格倍率。多档使用各自的请求与全新目录。
+
+## 确认适用域
+
+现有研究须使用小位移、高质量 Tet10 和线弹性各向同性材料。当前平衡读回覆盖固定面夹具、粘结或自由相互作用、单选区的均布面力或直边力、点力，以及全装配重力。分量力使用装配全局 XY 参考平面，法向面力使用平面。全装配重力使用相同的全局 XY 基准、SI 单位和每实例一个有明确研究密度的实体。销连接覆盖跨两个实例圆柱面的两端销，包括其转动弹簧。关闭大位移、惯性释放、软弹簧、面内效应、自动自适应与外场移交。带新增质量或强度检查的销、其他连接件、摩擦或无穿透接触、组件级相互作用覆盖以及其他夹具、载荷和材料类型需用对应的专项流程。
+
+所有参与组件须为装配目录内独立保存的 SLDPRT 或 SLDASM。可用子目录和多层装配，同一文件可出现多次，各实例独立核对。参与文件的基本文件名须唯一。磁盘依赖树须与所批准配置的已解析实例相符。重新运行前关闭同名装配与组件文档。先对批准 CAD 用 `read-assembly-static` 获取 `component_instances`，加 `"include_boundary_inventory": true` 可同时确定原生条目、槽位和所属实例。以各文件实际字节的 SHA-256 固定批准输入，保留已核对的原生实例清单。
+
+## 准备请求并运行
+
+```json
+{
+  "model": "D:/approved/bracket.SLDASM",
+  "model_sha256": "<SHA-256>",
+  "study": "Static 1",
+  "configuration": "Default",
+  "component_sha256": {"parts/Arm.SLDPRT": "<SHA-256>"},
+  "component_instances": {
+    "Arm-1": {
+      "file": "parts/Arm.SLDPRT",
+      "configuration": "Default",
+      "transform": [1,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0]
+    }
+  },
+  "mesh_scale": 0.75,
+  "face_groups": [
+    {"item": "Force-1", "selection_index": 0, "component": "Arm-1", "selection_source": "saved_study"}
+  ],
+  "balance": {"force_tolerance_N": 0.01, "moment_tolerance_Nm": 0.001}
+}
+```
+
+`component_instances` 的键沿用原生实例名。嵌套组件用完整名称，例如 `Housing-1/Arm-1`。变换沿用 SOLIDWORKS `Transform2.ArrayData`，平移单位为 m。至少指定一个面组。已保存选面按条目、零基槽位和实例绑定。独立选面使用 `"selection_source": "cad_face"` 和从批准装配取到的 `face_id`。对已保存选面也可附带 `face_id` 核对同一实体。平衡门限用本案的工程依据给出，采用反力和反力矩残差的绝对向量模。上面的数值用于示例。
+
+```powershell
+pwsh -NoProfile -File $tool -Action rerun-assembly-static -InputFile $approved -OutputDirectory $run -NativeWaitSeconds 120
+```
+
+执行器在原生会话锁内打开批准配置，读回材料、选区、载荷、夹具和连接。在 `work/` 复制批准文件并改写装配引用，再核对磁盘依赖、实际加载路径、实例配置、变换及选区持久 ID。按保存的网格器与网格控制划网。无网格且无保存尺寸时采用原生几何默认长度。倍率只作用于全局尺寸和对应容差或下限，逐案核对实际网格计数与关心的结果量。[磁盘引用读回 API](https://help.solidworks.com/2023/english/api/sldworksapi/SOLIDWORKS.Interop.sldworks~SOLIDWORKS.Interop.sldworks.ISldWorks~GetDocumentDependencies2.html)
+
+`mesh.json`、`solver.json` 和 `save*.json` 保存不同阶段的原生回执。`solver-logs/` 留存本次生成的原生日志，实际方程求解器字段仅在可配对的 OUT 出现时填写。求解写入本次目录的研究专用 CWR。关闭装配与组件文档后从磁盘重开，按本次路径、文件摘要、研究和配置定向读取。失败请保留 `failure.json`、已生成的阶段回执和原生日志，并用新目录复跑。
+
+## 取值与验封
+
+`reopened/result.json` 记录模型全局坐标下的最大合位移、指定面节点的有符号 UX、UY、UZ 极值及最大节点 von Mises 应力。位移用 mm，应力用 MPa。原生节点、Tet10 连接、位移、节点等效应力、反力和面节点组分别归档。销孔切向位移和面平均沿用[圆柱面投影](cylindrical-displacement.md)，由轴向和测点定义决定符号。
+
+固定面节点反力以 N 记录。力矩由节点位置叉乘反力加原生节点力偶，统一取装配全局原点，单位为 N·m。平衡用保存载荷和几何独立换算的合力与合矩加固定面节点并集的反力与反力矩。共享节点的各夹具值可能重叠，总平衡每节点只计一次。销传力记录原生剪力、轴力、弯矩、扭矩及原始数组。每组数组保留原生索引，选面实例按保存顺序登记。检查跨实例传力时应先核对本案轴和符号约定，整体平衡以外载和外部支承为准。[原生连接件载荷 API](https://help.solidworks.com/2026/English/api/swsimulationapi/SolidWorks.Interop.cosworks~SolidWorks.Interop.cosworks.ICWResults~GetConnectorForces2.html)
+
+`assembly-static-manifest.json` 的版本为 `saved-assembly-static/1`。保留调用输出中的清单 SHA-256，独立传给普通 `verify` 入口。验封检查批准请求、持久化引用、成功网格及求解阶段、求解前后 CWR 摘要、重开字段和力矩平衡。
+
+```powershell
+pwsh -NoProfile -File $tool -Action verify -InputFile "$run/assembly-static-manifest.json" -RunDirectory $run -InputsFile $approved -ExpectedSha256 $manifestSha
+```
+
+再次用 SOLIDWORKS 独立重开时，使用 `reopen-assembly-static`，将结果写到封存目录以外的新目录。该入口先验封，然后以只读方式打开原运行位置保存的工作装配，读取已绑定的 CWR 并比较字段。准备重开请求时写入绝对路径。
+
+```json
+{
+  "manifest": "D:/runs/level-075/assembly-static-manifest.json",
+  "manifest_sha256": "<从原运行输出独立取得的 SHA-256>",
+  "approved_request": "D:/runs/approved-075.json"
+}
+```
+
+```powershell
+pwsh -NoProfile -File $tool -Action reopen-assembly-static -InputFile $replayRequest -OutputDirectory $replay -NativeWaitSeconds 120
+```
+
+封存证明一个档位的同工况重开一致性。网格敏感性和发布参考应各按明确的测区、分量、符号、聚合方式及适用容差判断。发布容差或测点不足时，保留描述性差值与待定原因。

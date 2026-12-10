@@ -12,6 +12,8 @@
 
 读场时，`results` 给出原生研究实际使用的 CWR 路径及摘要，并归档带摘要的 `nodes.csv`、`tet10.csv`、`displacements.csv`。`face_groups` 用 `item`、零基 `selection_index` 和 `component` 定位已启用的研究选面。附加 `face_id` 时，该 ID 必须解析为同一实例上的同一个保存选面。独立几何测区可用 `"selection_source": "cad_face"` 和该实例的 `face_id`，此时条目名和槽号用于标记测区。用独立名称与 `face_id` 提交的旧请求也沿用此方式。`face-node-groups.json` 记录选区来源、实体归属和已与全局网格核对的节点。
 
+用 `rerun-assembly-static` 生成本次 CWR 时，重开的输入表和面节点集位于运行目录的 `reopened/`。用该档的验封清单取得四张表的摘要。[装配复算与验封](saved-assembly-static.md)
+
 ## 离线取值
 
 用 `cylindrical_displacement.py` 读取四个带 SHA-256 的文件。坐标表为 `id,x_mm,y_mm,z_mm`，位移表为 `id,ux_mm,uy_mm,uz_mm`，连通表为 `id,n1,...,n10`。节点集文件包含网格的 `nodes`、`elements` 计数及 `selection_node_sets` 数组。数组每项含 `item`、`selection_index`、`component` 和 `ids`。请求用前三项唯一定位一个面。相对路径以请求目录为基准。

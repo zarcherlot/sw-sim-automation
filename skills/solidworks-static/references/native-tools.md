@@ -7,6 +7,7 @@
 | `inspect`、`import-step` | 枚举并绑定 CAD、配置、研究、实体面与壳边。零件路径只做清单检查。JSON 请求可指定保存的静力研究以读回其定义。STEP 结果须为原生零件。 |
 | `plan`、`solve`、`prepare-face-force` | 离线整理批准的重力静力输入，在原生副本求解，或建立固定选区与均布面力研究。CAD ID 依赖同一模型摘要与配置。 |
 | `rerun`、`rerun-shell` | 从已有实体或纯壳静力研究建工作副本并复算。保存原生结果和重开证据。 |
+| `rerun-assembly-static`、`reopen-assembly-static` | 按已批准的组件实例复算保存的装配静力研究，归档并独立重开本次 CWR。[请求及证据](saved-assembly-static.md) |
 | `shell-gravity`、`shell-bending`、`shell-ends`、`rebuild-prism` | 根据原生片体与已核对边界建立或核验相应壳工况。曲面重建按实际等截面域验证。 |
 | `read-level`、`read-solid-fields`、`read-contact-pair`、`export-solid-mesh` | 按动作的适用域读回归档场、面力、接触或实体节点与连通。 |
 | `probe-advanced`、`inventory-advanced`、`verify-nonlinear-block` | 核实研究类型、设置、执行和授权证据。`probe-advanced` 仅接受频率与热研究，按类型、名称和配置唯一绑定。 |

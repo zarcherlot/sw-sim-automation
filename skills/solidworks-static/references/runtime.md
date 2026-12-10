@@ -39,6 +39,10 @@ pwsh -NoProfile -File "<技能目录>/scripts/sw-static.ps1" -Action solve -Inpu
 
 2D 简化研究使用 `"export_2d_mesh": true`。SOLIDWORKS Simulation 2026 的此类研究在 COM 中以 `MeshType=5` 返回。`nonlinear-2d-mesh.json` 登记相同的授权、归属和三张网格表。已用重开的高质量 Tri6 网格核对 ID、单位、计数及角点和中点连接。一个请求选择一种导出模式。移交给独立平面求解器前，从保存研究核对平面应变或平面应力、截面深度、选边、材料和加载时序。半模型接触可用推进端反力与支承反力核对半模合力，按截面深度换算后再应用镜像倍率。比对发布曲线时核对横轴印刷倍率与同页表格的物理推进站。共同站位的峰值归一差与逐点相对差可分别复核离散变化。
 
+## 复算已保存的装配静力研究
+
+`rerun-assembly-static` 接受已批准的 SLDASM、组件文件和实例清单。单档用全新运行目录，固化磁盘引用后复算保存的高质量实体研究。先验封再用 `reopen-assembly-static` 独立回读。[装配请求、适用域和结果](saved-assembly-static.md)
+
 ## 导入 STEP
 
 ```powershell

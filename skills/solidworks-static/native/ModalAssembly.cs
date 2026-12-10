@@ -22,32 +22,6 @@ public partial class StaticRunner {
         return string.Equals(Path.GetFullPath(first),Path.GetFullPath(second),StringComparison.OrdinalIgnoreCase);
     }
 
-    static bool AssemblyFileType(string file, string extension) {
-        return string.Equals(Path.GetExtension(file),extension,StringComparison.OrdinalIgnoreCase);
-    }
-
-    static string AssemblyRelativeFile(string value) {
-        var segments=value.Replace('\\','/').Split('/');
-        Require(segments.All(part=>part.Length>0 && part.IndexOfAny(Path.GetInvalidFileNameChars())<0 &&
-            !part.EndsWith(".") && part==part.Trim()) &&
-            (AssemblyFileType(value,".sldprt") || AssemblyFileType(value,".sldasm")),
-            "Expected a relative SLDPRT or SLDASM path under the assembly directory: "+value);
-        return string.Join("/",segments);
-    }
-
-    static Dictionary<string,string> ModalComponentFiles(Dictionary<string,object> request) {
-        var files=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var entry in ObjectAt(request["component_sha256"],"component_sha256")) {
-            string file=AssemblyRelativeFile(entry.Key);
-            Require(!files.ContainsKey(file),"Duplicate component path: "+entry.Key);
-            var fingerprint=entry.Value as string;
-            Require(SameDigest(fingerprint,fingerprint),"Invalid component SHA-256: "+entry.Key);
-            files.Add(file,fingerprint);
-        }
-        Require(files.Count>0,"At least one approved component file is required.");
-        return files;
-    }
-
     static void CheckModalFiles(string model, string digest, Dictionary<string,string> files) {
         Require(SameDigest(Hash(model),digest),"Assembly fingerprint differs: "+model);
         foreach (var entry in files) {
@@ -424,7 +398,14 @@ public partial class StaticRunner {
         }
     }
 
-    static object[] AssemblyStaticFaceGroups(IModelDoc2 doc, ICWStudy study, ICWLoadsAndRestraints[] boundaries, object input,
+    sealed class AssemblyFaceGroup {
+        public string item, component, selection_source, persist_ref;
+        public int selection_index;
+        public int[] ids;
+        public double area_mm2;
+    }
+
+    static AssemblyFaceGroup[] AssemblyStaticFaceGroups(IModelDoc2 doc, ICWStudy study, ICWLoadsAndRestraints[] boundaries, object input,
              Dictionary<string,ModalInstance> instances, Dictionary<int,double[]> positions) {
         var list=input as IList;
         Require(list!=null && list.Count>0,"Provide the approved assembly face groups.");
@@ -466,12 +447,16 @@ public partial class StaticRunner {
                     "The CAD face ID does not match the saved study selection: "+description);
             var persist=AssemblyFaceId(doc,face);
             Require(persist!=null,"Cannot persist the bound assembly face: "+description);
-            var selected=Nodes(study.Mesh,face);
-            Require(selected.All(node=>positions.ContainsKey(node.Key) &&
-                    node.Value.Zip(positions[node.Key],Close).All(equal=>equal)),
-                    "Face node IDs or coordinates differ from the reopened global mesh: "+description);
-            return (object)new {item=name,selection_index=slot,component=instance,selection_source=source,
-                ids=selected.Keys.OrderBy(id=>id).ToArray(),area_mm2=face.GetArea()*1e6,persist_ref=persist};
+            int[] ids=null;
+            if (positions!=null) {
+                var selected=Nodes(study.Mesh,face);
+                Require(selected.All(node=>positions.ContainsKey(node.Key) &&
+                        node.Value.Zip(positions[node.Key],Close).All(equal=>equal)),
+                        "Face node IDs or coordinates differ from the reopened global mesh: "+description);
+                ids=selected.Keys.OrderBy(id=>id).ToArray();
+            }
+            return new AssemblyFaceGroup {item=name,selection_index=slot,component=instance,selection_source=source,
+                ids=ids,area_mm2=face.GetArea()*1e6,persist_ref=persist};
         }).ToArray();
     }
 

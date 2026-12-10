@@ -3,7 +3,7 @@ name: solidworks-static
 description: 在本机 SOLIDWORKS Simulation 中检查零件与装配体、建立适用的线性静力研究、复算保存的研究并核验原生结果。根据几何、载荷、网格和证据选择屈曲、模态、非线性或热分析的独立复算入口。
 ---
 
-# SOLIDWORKS Simulation 单件分析
+# SOLIDWORKS Simulation 静力分析
 
 ## 确认工况
 
@@ -18,6 +18,7 @@ description: 在本机 SOLIDWORKS Simulation 中检查零件与装配体、建�
 | 工况 | 入口和适用边界 |
 | --- | --- |
 | 已有实体或纯壳静力研究 | 用 `rerun` 或 `rerun-shell` 在副本上重划网格、求解并重开取场。用研究和配置锁定实际定义。壳场未生成时交付明确的网格证据。改厚度与压力的壳分支只覆盖约定的单一居中壳和均布压力。[运行手册](references/runtime.md) · [保存壳研究](references/saved-shell.md) |
+| 已有小位移纯实体装配静力研究 | 用 `rerun-assembly-static` 固化批准的组件引用，按保存研究划网、求解及重开。核对指定面位移和应力、支承反力、力矩平衡及可读销载荷。[装配复算](references/saved-assembly-static.md) |
 | 从单实体新建静力研究 | 固定选区和均匀重力用 `plan / solve`。优先从批准模型的 `inspect` 记录选择 CAD 面 ID，可选多个面和任意全局单位投影方向。坐标极值面选择器可沿用。固定与均布面总力用 `prepare-face-force / rerun`，按 CAD 面 ID 或受支持的修剪面几何绑定。[静力入口](references/runtime.md) · [有符号面力](references/face-force.md) |
 | 从单片等厚中面新建静力研究 | `shell-gravity` 支持批准的自由边集合和重力向量。旧端带方案用于横向自重。 `shell-bending` 用批准自由边或端带约束支承，在一条直自由边施加均布总力。等截面开放曲面因误缝合需要重建时，再检查拉伸轴与截线条件。[壳自重](references/shell-gravity.md) · [壳边载](references/shell-bending.md) |
 | 静力专项取证 | `read-solid-fields` 可读实体场、支承反力和符合条件的面力、环面弯矩或惯性释放工况。单个无摩擦接触对用 `read-contact-pair`。装配实体用 `read-assembly-static` 核对实例树和已存 CWR，研究选区可按保存条目和槽位绑定。按明确几何测区复核截面、圆柱坐标和带符号分量。[面力与截面](references/face-force.md) · [装配与圆柱位移](references/cylindrical-displacement.md) · [接触](references/solid-contact.md) · [自由体](references/free-body-static.md) |
@@ -42,5 +43,6 @@ description: 在本机 SOLIDWORKS Simulation 中检查零件与装配体、建�
 | `shell-gravity` 壳自重 | 用 `read-level` 重开 `shell-result.json`，多档用 `shell_series.py` 求解并核对各档，交付摘要、模型、CWR、重开记录与门槛结论。[壳自重](references/shell-gravity.md) |
 | `shell-bending` 壳边载 | 用 `read-level` 重开 `level-N/level.json`。对 `summary.json` 执行专用 `check / seal`，再用 `verify` 核对封存及批准请求。[壳边载](references/shell-bending.md) |
 | `rerun / rerun-shell` 已保存研究 | 在副本复算和重开。用批准请求、运行目录和独立取得的清单摘要执行 `verify`，输入为 `rerun-manifest.json`。壳仅有网格时交付 `shell-mesh-only.json` 和对应网格证据。[实体](references/runtime.md#复算保存的研究) · [保存壳研究](references/saved-shell.md) |
+| `rerun-assembly-static` 已保存装配研究 | 对 `assembly-static-manifest.json` 使用 `verify`，必要时用 `reopen-assembly-static` 重新打开原工作副本和 CWR 核验。[装配验封](references/saved-assembly-static.md#取值与验封) |
 
 对已有独立验封的其他指标，可在配套仓库用 `evaluation/grade.py compare-metrics` 对照独立参考包。多工况按冻结合同和各案批准证据运行 `evaluate`，逐项保留有效性、达标状态与后续所需证据。无可配对的完整工况或容差时记录描述性差及不可判定原因。[独立参考配对](references/gates.md#独立参考配对)

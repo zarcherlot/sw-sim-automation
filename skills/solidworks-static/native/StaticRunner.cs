@@ -19,6 +19,7 @@ public partial class StaticRunner {
     // The optional solid-face module is included by the installed launcher.
     static partial void RunSolidFaceAction(string action, string path, string dir, ref bool handled);
     static partial void RunModalAssemblyAction(string action, string path, string dir, ref bool handled);
+    static partial void RunAssemblyStaticAction(string action, string path, string dir, ref bool handled);
     static void Check(int error, string stage) { Require(error == 0, stage + " returned " + error); }
     static double[] Numbers(object a) {
         Require(a is Array, "Simulation returned no numerical array.");
@@ -198,11 +199,14 @@ public partial class StaticRunner {
         Require(supports.Count==fixedIds.Count && value.reaction_N.All(Finite), "Incomplete reaction field.");
         return value;
     }
-    static void ArchiveSolverLogs(string directory) {
+    static void ArchiveSolverLogs(string directory, bool includePerformance=false) {
         var logs=Directory.CreateDirectory(Path.Combine(directory,"solver-logs"));
         foreach (var file in Directory.EnumerateFiles(directory)) {
             var ext=Path.GetExtension(file).ToUpperInvariant();
-            if (ext==".OUT" || ext==".LOG" || ext==".GSZ")
+            string name=Path.GetFileName(file);
+            if (ext==".OUT" || ext==".LOG" || ext==".GSZ" ||
+                (includePerformance && (name.EndsWith("-BenchMark-Solver.txt",StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("PerformanceLog.txt",StringComparison.OrdinalIgnoreCase))))
                 File.Copy(file,Path.Combine(logs.FullName,Path.GetFileName(file)));
         }
     }
@@ -417,6 +421,8 @@ public partial class StaticRunner {
             if(args[0]=="read-plate-boundaries") {ReadPlateBoundaries(path,dir);return 0;}
             bool modalAssemblyAction=false;
             RunModalAssemblyAction(args[0],path,dir,ref modalAssemblyAction);
+            if(modalAssemblyAction) return 0;
+            RunAssemblyStaticAction(args[0],path,dir,ref modalAssemblyAction);
             if(modalAssemblyAction) return 0;
             bool solidFaceAction=false;
             RunSolidFaceAction(args[0],path,dir,ref solidFaceAction);
