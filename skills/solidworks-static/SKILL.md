@@ -31,6 +31,7 @@ description: 在本机 SOLIDWORKS Simulation 中检查零件与装配体、建�
 | 稳态热和瞬态热 | `read-thermal` 读实体或纯壳研究的设置、原生曲线和选区，并逐条报告曲线可用状态。温度和通量取自已核验场或适用的独立解。按单元类型、热源、表面换热、温变材料和时程选择程序。温度场移交、WLF 和黑体交换各核对模型假设。[壳稳态](references/steady-shell-thermal.md) · [实体稳态](references/steady-solid-thermal.md) · [瞬态、相变与 WLF](references/transient-thermal.md) |
 | 单实体稳态温度场移交热应力 | 用 `read-thermal` 绑定批准的 Tet10 网格。适用时在同一节点和单元上求导热，并用 `thermoelastic_ccx.py` 移交逐节点温度。核对实际导入温度、位移、带符号应力和反力。[温度场移交](references/steady-solid-thermal.md#温度场移交热应力) |
 | 冲击与跌落 | 用 `read-drop-study` 读保存设置和归档场，或用 `rerun-drop` 在副本上求解。用固定摘要的独立证据将方向和靶面绑定到批准 CAD、研究和配置。区分几何首碰、首次接触力和实际保存帧。从核验的瞬时场复读碰后时刻、带符号位移和全节点合位移。发布轮廓按物理基准与视角配对。[冲击时钟与全场](references/impact-transient-field.md) |
+| 恒幅及变幅疲劳 | `fatigue_spectrum.py` 接受验收过的带符号单轴应力历程和材料 S–N 曲线。按 ASTM E1049-85(2023) 雨流计数约定及批准的累积损伤判据核对。[应力历程与疲劳](references/fatigue-spectrum.md) |
 
 ## 核验和交付
 
