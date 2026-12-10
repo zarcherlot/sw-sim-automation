@@ -200,8 +200,7 @@ public partial class StaticRunner {
             if (create) {
                 CheckAssemblyStudyAbsent(doc,input);
                 var instances=ModalAssemblyInstances(doc,input.files,input.instances);
-                foreach (var face in input.creation.fixed_faces.Concat(input.creation.face_forces.Select(load=>load.Item1))
-                    .Concat(input.creation.bonded_pairs.SelectMany(pair=>new[]{pair.Item1,pair.Item2})))
+                foreach (var face in input.creation.SelectedFaces())
                     ResolveNewAssemblyFace(doc,face);
                 AssemblyStaticFaceGroups(doc,null,new ICWLoadsAndRestraints[0],input.face_groups,instances,null);
                 Write(Path.Combine(directory,"creation-source.json"),new {target_study_present=false,input.configuration,

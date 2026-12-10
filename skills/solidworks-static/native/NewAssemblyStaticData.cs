@@ -11,11 +11,37 @@ public partial class StaticRunner {
         public string instance, id;
     }
 
+    sealed class AssemblyPrescribedMotion {
+        public AssemblyCreationFace face;
+        public double?[] translation_mm;
+    }
+
+    sealed class AssemblyElasticFoundation {
+        public AssemblyCreationFace face;
+        public double normal_N_m, shear_N_m;
+    }
+
+    sealed class AssemblyRemoteWrench {
+        public AssemblyCreationFace face;
+        public double[] location_m, force_N, moment_Nm;
+    }
+
     sealed class NewAssemblyStaticInputs {
         public MaterialInput material;
         public AssemblyCreationFace[] fixed_faces;
         public Tuple<AssemblyCreationFace,double[]>[] face_forces;
         public Tuple<AssemblyCreationFace,AssemblyCreationFace>[] bonded_pairs;
+        public Tuple<AssemblyCreationFace,double>[] pressures;
+        public AssemblyPrescribedMotion[] prescribed;
+        public AssemblyElasticFoundation[] elastic;
+        public AssemblyRemoteWrench[] remote;
+        public double[] gravity;
+
+        public IEnumerable<AssemblyCreationFace> SelectedFaces() {
+            return fixed_faces.Concat(face_forces.Select(load=>load.Item1))
+                .Concat(bonded_pairs.SelectMany(pair=>new[]{pair.Item1,pair.Item2})).Concat(pressures.Select(load=>load.Item1))
+                .Concat(prescribed.Select(load=>load.face)).Concat(elastic.Select(load=>load.face)).Concat(remote.Select(load=>load.face));
+        }
     }
 
     static Dictionary<string,object>[] AssemblyEvidenceRows(object raw, string field) {
@@ -24,9 +50,19 @@ public partial class StaticRunner {
         return rows.Cast<object>().Select(row=>ObjectAt(row,field)).ToArray();
     }
 
+    static Dictionary<string,object>[] OptionalAssemblyRows(Dictionary<string,object> request, string field) {
+        return request.ContainsKey(field) ? AssemblyEvidenceRows(request[field],field) : new Dictionary<string,object>[0];
+    }
+
+    static double[] AssemblyVector(object raw, string field) {
+        NumberArray(raw,field,3);
+        return ((IList)raw).Cast<object>().Select(value=>Number(value,field)).ToArray();
+    }
+
     static NewAssemblyStaticInputs ReadNewAssemblyStaticInputs(object raw, AssemblyStaticInputs input) {
         var request=ObjectAt(raw,"create");
-        Keys(request,"material fixed_faces face_forces bonded_pairs");
+        Keys(request,"material fixed_faces face_forces bonded_pairs",
+            "pressure_loads gravity_m_s2 prescribed_displacements elastic_supports remote_loads");
         var material=ObjectAt(request["material"],"material");
         Keys(material,"name young_pa poisson density_kg_m3");
         var result=new NewAssemblyStaticInputs {material=new MaterialInput {
@@ -46,8 +82,7 @@ public partial class StaticRunner {
         result.fixed_faces=AssemblyEvidenceRows(request["fixed_faces"],"fixed_faces").Select(row=>face(row)).ToArray();
         result.face_forces=AssemblyEvidenceRows(request["face_forces"],"face_forces").Select(row=>{
             Keys(row,"face force_N");
-            NumberArray(row["force_N"],"force_N",3);
-            var vector=((IList)row["force_N"]).Cast<object>().Select(value=>Number(value,"force_N")).ToArray();
+            var vector=AssemblyVector(row["force_N"],"force_N");
             Require(Finite(Norm(vector)) && Norm(vector)>0,"A uniform total face force must be finite and nonzero.");
             return Tuple.Create(face(row["face"]),vector);
         }).ToArray();
@@ -58,8 +93,39 @@ public partial class StaticRunner {
             Require(source.instance!=target.instance,"A bonded pair must connect two approved instances.");
             return Tuple.Create(source,target);
         }).ToArray();
-        Require(result.fixed_faces.Length>0 && result.face_forces.Length>0 && result.bonded_pairs.Length>0,
-            "Provide fixed faces, applied face forces and explicit bonded pairs.");
+        result.pressures=OptionalAssemblyRows(request,"pressure_loads").Select(row=>{
+            Keys(row,"face pressure_Pa");
+            double pressure=Number(row["pressure_Pa"],"pressure_Pa");
+            Require(pressure!=0,"Pressure must be nonzero.");
+            return Tuple.Create(face(row["face"]),pressure);
+        }).ToArray();
+        result.gravity=request.ContainsKey("gravity_m_s2") ? AssemblyVector(request["gravity_m_s2"],"gravity_m_s2") : null;
+        Require(result.gravity==null || (Finite(Norm(result.gravity)) && Norm(result.gravity)>0),"Invalid gravity acceleration.");
+        result.prescribed=OptionalAssemblyRows(request,"prescribed_displacements").Select(row=>{
+            Keys(row,"face translation_mm");
+            var values=row["translation_mm"] as IList;
+            Require(values!=null && values.Count==3,"translation_mm requires three numbers or nulls.");
+            var dofs=values.Cast<object>().Select(value=>value==null ? (double?)null : Number(value,"translation_mm")).ToArray();
+            Require(dofs.Any(v=>v.HasValue),"Prescribed displacement must set at least one component.");
+            return new AssemblyPrescribedMotion {face=face(row["face"]),translation_mm=dofs};
+        }).ToArray();
+        result.elastic=OptionalAssemblyRows(request,"elastic_supports").Select(row=>{
+            Keys(row,"face normal_N_m shear_N_m");
+            double normal=Number(row["normal_N_m"],"normal_N_m"), shear=Number(row["shear_N_m"],"shear_N_m");
+            Require(normal>=0 && shear>=0 && (normal>0 || shear>0),"An elastic support requires positive stiffness in at least one direction.");
+            return new AssemblyElasticFoundation {face=face(row["face"]),normal_N_m=normal,shear_N_m=shear};
+        }).ToArray();
+        result.remote=OptionalAssemblyRows(request,"remote_loads").Select(row=>{
+            Keys(row,"face location_m force_N moment_Nm");
+            var force=AssemblyVector(row["force_N"],"force_N");
+            var moment=AssemblyVector(row["moment_Nm"],"moment_Nm");
+            Require(Finite(Norm(force)) && Finite(Norm(moment)) && (Norm(force)>0 || Norm(moment)>0),"Remote load must have a force or moment.");
+            return new AssemblyRemoteWrench {face=face(row["face"]),location_m=AssemblyVector(row["location_m"],"location_m"),
+                force_N=force,moment_Nm=moment};
+        }).ToArray();
+        Require(result.fixed_faces.Length+result.elastic.Length+result.prescribed.Length>0,"Provide a supported external restraint.");
+        Require(result.face_forces.Length+result.pressures.Length+result.remote.Length>0 || result.gravity!=null ||
+            result.prescribed.Any(m=>m.translation_mm.Any(v=>v.GetValueOrDefault()!=0)),"Provide an applied load or nonzero prescribed movement.");
         foreach (var group in AssemblyEvidenceRows(input.face_groups,"face_groups"))
             Require(TextField(group,"selection_source")=="cad_face","New study result groups must use approved CAD faces.");
         return result;
@@ -103,28 +169,81 @@ public partial class StaticRunner {
             checkFace(AssemblyEvidenceRows(set["source"],"bond source").Single(),"contacts/"+i+"/source/0",pair.Item1);
             checkFace(AssemblyEvidenceRows(set["target"],"bond target").Single(),"contacts/"+i+"/target/0",pair.Item2);
         }
-        var boundaries=AssemblyEvidenceRows(state["boundaries"],"new study boundaries");
-        Require(boundaries.Length==1+input.face_forces.Length && boundaries.All(row=>Number(row["state"],"boundary state")==0),
-            "Unexpected boundary inventory in the new study.");
-        var support=AssemblyEvidenceRows(boundaries[0]["selected"],"fixed faces");
-        Require(support.Length==input.fixed_faces.Length &&
-            TextField(ObjectAt(boundaries[0]["parameters"],"fixed restraint"),"restraint_type")=="swsRestraintTypeFixed",
-            "Expected the approved fully fixed support.");
-        for (int i=0;i<support.Length;i++) checkFace(support[i],"boundary/0/"+i,input.fixed_faces[i]);
+        CheckNewAssemblyBoundaries(input,AssemblyEvidenceRows(state["boundaries"],"new study boundaries"),checkFace);
+    }
+
+    static bool AssemblyVectorsMatch(object raw, double[] expected, string field) {
+        return AssemblyVector(raw,field).Zip(expected,Close).All(equal=>equal);
+    }
+
+    static void CheckNewAssemblyBoundaries(NewAssemblyStaticInputs input, Dictionary<string,object>[] boundaries,
+            Action<Dictionary<string,object>,string,AssemblyCreationFace> checkFace) {
+        var entries=boundaries.Select((row,index)=>new {row,index,parameters=ObjectAt(row["parameters"],"boundary parameters")}).ToArray();
+        Require(entries.All(item=>Number(item.row["state"],"boundary state")==0),"The new study has an inactive boundary.");
+        var expected=new Dictionary<string,int> {{"restraint",input.fixed_faces.Length==0 ? 0 : 1},
+            {"prescribed_displacement",input.prescribed.Length},{"elastic_support",input.elastic.Length},
+            {"force",input.face_forces.Length},{"pressure",input.pressures.Length},
+            {"body_gravity",input.gravity==null ? 0 : 1},{"remote_force",input.remote.Length}};
+        var groups=entries.ToLookup(item=>TextField(item.parameters,"kind"),StringComparer.Ordinal);
+        Require(groups.All(group=>expected.ContainsKey(group.Key)) &&
+            expected.All(pair=>groups[pair.Key].Count()==pair.Value),"Unexpected boundary inventory in the new study.");
+        Action<string,int,AssemblyCreationFace[]> selection=(kind,idx,approved)=>{
+            var entry=groups[kind].ElementAt(idx);
+            var saved=AssemblyEvidenceRows(entry.row["selected"],"boundary selections");
+            Require(saved.Length==approved.Length,"Boundary selection count differs: "+kind);
+            for (int i=0;i<saved.Length;i++) checkFace(saved[i],"boundary/"+entry.index+"/"+i,approved[i]);
+        };
+        if (input.fixed_faces.Length>0) {
+            selection("restraint",0,input.fixed_faces);
+            Require(TextField(groups["restraint"].Single().parameters,"restraint_type")=="swsRestraintTypeFixed",
+                "Expected the approved fully fixed support.");
+        }
+        for (int i=0;i<input.prescribed.Length;i++) {
+            var approved=input.prescribed[i];
+            selection("prescribed_displacement",i,new[]{approved.face});
+            var p=groups["prescribed_displacement"].ElementAt(i).parameters;
+            var actual=(IList)p["translation_mm"];
+            Require(actual.Count==3 && Enumerable.Range(0,3).All(axis=>approved.translation_mm[axis].HasValue ?
+                actual[axis]!=null && Close(Number(actual[axis],"prescribed translation"),approved.translation_mm[axis].Value) :
+                actual[axis]==null),"Saved displacement directions or values differ from approval.");
+        }
+        for (int i=0;i<input.elastic.Length;i++) {
+            var approved=input.elastic[i];
+            selection("elastic_support",i,new[]{approved.face});
+            var p=groups["elastic_support"].ElementAt(i).parameters;
+            Require(TextField(p,"unit")=="swsUnitSI" && TextField(p,"stiffness_type")=="swsStiffnessTypeTotal" &&
+                Close(Number(p["normal_stiffness"],"normal stiffness"),approved.normal_N_m) &&
+                Close(Number(p["shear_stiffness"],"shear stiffness"),approved.shear_N_m),"Saved elastic support differs from approval.");
+        }
         for (int i=0;i<input.face_forces.Length;i++) {
-            var row=boundaries[i+1];
             var load=input.face_forces[i];
-            checkFace(AssemblyEvidenceRows(row["selected"],"loaded face").Single(),"boundary/"+(i+1)+"/0",load.Item1);
-            var parameters=ObjectAt(row["parameters"],"saved force");
-            var wrench=ObjectAt(row["wrench"],"saved force resultant");
-            var force=wrench["force_N"] as IList;
-            var mask=parameters["components_enabled"] as IList;
-            Require(TextField(parameters,"force_type")=="swsForceTypeForceOrMoment" &&
-                TextField(parameters,"unit")=="swsForceUnitNOrNm" && Equals(parameters["nonuniform"],false) &&
-                ((IList)parameters["moments_enabled"]).Cast<object>().All(v=>Equals(v,false)) &&
-                force!=null && force.Count==3 && mask!=null && mask.Count==3 &&
-                Enumerable.Range(0,3).All(axis=>Close(Number(force[axis],"resultant force"),load.Item2[axis]) &&
-                    Equals(mask[axis],load.Item2[axis]!=0)),"Saved face force differs from approval.");
+            selection("force",i,new[]{load.Item1});
+            var entry=groups["force"].ElementAt(i);
+            var p=entry.parameters;
+            var mask=(IList)p["components_enabled"];
+            Require(TextField(p,"force_type")=="swsForceTypeForceOrMoment" && TextField(p,"unit")=="swsForceUnitNOrNm" &&
+                Equals(p["nonuniform"],false) && ((IList)p["moments_enabled"]).Cast<object>().All(v=>Equals(v,false)) &&
+                mask.Count==3 && Enumerable.Range(0,3).All(axis=>Equals(mask[axis],load.Item2[axis]!=0)) &&
+                AssemblyVectorsMatch(ObjectAt(entry.row["wrench"],"force resultant")["force_N"],load.Item2,"force_N"),
+                "Saved face force differs from approval.");
+        }
+        for (int i=0;i<input.pressures.Length;i++) {
+            var load=input.pressures[i];
+            selection("pressure",i,new[]{load.Item1});
+            var p=groups["pressure"].ElementAt(i).parameters;
+            Require(Close(Number(p["value"],"pressure"),Math.Abs(load.Item2)) && Equals(p["reverse_direction"],load.Item2<0),
+                "Saved pressure magnitude or direction differs from approval.");
+        }
+        if (input.gravity!=null)
+            Require(AssemblyVectorsMatch(groups["body_gravity"].Single().parameters["acceleration_in_reference_frame"],
+                input.gravity,"gravity_m_s2"),"Saved gravity differs from approval.");
+        for (int i=0;i<input.remote.Length;i++) {
+            var load=input.remote[i];
+            selection("remote_force",i,new[]{load.face});
+            var p=groups["remote_force"].ElementAt(i).parameters;
+            Require(AssemblyVectorsMatch(p["location_m"],load.location_m,"remote location") &&
+                AssemblyVectorsMatch(p["force_N"],load.force_N,"remote force") &&
+                AssemblyVectorsMatch(p["moment_Nm"],load.moment_Nm,"remote couple"),"Saved remote load differs from approval.");
         }
     }
 }

@@ -79,9 +79,12 @@ public partial class StaticRunner {
             return new {group.item,group.selection_index,group.component,nodes=group.ids.Length,
                 displacement_extrema_mm=extrema,von_nodal_max_MPa=AssemblyRegionalPeak(group.ids,von,positions,true)};
         }).ToArray();
-        var supportSets=boundaries.Where(item=>item.State==0 && item.Type==AssemblyFixtureType)
+        var supportSets=boundaries.Where(item=>item.State==0 && (item.Type==AssemblyFixtureType || item.Type==AssemblyElasticType))
             .OrderBy(item=>item.Name,StringComparer.Ordinal).Select(item=>{
-                var faces=SavedBoundarySelections(item,null).Cast<IFace2>();
+                var reference=item.Type==AssemblyFixtureType &&
+                    ((ICWRestraint)item).RestraintType==(int)swsRestraintType_e.swsRestraintTypeReferenceGeometry
+                    ? item.GetReferenceGeometry(out code) : null;
+                var faces=SavedBoundarySelections(item,reference).Where(entity=>reference==null || sw.IsSame(reference,entity)!=1).Cast<IFace2>();
                 var nodes=faces.SelectMany(face=>Nodes(mesh,face)).ToArray();
                 Require(nodes.Length>0 && nodes.All(node=>positions.ContainsKey(node.Key) &&
                     node.Value.Zip(positions[node.Key],Close).All(x=>x)),"A support does not match the global mesh: "+item.Name);
@@ -90,7 +93,7 @@ public partial class StaticRunner {
                 var wrench=SumSolidNodalWrench(reactions,support,ids,true);
                 return new {name=item.Name,ids,wrench};
             }).ToArray();
-        Require(supportSets.Length>0,"No active fixed-face reactions in the solved study.");
+        Require(supportSets.Length>0,"No active face-support reactions in the solved study.");
         var union=supportSets.SelectMany(support=>support.ids).Distinct().OrderBy(id=>id).ToArray();
         var supportPositions=union.ToDictionary(id=>id,id=>positions[id]);
         var supportUnion=SumSolidNodalWrench(reactions,supportPositions,union,true);

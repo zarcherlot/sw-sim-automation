@@ -34,6 +34,20 @@ pwsh -NoProfile -File $tool -Action create-assembly-static -InputFile $approved 
 
 执行器检查批准的 CAD 中目标研究名称、持久选区和组件实例，复制并重绑引用。保存新研究并关模后复读实际材料、选区、相互作用、单位、分量开关与合力。在同一复制包内独立加载研究进行划网和求解。每个网格倍率使用新的目录。检查 `mesh.json` 的实际长度和计数以及 `solver.json` 的原生返回码与 CWR 指纹。
 
+## 扩展夹具与载荷
+
+各项可与均布矢量面力组合。所有面字段沿用实例和持久面 ID。没有相应条目时，`fixed_faces`、`face_forces` 和 `bonded_pairs` 可使用空数组。提供可建立静力平衡的外部支承和至少一项载荷或非零强制位移。
+
+| `create` 可选字段 | 输入约定 |
+| --- | --- |
+| `pressure_loads` | 每项包含 `face` 和 `pressure_Pa`。作用于一个平面。正值向内，负值向外。 |
+| `gravity_m_s2` | 整装配重力 `[gx,gy,gz]`。每个实例须有一个实体并保存材料密度。 |
+| `prescribed_displacements` | 每项包含 `face` 和 `translation_mm`。XYZ 分量使用有符号 mm。数值 0 约束该分量，`null` 释放该分量。 |
+| `elastic_supports` | 每项包含一个平面 `face`，以及总法向与切向刚度 `normal_N_m`、`shear_N_m`。 |
+| `remote_loads` | 每项包含一个 `face`、全局作用点 `location_m`、力 `force_N` 和力偶 `moment_Nm`，各向量依 XYZ 排列。使用直接远程载荷。 |
+
+重开时用支承节点并集核算反力和反力矩。调取按夹具列出的带符号反力来检验强制位移和弹性支承。验证远程载荷时，把作用点产生的力臂矩和输入力偶都换算到装配原点。
+
 ## 根据重开记录判定
 
 按[装配验封](saved-assembly-static.md#取值与验封)核对运行输出的清单摘要。把同一批准请求和清单摘要绑定到独立的 `reopen-assembly-static` 请求。分别对支承、粘结两侧和加载面比较带符号位移、应力与反力。给定网格级别的力、力矩残差按批准请求判定。粘结界面的局部应力按相同测区及恢复口径检查网格敏感性。

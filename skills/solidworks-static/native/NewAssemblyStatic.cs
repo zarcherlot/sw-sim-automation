@@ -118,11 +118,7 @@ public partial class StaticRunner {
                 SetLinearIsotropicMaterial(body,create.material);
             }
         }
-        var boundaries=study.LoadsAndRestraintsManager;
-        AddFaceForceSupport(boundaries,fixedFaces);
-        var basis=GlobalXY(doc);
-        for (int i=0;i<loadedFaces.Length;i++)
-            AddVectorFaceForce(boundaries,basis,loadedFaces[i],create.face_forces[i].Item2);
+        AddNewAssemblyBoundaries(doc,study,create);
         var contact=study.ContactManager;
         contact.SetGlobalContact(GlobalAssemblyFree,0);
         for (int i=0;i<pairs.Length;i++) {

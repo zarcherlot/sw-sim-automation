@@ -276,10 +276,12 @@ public partial class StaticRunner {
             string name=item.Name;
             int type=item.Type, state=item.State;
             if (state!=0) return (object)new {name,type,state};
-            bool supported=type==AssemblyFixtureType || type==AssemblyForceType || type==AssemblyGravityType || type==AssemblyPinType;
+            bool supported=type==AssemblyFixtureType || type==AssemblyForceType || type==AssemblyGravityType || type==AssemblyPinType ||
+                input.creation!=null && (type==AssemblyPressureType || type==AssemblyElasticType || type==AssemblyRemoteType);
             Require(supported,"Unsupported active assembly boundary: "+name+" (type "+type+")");
             int refCode=0;
-            object reference=type==AssemblyPinType ? null : item.GetReferenceGeometry(out refCode);
+            object reference=type==AssemblyPinType || type==AssemblyPressureType || type==AssemblyElasticType || type==AssemblyRemoteType
+                ? null : item.GetReferenceGeometry(out refCode);
             var entities=SavedBoundarySelections(item,reference);
             var selections=entities.Where(entity=>reference==null || sw.IsSame(entity,reference)!=1).ToArray();
             string prefix="boundary/"+index;
@@ -293,21 +295,34 @@ public partial class StaticRunner {
                     "Expected two cylindrical pin selections on distinct approved instances: "+name);
                 readback.pins.Add(name,owners);
                 parameters=AssemblyPinParameters((ICWPinConnector)item);
+            } else if (type==AssemblyRemoteType) {
+                Require(selections.Length==1 && selections[0] is IFace2,"Expected one selected face for the remote force.");
+                parameters=wrench=ReadAssemblyRemoteForce((ICWRemoteLoad)item,readback.applied);
             } else {
                 parameters=SavedBoundaryParameters(doc,item);
                 if (type==AssemblyFixtureType) {
-                    Require(((ICWRestraint)item).RestraintType==(int)swsRestraintType_e.swsRestraintTypeFixed &&
+                    var fixture=(ICWRestraint)item;
+                    int restraint=fixture.RestraintType;
+                    bool prescribed=input.creation!=null && restraint==(int)swsRestraintType_e.swsRestraintTypeReferenceGeometry;
+                    Require((restraint==(int)swsRestraintType_e.swsRestraintTypeFixed || prescribed) &&
                         selections.Length>0 && selections.All(s=>s is IFace2 && bodies.ContainsKey(AssemblyEntityInstance(s) ?? "")),
-                        "Expected an active fixed-face fixture: "+name);
+                        "Expected a fixed or approved prescribed face fixture: "+name);
+                    if (prescribed) parameters=ReadAssemblyPrescribedDisplacement(doc,fixture,reference);
                 } else if (type==AssemblyGravityType) {
                     wrench=AssemblyGravityWrenches(doc,item,reference,selections,parts,bodies,density,readback.applied);
+                } else if (type==AssemblyPressureType) {
+                    wrench=AssemblyPressureWrench((SavedPressure)parameters,reference,selections,readback.applied);
+                } else if (type==AssemblyElasticType) {
+                    Require(selections.Length==1 && selections[0] is IFace2 && ((IFace2)selections[0]).IGetSurface().IsPlane(),
+                        "Expected a single planar elastic support: "+name);
                 } else {
                     wrench=AssemblyAppliedForce(doc,item,reference,selections,readback.applied);
                 }
             }
             return new {name,type,state,selected,basis,parameters,wrench};
         }).ToArray();
-        Require(boundaries.Any(b=>b.State==0 && b.Type==AssemblyFixtureType) && boundaries.Any(b=>b.State==0 && (b.Type==AssemblyForceType || b.Type==AssemblyGravityType)),
+        Require(input.creation!=null || (boundaries.Any(b=>b.State==0 && b.Type==AssemblyFixtureType) &&
+            boundaries.Any(b=>b.State==0 && (b.Type==AssemblyForceType || b.Type==AssemblyGravityType))),
             "Assembly equilibrium requires fixed supports and an independently measurable applied load.");
         record.definition=new {study=study.Name,configuration=study.ConfigurationName,study.AnalysisType,study.MeshType,
             component_instances=instances,settings,materials,contacts,boundaries=rows};
