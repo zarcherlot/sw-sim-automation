@@ -23,6 +23,7 @@ public partial class StaticRunner {
         public SolidNodalWrench applied = new SolidNodalWrench();
         public Dictionary<string,ModalInstance> instances;
         public Dictionary<string,string[]> pins = new Dictionary<string,string[]>(StringComparer.Ordinal);
+        public string bolt_name;
     }
 
     static double[] AssemblyGlobalVector(double[] value, IComponent2 component, bool point) {
@@ -284,6 +285,9 @@ public partial class StaticRunner {
             string name=item.Name;
             int type=item.Type, state=item.State;
             if (state!=0) return (object)new {name,type,state};
+            string prefix="boundary/"+index;
+            if (type==AssemblyBoltType && input.creation!=null && input.creation.bolt!=null)
+                return ReadAssemblyBoltDefinition(doc,item,input.creation,readback,ids,prefix);
             bool supported=type==AssemblyFixtureType || type==AssemblyForceType || type==AssemblyGravityType || type==AssemblyPinType ||
                 input.creation!=null && (type==AssemblyPressureType || type==AssemblyElasticType || type==AssemblyRemoteType);
             Require(supported,"Unsupported active assembly boundary: "+name+" (type "+type+")");
@@ -292,7 +296,6 @@ public partial class StaticRunner {
                 ? null : item.GetReferenceGeometry(out refCode);
             var entities=SavedBoundarySelections(item,reference);
             var selections=entities.Where(entity=>reference==null || sw.IsSame(entity,reference)!=1).ToArray();
-            string prefix="boundary/"+index;
             var selected=selections.Select((entity,slot)=>AssemblyDefinitionSelection(doc,entity,0,prefix+"/"+slot,record,ids)).ToArray();
             var basis=reference==null ? null : AssemblyDefinitionSelection(doc,reference,refCode,prefix+"/reference",record,ids);
             object wrench=null, parameters;

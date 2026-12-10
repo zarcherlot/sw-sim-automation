@@ -305,6 +305,25 @@ public partial class StaticRunner {
                 Require(SameDigest(table.Value as string,bundle.files[phase+"/"+table.Key].sha256),
                     "Result table differs: "+phase+"/"+table.Key);
         CheckAssemblyBalance(reopened,input);
+        if (input.creation!=null && input.creation.bolt!=null) {
+            var bolt=record("reopened/bolt-result.json");
+            Require(SameJson(Field(reopened,"bolt"),bolt) &&
+                SameDigest(TextField(bolt,"cwr_sha256"),verified.cwr_hash) &&
+                Number(Field(bolt,"code"),"bolt force return code")==0 &&
+                Number(Field(bolt,"native_step_count"),"published static steps")==1 &&
+                TextField(bolt,"case_kind")== (input.creation.HasExternalLoad ? "working_load" : "preload_only"),
+                "Native bolt force evidence differs from the solved case.");
+            var approvedBolt=input.creation.bolt;
+            foreach (var pair in new[]{new {name="head",end=approvedBolt.head,diameter=approvedBolt.head_mm},
+                                      new {name="nut",end=approvedBolt.nut,diameter=approvedBolt.nut_mm}}) {
+                var bearing=ObjectAt(Field(bolt,pair.name),pair.name);
+                Require(TextField(bearing,"instance")==pair.end.instance &&
+                    TextField(bearing,"approved_edge_id")==pair.end.id &&
+                    Close(Number(Field(bearing,"bearing_radius_m"),"bolt bearing radius"),pair.diameter/2000) &&
+                    ((IList)Field(bearing,"node_ids")).Count>=6,
+                    "Native bolt bearing evidence differs from approval: "+pair.name);
+            }
+        }
         verified.reopened=reopened;
         return verified;
     }

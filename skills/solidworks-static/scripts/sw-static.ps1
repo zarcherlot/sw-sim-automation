@@ -104,6 +104,7 @@ try {
         $sources += Join-Path $native 'ModalAssembly.cs'
         $sources += Join-Path $native 'SavedAssemblyStatic.cs'
         $sources += Join-Path $native 'NewAssemblyStatic.cs'
+        $sources += Join-Path $native 'NewAssemblyBolt.cs'
         $sources += Join-Path $native 'NewAssemblyStaticLoads.cs'
         $sources += Join-Path $native 'MixedAssemblyStatic.cs'
         $sources += Join-Path $native 'AssemblyStaticDefinition.cs'

@@ -151,10 +151,15 @@ public partial class StaticRunner {
                 force_tolerance_N=input.force_tolerance,moment_tolerance_Nm=input.moment_tolerance}};
         var path=Path.Combine(directory,"result.json");
         var contactResult=ReadAssemblyContactResult(doc,study,directory,input);
-        if (contactResult==null) Write(path,result);
+        if (contactResult==null && definition.bolt_name==null) Write(path,result);
         else {
-            var report=ObjectAt(Json.DeserializeObject(Json.Serialize(result)),"assembly contact result");
-            report.Add("local_contact",contactResult);
+            var report=ObjectAt(Json.DeserializeObject(Json.Serialize(result)),"assembly result");
+            if (contactResult!=null) report.Add("local_contact",contactResult);
+            if (definition.bolt_name!=null) {
+                var bolt=ReadAssemblyBoltResults(doc,study,input,definition.bolt_name,positions,digest);
+                Write(Path.Combine(directory,"bolt-result.json"),bolt);
+                report.Add("bolt",bolt);
+            }
             Write(path,report);
         }
     }

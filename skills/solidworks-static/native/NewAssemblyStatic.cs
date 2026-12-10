@@ -40,9 +40,12 @@ public partial class StaticRunner {
                         Require(faceId!=null && AssemblyEntityInstance(face)==part.Name2,"Cannot bind an assembly CAD face.");
                         bool planar=face.IGetSurface().IsPlane();
                         var center=planar ? TrimmedFaceCentroid(face,true).Select(value=>value/1000).ToArray() : null;
+                        var edges=planar ? face.GetEdges() as Array : null;
+                        var circles=edges==null ? new object[0] : edges.Cast<IEdge>().Where(edge=>edge.IGetCurve().IsCircle())
+                            .Select(edge=>AssemblyCircularEdge(doc,edge,part)).ToArray();
                         return new {face_id=faceId,planar,area_m2=face.GetArea(),
                             centroid_m=center==null ? null : AssemblyGlobalVector(center,part,true),
-                            normal=planar ? AssemblyGlobalVector(Numbers(face.Normal),part,false) : null};
+                            normal=planar ? AssemblyGlobalVector(Numbers(face.Normal),part,false) : null,circular_edges=circles};
                     }).ToArray();
                 return new {component=part.Name2,faces=boundary};
             }).ToArray();
@@ -145,6 +148,7 @@ public partial class StaticRunner {
             Write(Path.Combine(directory,"commit-contact.json"),new {code=edit});
             Check(edit,"Commit local surface contact");
         }
+        AddAssemblyBolt(doc,study,create,directory);
         SaveAssemblyStaticCopy(doc,Path.Combine(directory,"save-created.json"));
     }
 }
