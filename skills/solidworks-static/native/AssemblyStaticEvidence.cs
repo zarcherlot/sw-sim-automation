@@ -40,13 +40,14 @@ public partial class StaticRunner {
         public Dictionary<string,object> instances;
         public object face_groups;
         public double scale, force_tolerance, moment_tolerance;
+        public NewAssemblyStaticInputs creation;
 
         public string ModelFile { get { return Path.GetFileName(model); } }
         public string CwrFile { get { return Path.GetFileNameWithoutExtension(model)+"-"+study+".CWR"; } }
     }
 
     static AssemblyStaticInputs ReadAssemblyStaticInputs(Dictionary<string,object> request) {
-        Keys(request,"model model_sha256 study configuration component_sha256 component_instances mesh_scale face_groups balance");
+        Keys(request,"model model_sha256 study configuration component_sha256 component_instances mesh_scale face_groups balance","create");
         var input=new AssemblyStaticInputs {
             model=TextField(request,"model"), model_hash=TextField(request,"model_sha256"),
             study=TextField(request,"study"), configuration=TextField(request,"configuration"),
@@ -77,6 +78,7 @@ public partial class StaticRunner {
         input.force_tolerance=Number(balance["force_tolerance_N"],"force_tolerance_N");
         input.moment_tolerance=Number(balance["moment_tolerance_Nm"],"moment_tolerance_Nm");
         Require(input.force_tolerance>0 && input.moment_tolerance>0,"Balance tolerances must be positive.");
+        if (request.ContainsKey("create")) input.creation=ReadNewAssemblyStaticInputs(request["create"],input);
         return input;
     }
 
@@ -181,10 +183,20 @@ public partial class StaticRunner {
         Require(paths.Count==expectedPaths.Count && expectedPaths.All(pair=>
             pair.Value.SetEquals(((IList)Field(paths,pair.Key)).Cast<object>().OfType<string>())),
             "Persisted reference graph differs from the approved component instances.");
-        var definition=record("definition-source.json");
-        Require(SameJson(definition["definition"],record("definition-work.json")["definition"]) &&
-            SameJson(definition["definition"],record("definition-reopened.json")["definition"]),
-            "Saved study definition differs across the source, copy or reopen.");
+        var definition=record("definition-work.json");
+        if (input.creation==null)
+            Require(SameJson(definition["definition"],record("definition-source.json")["definition"]),
+                "Saved study definition differs from the source.");
+        else {
+            var source=record("creation-source.json");
+            Require(Equals(source["target_study_present"],false) && TextField(source,"configuration")==input.configuration &&
+                SameDigest(TextField(source,"model_sha256"),input.model_hash) &&
+                SameJson(source["component_instances"],ObjectAt(definition["definition"],"definition")["component_instances"]),
+                "New study is not bound to the original CAD and its approved configuration.");
+            CheckNewAssemblyDefinition(input.creation,definition,null);
+        }
+        Require(SameJson(definition["definition"],record("definition-reopened.json")["definition"]),
+            "Saved study definition differs on reopen.");
         var state=ObjectAt(definition["definition"],"study definition");
         Require(TextField(state,"study")==input.study && TextField(state,"configuration")==input.configuration,
             "Study identity differs from the request.");
@@ -226,6 +238,7 @@ public partial class StaticRunner {
         CheckAssemblyBalance(reopened,input);
         return new VerifiedAssemblyStatic {input=input,model=bundle.Local(model),model_hash=bundle.files[model].sha256,
             cwr=cwr,cwr_hash=database.sha256,components=components.ToDictionary(pair=>pair.Key,pair=>(string)pair.Value,
-            StringComparer.OrdinalIgnoreCase),definition=definition,reopened=reopened};
+            StringComparer.OrdinalIgnoreCase),definition=input.creation==null ? record("definition-source.json") : definition,
+            reopened=reopened};
     }
 }

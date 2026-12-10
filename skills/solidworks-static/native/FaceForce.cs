@@ -204,6 +204,10 @@ public partial class StaticRunner {
         Require(study.SolidManager.ComponentCount == 1 && component.SolidBodyCount == 1, "Expected one simulation solid body.");
         var body = component.GetSolidBodyAt(0, out code);
         Check(code, "Read study body");
+        SetLinearIsotropicMaterial(body, input);
+    }
+
+    static void SetLinearIsotropicMaterial(ICWSolidBody body, MaterialInput input) {
         var material = body.GetDefaultMaterial();
         material.MaterialUnits = (int)swsUnit_e.swsUnitSI;
         material.ModelType = (int)swsMaterialModelType_e.swsMaterialModelTypeLinearElasticIsotropic;
@@ -327,21 +331,23 @@ public partial class StaticRunner {
                 "Saved normal force differs from the requested face or load.");
     }
 
+    static void AddVectorFaceForce(ICWLoadsAndRestraintsManager manager, IFeature basis, IFace2 face, double[] vector) {
+        int componentMask = (vector[0] != 0 ? 1 : 0) | (vector[1] != 0 ? 2 : 0) | (vector[2] != 0 ? 4 : 0);
+        int code;
+        // The global XY plane has the identity basis. One native feature carries one total force.
+        manager.AddForce3((int)swsForceType_e.swsForceTypeForceOrMoment,
+            (int)swsSelectionType_e.swsSelectionFaceEdgeVertexPoint, 2, 0, 0, 0, new double[0], new double[0],
+            false, false, 0, 0, componentMask, 0, vector.Concat(new double[3]).ToArray(), false, false,
+            new object[] { face }, basis, false, out code);
+        Check(code, "Add uniform vector face force");
+    }
+
     static void ApplyVectorFaceForces(ICWStudy study, IFeature basis, IFace2[] fixedFaces, IFace2[] loadedFaces,
                                       FaceForceLoad[] loads) {
         var manager = study.LoadsAndRestraintsManager;
         AddFaceForceSupport(manager, fixedFaces);
-        for (int i = 0; i < loads.Length; i++) {
-            var vector = loads[i].force_N;
-            int componentMask = (vector[0] != 0 ? 1 : 0) | (vector[1] != 0 ? 2 : 0) | (vector[2] != 0 ? 4 : 0);
-            int code;
-            // Selected direction in the identity XY plane basis, with one total force per face.
-            manager.AddForce3((int)swsForceType_e.swsForceTypeForceOrMoment,
-                (int)swsSelectionType_e.swsSelectionFaceEdgeVertexPoint, 2, 0, 0, 0, new double[0], new double[0],
-                false, false, 0, 0, componentMask, 0, vector.Concat(new double[3]).ToArray(), false, false,
-                new object[] { loadedFaces[i] }, basis, false, out code);
-            Check(code, "Add uniform vector force to loaded face " + (i + 1));
-        }
+        for (int i = 0; i < loads.Length; i++)
+            AddVectorFaceForce(manager, basis, loadedFaces[i], loads[i].force_N);
 
         var matched = new HashSet<int>();
         foreach (var item in ReadFaceForceBoundaries(manager, fixedFaces, loads.Length)) {

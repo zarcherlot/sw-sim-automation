@@ -213,8 +213,8 @@ public partial class StaticRunner {
             "Expected bonded or free assembly contact.");
         var sets=Enumerable.Range(0,contact.ContactSetCount).Select(i=>{
             var set=contact.GetContactSetAt(i);
-            Require(set.State!=0 || set.ContactSetType==(int)swsContactType_e.swsContactTypeBonded ||
-                set.ContactSetType==(int)swsContactType_e.swsContactTypeFreeOrInsulated,"Unsupported active local contact: "+set.ContactName);
+            Require(set.State!=0 || set.ContactSetType==LocalAssemblyBonded || set.ContactSetType==LocalAssemblyFree,
+                "Unsupported active local contact: "+set.ContactName);
             var source=Enumerable.Range(0,set.SourceEntityCount).Select(j=>{
                 int code;
                 return AssemblyDefinitionSelection(doc,set.GetSourceEntityAt(j,out code),code,

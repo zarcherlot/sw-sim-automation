@@ -169,7 +169,9 @@ public partial class StaticRunner {
             var study=SelectSavedStudy(doc,input.study,input.configuration);
             VerifyAssemblyActiveCwr(study,model,cwr,cwrHash);
             definition=ReadAssemblyStaticDefinition(doc,study,input,components,sourceDefinition);
-            Write(Path.Combine(directory,"definition-reopened.json"),definition.record);
+            string path=Path.Combine(directory,"definition-reopened.json");
+            Write(path,definition.record);
+            if (input.creation!=null) BindNewAssemblyDefinition(doc,input.creation,ReadObject(path));
             Write(Path.Combine(directory,"open-reopened.json"),new {warning});
         });
         // Read results in a clean Simulation document after enumerating saved definition COM objects.
@@ -183,17 +185,30 @@ public partial class StaticRunner {
         Require(SameDigest(Hash(cwr),cwrHash),"Assembly CWR changed after close.");
     }
 
-    static void RerunAssemblyStatic(string requestPath, string directory, ref string stage) {
+    static void RunAssemblyStatic(string requestPath, string directory, bool create, ref string stage) {
         string request=Path.Combine(directory,"request.json");
         File.Copy(requestPath,request);
         var input=ReadAssemblyStaticInputs(ReadObject(request));
+        Require(create==(input.creation!=null),"Use create-assembly-static with an explicit create definition.");
         CheckModalFiles(input.model,input.model_hash,input.files);
         var graph=AssemblyDependencyGraph(input);
         CheckStoredAssemblyReferences(Path.GetDirectoryName(input.model),graph,false);
 
-        stage="read approved study and component instances";
+        stage=create ? "read approved CAD and component instances" : "read approved study and component instances";
         string sourceDefinition=Path.Combine(directory,"definition-source.json");
         WithAssemblyPackage(input.model,input,true,(doc,warning)=>{
+            if (create) {
+                CheckAssemblyStudyAbsent(doc,input);
+                var instances=ModalAssemblyInstances(doc,input.files,input.instances);
+                foreach (var face in input.creation.fixed_faces.Concat(input.creation.face_forces.Select(load=>load.Item1))
+                    .Concat(input.creation.bonded_pairs.SelectMany(pair=>new[]{pair.Item1,pair.Item2})))
+                    ResolveNewAssemblyFace(doc,face);
+                AssemblyStaticFaceGroups(doc,null,new ICWLoadsAndRestraints[0],input.face_groups,instances,null);
+                Write(Path.Combine(directory,"creation-source.json"),new {target_study_present=false,input.configuration,
+                    model_sha256=input.model_hash,component_instances=instances});
+                Write(Path.Combine(directory,"open-source.json"),new {warning});
+                return;
+            }
             var study=SelectSavedStudy(doc,input.study,input.configuration);
             var definition=ReadAssemblyStaticDefinition(doc,study,input,input.files,null);
             AssemblyStaticFaceGroups(doc,study,AssemblyStaticBoundaries(study),input.face_groups,definition.instances,null);
@@ -201,21 +216,34 @@ public partial class StaticRunner {
             Write(Path.Combine(directory,"open-source.json"),new {warning});
         });
         CheckModalFiles(input.model,input.model_hash,input.files);
-        var approvedDefinition=ReadObject(sourceDefinition);
+        var approvedDefinition=create ? null : ReadObject(sourceDefinition);
 
         stage="persist work copy references";
         string work=Path.Combine(directory,"work");
         var components=CopyAssemblyPackage(input,work,graph,directory);
         string model=Path.Combine(work,input.ModelFile), cwr=Path.Combine(directory,input.CwrFile);
         string solvedHash=null;
+        if (create) {
+            stage="create and persist the native study";
+            WithAssemblyPackage(model,input,false,(doc,warning)=>{
+                ModalAssemblyInstances(doc,components,input.instances);
+                PrepareNewAssemblyStudy(doc,input,directory);
+            });
+            Require(AssemblyCwrDigest(directory,cwr,false)==null,"A result database exists before meshing the new study.");
+        }
         stage="verify the copied study";
         string reboundHash=Hash(model);
         AssemblyStaticDefinition workDefinition=null;
         WithAssemblyPackage(model,input,true,(doc,warning)=>{
             var study=SelectSavedStudy(doc,input.study,input.configuration);
             workDefinition=ReadAssemblyStaticDefinition(doc,study,input,components,approvedDefinition);
+            string workDefinitionPath=Path.Combine(directory,"definition-work.json");
+            Write(workDefinitionPath,workDefinition.record);
+            if (create) {
+                approvedDefinition=ReadObject(workDefinitionPath);
+                BindNewAssemblyDefinition(doc,input.creation,approvedDefinition);
+            }
             AssemblyStaticFaceGroups(doc,study,AssemblyStaticBoundaries(study),input.face_groups,workDefinition.instances,null);
-            Write(Path.Combine(directory,"definition-work.json"),workDefinition.record);
             Write(Path.Combine(directory,"open-work.json"),new {warning});
         });
         CheckModalFiles(model,reboundHash,components);
@@ -328,12 +356,14 @@ public partial class StaticRunner {
     }
 
     static partial void RunAssemblyStaticAction(string action, string path, string directory, ref bool handled) {
-        if (action!="rerun-assembly-static" && action!="reopen-assembly-static") return;
+        if (action!="rerun-assembly-static" && action!="reopen-assembly-static" &&
+            action!="create-assembly-static" && action!="inspect-assembly-cad") return;
         handled=true;
         string stage="read approved request";
         try {
-            if (action=="rerun-assembly-static") RerunAssemblyStatic(path,directory,ref stage);
-            else ReplayAssemblyStatic(path,directory,ref stage);
+            if (action=="inspect-assembly-cad") InspectAssemblyCad(path,directory);
+            else if (action=="reopen-assembly-static") ReplayAssemblyStatic(path,directory,ref stage);
+            else RunAssemblyStatic(path,directory,action=="create-assembly-static",ref stage);
         } catch (Exception error) {
             Write(Path.Combine(directory,"failure.json"),new {stage,error.Message,error.HResult});
             throw;
