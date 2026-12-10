@@ -261,6 +261,71 @@ def check_handoff(root, ledger, case, result_path, expected_sha256):
             "verified_files": len(refs) + verified_tools + verified_input_manifest}
 
 
+def artifact_record(base, name):
+    path = local_path(base, name)
+    require(path.is_file(), f"Handoff artifact is not a file: {path}")
+    return {"path": path.relative_to(base).as_posix(), "bytes": path.stat().st_size, "sha256": sha256(path)}
+
+
+def seal_handoff(root, ledger, case, draft_path):
+    attempt = local_path(root, case["attempt_directory"])
+    result = attempt / "case-result.json"
+    require(not result.exists(), f"Handoff already exists: {result}")
+    draft = read_json(local_path(attempt, draft_path))
+    require(set(draft) <= {"scope", "primary_results", "artifacts", "frozen_skill", "approved_dependencies"},
+            "Use artifact paths, frozen skill paths and approved dependency paths in the seal draft")
+    require(isinstance(draft.get("artifacts"), list) and draft["artifacts"], "List at least one attempt artifact")
+    artifacts = [artifact_record(attempt, name) for name in draft["artifacts"]]
+    require(len({item["path"] for item in artifacts}) == len(artifacts), "Duplicate attempt artifact")
+    inputs = local_path(root, case["input_directory"])
+    input_manifest = artifact_record(inputs, "input-manifest.json") | {"root": "approved_input"}
+    input_files = check_inputs(root, case)
+    versions = ledger.get("skill_versions", {})
+    skill_paths = draft.get("frozen_skill", [])
+    require(isinstance(skill_paths, list), "List frozen skill files by manifest path")
+    toolchain = {}
+    if skill_paths or "static_manifest_path" in versions:
+        _, manifest, files = frozen_skill(root, versions)
+        require(all(name in files for name in skill_paths), "Frozen skill file was not recorded in the batch manifest")
+        toolchain.update(frozen_manifest=artifact_record(manifest.parent, manifest.name),
+                         frozen_skill=[files[name] | {"root": "frozen_skill"} for name in skill_paths])
+    dependencies = draft.get("approved_dependencies", {})
+    require(isinstance(dependencies, dict), "Group approved dependency paths by ledger root")
+    runtime_roots = case.get("approved_dependency_roots", {})
+    registered = []
+    for label, names in dependencies.items():
+        require(label in runtime_roots and label not in {"frozen_skill", "approved_input"},
+                f"Unknown approved dependency root: {label}")
+        require(isinstance(names, list), f"List approved dependencies for {label}")
+        pinned = runtime_roots[label]["files"]
+        require(all(name in pinned for name in names), f"Dependency was not pinned for this case: {label}")
+        base = local_path(root.parent, runtime_roots[label]["directory"])
+        for name in names:
+            path = local_path(base, name)
+            registered.append({"root": label, "path": name, "bytes": path.stat().st_size, "sha256": pinned[name]})
+    if registered:
+        toolchain["approved_dependencies"] = registered
+    handoff = {key: draft[key] for key in ("scope", "primary_results") if key in draft}
+    handoff.update(schema_version=1, task_id=case["task_id"], status="sealed", sealed_utc=timestamp(),
+                   input_manifest_sha256=input_manifest["sha256"], input_manifest=input_manifest,
+                   input_files=input_files, toolchain=toolchain, artifacts=artifacts)
+
+    pending = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=attempt,
+                                prefix=".handoff-", suffix=".tmp", delete=False) as stream:
+            pending = Path(stream.name)
+            json.dump(handoff, stream, ensure_ascii=False, indent=2, allow_nan=False)
+            stream.write("\n")
+        digest = sha256(pending)
+        checked = check_handoff(root, ledger, case, pending, digest)
+        os.link(pending, result)
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
+    return checked | {"path": result.as_posix()}
+
+
 def begin_dispatch(args, ledger, case, root):
     require(case["stage"] == "prepared", "Case is already dispatched. Use next to recover it.")
     require(case.get("title") and case.get("attempt"), "Record a unique title and attempt before dispatch")
@@ -572,7 +637,8 @@ def main():
         "record-consolidation": record_consolidation,
     }
     parsers = {}
-    for action in (*operations, "check-handoff"):
+    readonly_ledger_actions = ("check-handoff", "seal-handoff")
+    for action in (*operations, *readonly_ledger_actions):
         parsers[action] = commands.add_parser(action)
         parsers[action].add_argument("task_id")
     thread = parsers["record-thread"]
@@ -599,6 +665,7 @@ def main():
     parsers["retry-review"].add_argument("--reason", required=True)
     parsers["check-handoff"].add_argument("result", type=Path)
     parsers["check-handoff"].add_argument("sha256")
+    parsers["seal-handoff"].add_argument("draft", type=Path)
     parsers["record-verification"].add_argument("receipt", type=Path)
     parsers["record-score"].add_argument("comparison", type=Path)
     parsers["record-review-results"].add_argument("comparison", type=Path)
@@ -610,10 +677,13 @@ def main():
     if args.command == "next":
         ledger = read_json(path)
         output = next_action(ledger)
-    elif args.command == "check-handoff":
+    elif args.command in readonly_ledger_actions:
         ledger = read_json(path)
         case = find_case(ledger, args.task_id)
-        output = check_handoff(path.parent, ledger, case, args.result, args.sha256)
+        if args.command == "check-handoff":
+            output = check_handoff(path.parent, ledger, case, args.result, args.sha256)
+        else:
+            output = seal_handoff(path.parent, ledger, case, args.draft)
     else:
         with edit_ledger(path) as ledger:
             require(next_action(ledger).get("task_id") == args.task_id,
@@ -624,7 +694,7 @@ def main():
             ledger["status"] = "completed" if output["action"] == "complete" else "running"
             if output["action"] == "complete":
                 ledger["workflow_completed_utc"] = timestamp()
-    if args.command != "check-handoff":
+    if args.command not in readonly_ledger_actions:
         tracker = update_experiment_tracker(path, ledger)
         if tracker:
             output["excel_refresh"] = tracker

@@ -94,6 +94,46 @@ class BatchStateTests(unittest.TestCase):
         self.assertEqual(result.returncode, code, result.stderr)
         return json.loads(result.stdout) if code == 0 else result.stderr
 
+    def test_seal_handoff_uses_ledger_paths_and_rejects_unapproved_files(self):
+        attempt = Path(self.first["attempt_directory"])
+        result = attempt / "case-result.json"
+        skill = write(self.root / "runtime" / "frozen" / "definition.json", {"version": 1})
+        manifest = write(skill.parent.parent / "manifest.json", {"files": [
+            {"path": skill.name, "bytes": skill.stat().st_size, "sha256": digest(skill)},
+        ]})
+        solver = write(self.root / "runtime" / "solver.json", {"version": 2})
+        case = self.first | {"approved_dependency_roots": {"solver": {
+            "directory": solver.parent.relative_to(self.root.parent).as_posix(), "files": {solver.name: digest(solver)},
+        }}}
+        ledger = {"schema_version": 1, "cases": [case], "skill_versions": {
+            "static_frozen_path": str(skill.parent), "static_manifest_path": str(manifest),
+            "static_manifest_sha256": digest(manifest),
+        }}
+        write(self.ledger, ledger)
+        old = json.loads(result.read_bytes())
+        old["toolchain"] = {"frozen_manifest": {"path": "runtime/manifest.json", "sha256": digest(manifest)}}
+        write(result, old)
+        self.assertIn("runtime", self.run_cli("check-handoff", case["task_id"], result, digest(result), code=2))
+        result.unlink()
+
+        payload = {"artifacts": ["displacement-audit.json"], "frozen_skill": [skill.name],
+                   "approved_dependencies": {"solver": [solver.name]}}
+        draft = write(attempt / "draft.json", payload | {"artifacts": [str(skill)]})
+        self.assertIn("outside", self.run_cli("seal-handoff", case["task_id"], draft, code=2))
+        write(draft, payload | {"approved_dependencies": {"solver": [manifest.name]}})
+        self.assertIn("not pinned", self.run_cli("seal-handoff", case["task_id"], draft, code=2))
+        write(draft, payload)
+        original = solver.read_bytes()
+        solver.write_bytes(b"wrong build")
+        self.assertIn("artifact differs", self.run_cli("seal-handoff", case["task_id"], draft, code=2))
+        self.assertFalse(result.exists())
+        solver.write_bytes(original)
+        sealed = self.run_cli("seal-handoff", case["task_id"], draft)
+        self.assertEqual(sealed, self.run_cli("check-handoff", case["task_id"], result, digest(result)))
+        self.assertEqual(sealed["verified_files"], 5)
+        self.assertEqual(json.loads(result.read_bytes())["toolchain"]["frozen_manifest"]["path"], manifest.name)
+        self.assertIn("already exists", self.run_cli("seal-handoff", case["task_id"], draft, code=2))
+
     def test_handoff_can_repeat_the_pinned_input_list(self):
         self.setup_ledger(self.first)
         result = Path(self.first["attempt_directory"]) / "case-result.json"
