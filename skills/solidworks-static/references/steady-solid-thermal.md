@@ -36,6 +36,25 @@ python -B scripts/steady_solid_thermal.py nodes.csv elements.csv request.json --
 
 `base_reaction_in_W` 沿用既有字段，表示所有定温区域输入实体的总功率。多区时另核对每区的独占节点热反力及共享行热反力，避免把同一节点重复计量。与各边界流出功率合计和自由节点残差交叉核对。一个节点同时在定温面和对流面时，`film_on_fixed_rows_W` 包含该定温行的对流贡献。对照其他软件的热反力表时先核实该贡献的口径。
 
+## 温度场移交热应力
+
+在 `read-thermal` 的批准请求提供 `solid_mesh_cwr` 和 `solid_mesh_cwr_sha256`。工具独立重开高质量单实体热网格，将 CAD 面的持久引用、面积及网格节点写入 `thermal-solid-mesh.json`，并输出 `nodes.csv` 和 `tet10.csv`。原生求解授权失败时，保留求解返回码、建网时和求解后的 CWR 指纹。原生网格可与独立计算的温度场一起使用，分别标明来源。
+
+用同一网格运行上节的独立稳态求解并开启 `--fields`。热弹性移交使用 [thermoelastic_ccx.py](../scripts/thermoelastic_ccx.py)，请求字段如下。
+
+| 字段 | 取值约定 |
+| --- | --- |
+| `mesh_manifest_sha256` | 原生热网格清单摘要。 |
+| `temperature_receipt_sha256` 和 `temperature_sha256` | 稳态导热报告和节点温度表摘要。报告绑定同一网格。 |
+| `young_Pa`、`poisson`、`expansion_per_K`、`zero_strain_temperature_K` | 线性各向同性材料和零应变温度。 |
+| `fixtures` | 每条夹具给出清单中零基 `face_index`，及全局平移 `directions` 的子集，例如 `["X"]`。所有夹具均为零位移。 |
+
+```powershell
+python -B $thermalTransfer $nativeArchive $temperatureCsv $thermalReport $request $newRun $ccx --ccx-sha256 $approvedSolverSha
+```
+
+移交报告绑定原始 CWR、稳态温度、实际结构求解器、C3D10 输入和 FRD，核对输出温度与传入温度。用指定位置的带符号应力与位移检查膨胀，并对全身反力和原点力矩核对平衡。均匀升温控制件可用端面限轴向和两个横向对称面的解析解。非均匀场以及接触、温变或不可逆材料的等价性按相应工况单独验证。
+
 ## 尖端取值与发布比对
 
 ### 表面对环境辐射与端部热流

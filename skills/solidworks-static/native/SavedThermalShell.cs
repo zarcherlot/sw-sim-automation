@@ -128,7 +128,10 @@ public partial class StaticRunner {
         string archived = Path.Combine(directory,"request.json");
         File.Copy(requestPath,archived);
         var req = ReadObject(archived);
-        Keys(req,"model model_sha256 study configuration","probe_points_m include_edge_nodes");
+        Keys(req,"model model_sha256 study configuration","probe_points_m include_edge_nodes solid_mesh_cwr solid_mesh_cwr_sha256");
+        bool exportSolid=req.ContainsKey("solid_mesh_cwr");
+        Require(exportSolid==req.ContainsKey("solid_mesh_cwr_sha256") && (!exportSolid || !shellOnly),
+            "Solid thermal mesh evidence requires both the CWR path and SHA-256 on read-thermal.");
         object include;
         bool hasEdgeOption=req.TryGetValue("include_edge_nodes",out include);
         Require(!hasEdgeOption || include is bool,"include_edge_nodes must be Boolean");
@@ -206,5 +209,41 @@ public partial class StaticRunner {
             });
         } finally { if(owned) sw.CloseDoc(doc.GetTitle()); }
         Require(SameDigest(Hash(model),hash),"Read-only thermal study CAD changed");
+        if (exportSolid)
+            ArchiveSavedThermalSolidMesh(model,hash,name,config,TextField(req,"solid_mesh_cwr"),
+                TextField(req,"solid_mesh_cwr_sha256"),directory);
+    }
+
+    static void ArchiveSavedThermalSolidMesh(string model,string modelDigest,string name,string configuration,
+                                              string cwr,string cwrDigest,string directory) {
+        Require(Path.IsPathRooted(cwr),"Provide the absolute thermal CWR path.");
+        bool owned;
+        var doc=OpenPart(model,true,out owned);
+        try {
+            Require(owned,"Close the original part before exporting the saved thermal mesh.");
+            var study=SelectStudyByIdentity(doc,(int)swsAnalysisStudyType_e.swsAnalysisStudyTypeThermal,name,configuration,
+                item=>item.MeshType==(int)swsMeshType_e.swsMeshTypeSolid);
+            string current=BoundStudyCwr(study.ThermalStudyOptions.ResultFolder,model,name,cwr);
+            VerifyStudyCwr(current,cwr,cwrDigest);
+            var mesh=study.Mesh;
+            Require(mesh.Quality==(int)swsMeshQuality_e.swsMeshQualityHigh && mesh.NodeCount>0 && mesh.ElementCount>0,
+                "Expected a saved solid Tet10 thermal mesh.");
+            var bodies=Bodies(doc);
+            Require(bodies.Length==1,"The saved thermal mesh export requires one solid body.");
+            string nodes=Path.Combine(directory,"nodes.csv"), elements=Path.Combine(directory,"tet10.csv");
+            ExportTet10Tables(mesh,ReadTet10NodeTable(mesh),nodes,elements);
+            var boundaries=Faces(bodies[0]).Select(face=>new {
+                face=DescribeSelection(doc,face), area_m2=face.GetArea(),
+                native_node_ids=Nodes(mesh,face).Keys.OrderBy(id=>id).ToArray()
+            }).ToArray();
+            var properties=Numbers(bodies[0].GetMassProperties(1));
+            Require(properties.Length==12 && properties[3]>0,"Expected positive CAD solid volume.");
+            Write(Path.Combine(directory,"thermal-solid-mesh.json"),new {schema_version=1,model,model_sha256=modelDigest,
+                cwr=current,cwr_sha256=cwrDigest,study=name,configuration,mesh.NodeCount,mesh.ElementCount,mesh.MeshState,
+                representation="Tet10",cad_volume_m3=properties[3],boundaries,
+                nodes_sha256=Hash(nodes),elements_sha256=Hash(elements)});
+        } finally { if(owned) sw.CloseDoc(doc.GetTitle()); }
+        Require(SameDigest(Hash(model),modelDigest) && SameDigest(Hash(cwr),cwrDigest),
+            "Read-only export changed the thermal model or CWR.");
     }
 }
