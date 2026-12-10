@@ -356,11 +356,15 @@ public partial class StaticRunner {
 
     static partial void RunAssemblyStaticAction(string action, string path, string directory, ref bool handled) {
         if (action!="rerun-assembly-static" && action!="reopen-assembly-static" &&
-            action!="create-assembly-static" && action!="inspect-assembly-cad") return;
+            action!="create-assembly-static" && action!="inspect-assembly-cad" && action!="read-mixed-assembly-static") return;
         handled=true;
         string stage="read approved request";
         try {
             if (action=="inspect-assembly-cad") InspectAssemblyCad(path,directory);
+            else if (action=="read-mixed-assembly-static") {
+                stage="reopen the pinned mixed assembly study";
+                ReadMixedAssemblyStatic(path,directory);
+            }
             else if (action=="reopen-assembly-static") ReplayAssemblyStatic(path,directory,ref stage);
             else RunAssemblyStatic(path,directory,action=="create-assembly-static",ref stage);
         } catch (Exception error) {
