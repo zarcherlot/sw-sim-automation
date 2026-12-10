@@ -135,8 +135,8 @@ public partial class StaticRunner {
             Keys(pair,"source target friction_coefficient");
             result.contact=new AssemblyNoPenetrationPair {source=face(pair["source"]),target=face(pair["target"]),
                 coefficient=Number(pair["friction_coefficient"],"friction_coefficient")};
-            Require(result.contact.source.instance!=result.contact.target.instance && result.contact.coefficient>=0,
-                "No-penetration contact requires two distinct instances and a nonnegative friction coefficient.");
+            Require(result.contact.source.instance!=result.contact.target.instance && result.contact.coefficient>=0 &&
+                result.contact.coefficient<=1,"No-penetration contact requires distinct instances and a coefficient from 0 to 1.");
         }
         Require(result.fixed_faces.Length+result.elastic.Length+result.prescribed.Length>0,"Provide a supported external restraint.");
         Require(result.face_forces.Length+result.pressures.Length+result.remote.Length>0 || result.gravity!=null ||

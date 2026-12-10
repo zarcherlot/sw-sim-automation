@@ -140,7 +140,7 @@ public partial class StaticRunner {
             set.ContactSetBeginEdit();
             set.Options=(int)swsNoPenetrationOption_e.swsNoPenetrationOptionSurfaceToSurface;
             set.IncludeFriction2=create.contact.coefficient>0;
-            if (set.IncludeFriction2) set.FrictionValue=create.contact.coefficient;
+            if (create.contact.coefficient>0) set.FrictionValue=create.contact.coefficient;
             int edit=set.ContactSetEndEdit();
             Write(Path.Combine(directory,"commit-contact.json"),new {code=edit});
             Check(edit,"Commit local surface contact");
