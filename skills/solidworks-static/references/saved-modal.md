@@ -144,7 +144,7 @@ python -X utf8 -B $modalBenchmark $inputDirectory $newOutput pressure-psd projec
 
 ## 装配实体频率研究
 
-对所有引用均已获批且与装配源文件同目录的直接零件装配，使用 `sw-static.ps1 -Action modal-assembly -InputFile $request -OutputDirectory $fresh`。请求含 `operation`、绝对路径 `model`、`model_sha256`、`study`、`configuration` 及 `component_sha256`。按唯一零件文件名登记摘要，按装配实例名在 `component_instances` 中分别登记 `file`、`configuration` 和 16 项 `transform`。同一零件有多个实例时，每个实例保留自己的配置与变换。
+对全部活动引用均已批准的装配工作包，使用 `sw-static.ps1 -Action modal-assembly -InputFile $request -OutputDirectory $fresh`。请求含 `operation`、绝对路径 `model`、`model_sha256`、`study`、`configuration` 及 `component_sha256`。依赖可分目录并包含子装配，同一零件的不同实例按完整实例名记录。[装配依赖与实例](runtime.md#装配依赖与实例)
 
 - `inspect` 从隔离副本读回实例、保存材料、选面、参考几何和全局接触信息。按批准装配或独立只读核查确认 `definition.json` 的实例清单。
 - `mesh` 需要确认后的 `component_instances` 和 `mesh_scale`。入口从源文件另建副本，保存后重开同一 CWR，逐档登记原生的实时与重开网格。CWR 范围为 `mesh only`。
@@ -175,7 +175,9 @@ python -X utf8 -B $modalBenchmark $approvedInputs $attempt verify $reportedSha $
 
 梁截面校核从原生质心惯量和线单元验证纵向中线，交叉处按候选方向的惯量区分。轻微偏心的端部切口只有在平行轴项落在惯量容差内时才可沿用直梁模型。候选中线在空间上仍有歧义时，先提供可区分的原生线网格。`spectrum.json` 的 `cad_section_binding` 记录各体的轴向、质心偏移及截面量测。直梁的弯曲族按已核对的纵向投影识别。
 
-梁参考平面夹具在 `supports[].dofs` 登记保存的局部平移和转角分量。全谱和弯曲族根据已读回的正交参考平面，将与模型轴平行的受限分量映射到全局轴。`spectrum.json` 的 `constraints` 使用全局自由度。受限分量斜交模型轴或缺少可核对的参考平面时，独立梁入口会要求补充可移交的支承条件。
+梁支承优先用批准的 `points_m` 绑定实际节点。多杆交汇处同时登记 `joint_valence`。单一直梁的 `at` 支持 `start`、`end` 和 `ends`，用线单元连通关系和量测中线确定两端。可用 `axis_direction` 给出与中线平行的全局单位向量，小投影端为 `start`。省略时以绝对分量最大的全局轴正向确定端点顺序。历史 `square_xy_corners` 卡仍可重放。
+
+参考平面夹具的 `supports` 项在 `dofs` 登记保存的局部平移和转角分量。全谱和弯曲族按已读回的正交参考平面移交这些约束。`spectrum.json` 的 `constraints` 记录全局轴自由度，`oblique_constraints_global` 记录斜向约束在全局六自由度上的系数。特征方程在支承允许的位移与转角空间中求解，回算振型的约束残差。按全局 XY 分离的专项振型族仍要求分块可验证的全局参考轴。
 
 默认尺度为 1.00 和 0.75。需要加密时选用同一工况的 `--study`，保留此前各档。独立验封检查输入和各工件摘要、重开后的网格、可重建的 CalculiX 输入、频率和节点振型，同时按同一取值口径比较最细两个网格。梁工况重复组装刚度和质量矩阵并检查频谱。对称的重根用已批准的模态组核对；刚体模态与弹性模态分别记录。
 

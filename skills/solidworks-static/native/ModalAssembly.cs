@@ -22,16 +22,27 @@ public partial class StaticRunner {
         return string.Equals(Path.GetFullPath(first),Path.GetFullPath(second),StringComparison.OrdinalIgnoreCase);
     }
 
+    static bool AssemblyFileType(string file, string extension) {
+        return string.Equals(Path.GetExtension(file),extension,StringComparison.OrdinalIgnoreCase);
+    }
+
+    static string AssemblyRelativeFile(string value) {
+        var segments=value.Replace('\\','/').Split('/');
+        Require(segments.All(part=>part.Length>0 && part.IndexOfAny(Path.GetInvalidFileNameChars())<0 &&
+            !part.EndsWith(".") && part==part.Trim()) &&
+            (AssemblyFileType(value,".sldprt") || AssemblyFileType(value,".sldasm")),
+            "Expected a relative SLDPRT or SLDASM path under the assembly directory: "+value);
+        return string.Join("/",segments);
+    }
+
     static Dictionary<string,string> ModalComponentFiles(Dictionary<string,object> request) {
         var files=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
         foreach (var entry in ObjectAt(request["component_sha256"],"component_sha256")) {
-            Require(Path.GetFileName(entry.Key)==entry.Key &&
-                string.Equals(Path.GetExtension(entry.Key),".sldprt",StringComparison.OrdinalIgnoreCase),
-                "Component fingerprints must be keyed by local part file name.");
-            Require(!files.ContainsKey(entry.Key),"Duplicate component file name: "+entry.Key);
+            string file=AssemblyRelativeFile(entry.Key);
+            Require(!files.ContainsKey(file),"Duplicate component path: "+entry.Key);
             var fingerprint=entry.Value as string;
             Require(SameDigest(fingerprint,fingerprint),"Invalid component SHA-256: "+entry.Key);
-            files.Add(entry.Key,fingerprint);
+            files.Add(file,fingerprint);
         }
         Require(files.Count>0,"At least one approved component file is required.");
         return files;
@@ -40,27 +51,56 @@ public partial class StaticRunner {
     static void CheckModalFiles(string model, string digest, Dictionary<string,string> files) {
         Require(SameDigest(Hash(model),digest),"Assembly fingerprint differs: "+model);
         foreach (var entry in files) {
-            var path=Path.Combine(Path.GetDirectoryName(model),entry.Key);
+            var path=Path.GetDirectoryName(model);
+            foreach (var segment in entry.Key.Split('/')) {
+                path=Path.Combine(path,segment);
+                Require((File.GetAttributes(path) & FileAttributes.ReparsePoint)==0,
+                    "Component paths must stay inside the approved assembly directory: "+entry.Key);
+            }
+            Require(!SameModalPath(path,model),"The root assembly cannot be listed as a component.");
             Require(SameDigest(Hash(path),entry.Value),"Component fingerprint differs: "+path);
         }
     }
 
+    static IEnumerable<IComponent2> ActiveAssemblyComponents(IComponent2 assembly) {
+        var children=assembly.GetChildren() as Array;
+        if (children==null) yield break;
+        foreach (var component in children.Cast<IComponent2>()) {
+            if (component.IsSuppressed()) continue;
+            yield return component;
+            if (AssemblyFileType(component.GetPathName(),".sldasm")) {
+                foreach (var child in ActiveAssemblyComponents(component)) yield return child;
+            }
+        }
+    }
+
+    static IComponent2[] ActiveAssemblyComponents(IModelDoc2 doc) {
+        var root=doc.ConfigurationManager.ActiveConfiguration.GetRootComponent3(false) as IComponent2;
+        Require(root!=null,"The active assembly configuration has no resolved component tree.");
+        return ActiveAssemblyComponents(root).OrderBy(c=>c.Name2,StringComparer.Ordinal).ToArray();
+    }
+
     static Dictionary<string,ModalInstance> ModalAssemblyInstances(IModelDoc2 doc, Dictionary<string,string> files,
-            Dictionary<string,object> declared) {
-        var raw=((IAssemblyDoc)doc).GetComponents(true) as Array;
-        Require(raw!=null,"The assembly has no resolved part instances.");
-        var folder=Path.GetDirectoryName(doc.GetPathName());
+            Dictionary<string,object> declared, IComponent2[] components=null) {
+        string folder=Path.GetDirectoryName(Path.GetFullPath(doc.GetPathName())).TrimEnd('\\','/')+Path.DirectorySeparatorChar;
         var actual=new Dictionary<string,ModalInstance>(StringComparer.Ordinal);
         var usedFiles=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var component in raw.Cast<IComponent2>().OrderBy(c=>c.Name2,StringComparer.Ordinal)) {
+        foreach (var component in components ?? ActiveAssemblyComponents(doc)) {
             string instance=component.Name2, path=component.GetPathName();
-            string file=Path.GetFileName(path), configuration=component.ReferencedConfiguration;
             var loaded=component.GetModelDoc2() as IModelDoc2;
-            Require(!actual.ContainsKey(instance) && !component.IsSuppressed() && loaded!=null &&
-                !string.IsNullOrWhiteSpace(file) && files.ContainsKey(file) &&
-                SameModalPath(path,Path.Combine(folder,file)) && SameModalPath(path,loaded.GetPathName()),
-                "Unapproved or unresolved component instance: "+instance);
-            var transform=Numbers(component.Transform2.ArrayData);
+            Require(!actual.ContainsKey(instance) && !component.IsVirtual && loaded!=null &&
+                Path.IsPathRooted(path) && !string.IsNullOrEmpty(loaded.GetPathName()) &&
+                SameModalPath(path,loaded.GetPathName()),
+                "Unresolved or unsaved component instance: "+instance);
+            path=Path.GetFullPath(path);
+            Require(path.StartsWith(folder,StringComparison.OrdinalIgnoreCase),
+                "Component loaded outside the approved assembly directory: "+instance+" -> "+path);
+            string file=AssemblyRelativeFile(path.Substring(folder.Length));
+            Require(files.ContainsKey(file),"Component path is not approved: "+instance+" -> "+file);
+            string configuration=component.ReferencedConfiguration;
+            var placementTransform=component.Transform2;
+            Require(placementTransform!=null,"Missing component placement: "+instance);
+            var transform=Numbers(placementTransform.ArrayData);
             Require(transform.Length==16 && transform.All(Finite),"Invalid component placement: "+instance);
             if (declared!=null) {
                 Require(declared.ContainsKey(instance),"Unexpected component instance: "+instance);
@@ -68,7 +108,7 @@ public partial class StaticRunner {
                 Keys(expected,"file configuration transform");
                 NumberArray(expected["transform"],"transform",16);
                 var placement=((IList)expected["transform"]).Cast<object>().Select(v=>Number(v,"transform"));
-                Require(string.Equals(file,TextField(expected,"file"),StringComparison.OrdinalIgnoreCase) &&
+                Require(string.Equals(file,AssemblyRelativeFile(TextField(expected,"file")),StringComparison.OrdinalIgnoreCase) &&
                     configuration==TextField(expected,"configuration"),
                     "Component file or configuration differs: "+instance);
                 Require(transform.Zip(placement,(a,b)=>Math.Abs(a-b)).All(d=>d<=1e-10),
@@ -77,18 +117,21 @@ public partial class StaticRunner {
             actual.Add(instance,new ModalInstance {file=file,configuration=configuration,transform=transform});
             usedFiles.Add(file);
         }
+        Require(actual.Values.Any(component=>AssemblyFileType(component.file,".sldprt")),
+            "The active assembly configuration contains no resolved part instances.");
         Require(usedFiles.SetEquals(files.Keys),"Approved component files differ from the loaded file set.");
         Require(declared==null || declared.Count==actual.Count,"Approved component instance inventory differs.");
         return actual;
     }
 
-    static IModelDoc2 OpenModalAssembly(string path, bool readOnly, out int warning) {
+    static IModelDoc2 OpenModalAssembly(string path, string configuration, bool readOnly, out int warning) {
         Require(sw.GetOpenDocumentByName(path)==null,"Close the assembly work copy before this operation.");
         int error=0;
         warning=0;
-        int options=(int)swOpenDocOptions_e.swOpenDocOptions_Silent;
+        int options=(int)(swOpenDocOptions_e.swOpenDocOptions_Silent |
+            swOpenDocOptions_e.swOpenDocOptions_OverrideDefaultLoadLightweight);
         if (readOnly) options|=(int)swOpenDocOptions_e.swOpenDocOptions_ReadOnly;
-        var doc=sw.OpenDoc6(path,(int)swDocumentTypes_e.swDocASSEMBLY,options,"",ref error,ref warning);
+        var doc=sw.OpenDoc6(path,(int)swDocumentTypes_e.swDocASSEMBLY,options,configuration,ref error,ref warning);
         Require(doc!=null,"Unable to open the saved assembly: "+error);
         try {
             Require(error==0 && SameModalPath(path,doc.GetPathName()),"SOLIDWORKS did not open the requested assembly.");
@@ -243,19 +286,22 @@ public partial class StaticRunner {
             model=Path.Combine(work,Path.GetFileName(source));
             File.Copy(source,model);
             File.SetAttributes(model,FileAttributes.Normal);
-            foreach (string file in files.Keys)
-                File.Copy(Path.Combine(Path.GetDirectoryName(source),file),Path.Combine(work,file));
+            foreach (string file in files.Keys) {
+                string destination=Path.Combine(work,file);
+                Directory.CreateDirectory(Path.GetDirectoryName(destination));
+                File.Copy(Path.Combine(Path.GetDirectoryName(source),file),destination);
+            }
             CheckModalFiles(model,sourceHash,files);
         }
         string cwr=null, cwrHash=null;
         object live=null, reopened=null;
         int openWarnings, reopenWarnings=0;
         stage="open assembly and verify instances";
-        var doc=OpenModalAssembly(model,operation!="mesh",out openWarnings);
+        var doc=OpenModalAssembly(model,configuration,operation!="mesh",out openWarnings);
         string title=doc.GetTitle();
         try {
-            var instances=ModalAssemblyInstances(doc,files,declared);
             var study=SelectAdvancedModeStudy(doc,studyName,configuration);
+            var instances=ModalAssemblyInstances(doc,files,declared);
             Require(study.MeshType==0,"Expected a saved solid frequency study.");
             stage="read saved study definition";
             Write(Path.Combine(directory,"definition.json"),ModalAssemblyDefinition(doc,study,instances));
@@ -288,11 +334,11 @@ public partial class StaticRunner {
         if (operation=="mesh") {
             cwrHash=Hash(cwr);
             stage="reopen meshed assembly and verify instances";
-            doc=OpenModalAssembly(model,true,out reopenWarnings);
+            doc=OpenModalAssembly(model,configuration,true,out reopenWarnings);
             title=doc.GetTitle();
             try {
-                var instances=ModalAssemblyInstances(doc,files,declared);
                 var study=SelectAdvancedModeStudy(doc,studyName,configuration);
+                var instances=ModalAssemblyInstances(doc,files,declared);
                 Require(study.MeshType==0,"Reopened assembly mesh type differs.");
                 stage="read reopened study definition";
                 Write(Path.Combine(directory,"definition-reopened.json"),ModalAssemblyDefinition(doc,study,instances));
@@ -357,18 +403,19 @@ public partial class StaticRunner {
         return new {item.Name,item.Type,item.State,reported_entity_count=count,selections};
     }
 
-    static object AssemblyStaticGeometry(IModelDoc2 doc, string digest, out object status) {
+    static object AssemblyStaticGeometry(IComponent2[] components, string digest, out object status) {
         try {
-            var components=(Array)((IAssemblyDoc)doc).GetComponents(true);
+            var parts=components.Where(component=>AssemblyFileType(component.GetPathName(),".sldprt")).ToArray();
             var solids=new List<IBody2>();
-            foreach (var component in components.Cast<IComponent2>()) {
+            foreach (var component in parts) {
                 object bodyInfo;
                 var bodies=component.GetBodies3((int)swBodyType_e.swSolidBody,out bodyInfo) as Array;
                 Require(bodies!=null && bodies.Length>0,"No solid CAD bodies were returned for "+component.Name2);
                 solids.AddRange(bodies.Cast<IBody2>());
             }
             var identity=PartGeometryIdentity(solids.ToArray(),new IBody2[0],digest);
-            status=new {status="read",scope="direct_instance_solid_boundaries",instances=components.Length,bodies=solids.Count};
+            string scope=parts.Length==components.Length ? "direct_instance_solid_boundaries" : "active_part_instance_solid_boundaries";
+            status=new {status="read",scope,instances=parts.Length,bodies=solids.Count};
             return identity;
         } catch (Exception error) {
             if (!(error is COMException) && !(error is InvalidDataException)) throw;
@@ -441,6 +488,7 @@ public partial class StaticRunner {
                 "Provide the CWR and its digest for field and mesh-node readback.");
         Require(Path.IsPathRooted(model) && Path.GetExtension(model).Equals(".sldasm",StringComparison.OrdinalIgnoreCase),
                 "Expected an absolute saved SLDASM path.");
+        model=Path.GetFullPath(model);
         string cwr=fields ? TextField(request,"cwr") : null, cwrHash=fields ? TextField(request,"cwr_sha256") : null;
         Require(!fields || (Path.IsPathRooted(cwr) && Path.GetExtension(cwr).Equals(".cwr",StringComparison.OrdinalIgnoreCase)
                            && SameDigest(Hash(cwr),cwrHash)),"Expected the approved assembly CWR and its SHA-256.");
@@ -451,16 +499,17 @@ public partial class StaticRunner {
         bool includeBoundaries=SolidFieldsFlag(request,"include_boundary_inventory");
         int warning;
         var previous=sw.IActiveDoc2;
-        var doc=OpenModalAssembly(model,true,out warning);
+        var doc=OpenModalAssembly(model,config,true,out warning);
         object readback;
         try {
             var study=SelectStudyByIdentity(doc,(int)swsAnalysisStudyType_e.swsAnalysisStudyTypeStatic,name,config);
             var options=study.StaticStudyOptions;
             Require(study.MeshType==(int)swsMeshType_e.swsMeshTypeSolid && !options.LargeDisplacement2,
                     "This readback requires saved small-displacement assembly solids.");
-            var instances=ModalAssemblyInstances(doc,files,declared);
+            var components=ActiveAssemblyComponents(doc);
+            var instances=ModalAssemblyInstances(doc,files,declared,components);
             object geometryStatus;
-            var geometry=AssemblyStaticGeometry(doc,modelHash,out geometryStatus);
+            var geometry=AssemblyStaticGeometry(components,modelHash,out geometryStatus);
             var boundaries=includeBoundaries || request.ContainsKey("face_groups") ? AssemblyStaticBoundaries(study) : null;
             var inventory=includeBoundaries ? boundaries.Select(item=>AssemblyStaticBoundaryInventory(doc,item)).ToArray() : null;
             object results=null;

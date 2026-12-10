@@ -304,13 +304,30 @@ def ledger_experiment(batch, ledger_path, case):
     return event | {"results": output}
 
 
-def historical_experiment(source, record, path):
+def historical_experiment(source, data, path):
+    kind = source["kind"]
+    expected = source.get("sha256")
+    if kind == "comparison" or expected is not None:
+        require(isinstance(expected, str) and sha256(data).hexdigest() == expected.lower(),
+                f"Historical record fingerprint differs: {path}")
+    record = json.loads(data)
     require(record["task_id"] == source["task_id"], f"Historical task differs: {path}")
     event = {"id": record["task_id"], "status": "待完成", "stage": "历史结果待归档",
              "time": excel_time(datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)),
              "batch": "本地历史", "source": path.as_uri()}
     output = []
-    if source["kind"] == "cadworld":
+    if kind == "comparison":
+        require(record.get("schema_version") == 1 and record.get("numerical_status") in VERDICTS,
+                f"Unsupported historical comparison format: {path}")
+        event["verdict"] = VERDICTS[record["numerical_status"]]
+        metrics = scored_metrics(record)
+        require(metrics and all(isinstance(key, str) and key.strip() for key, _ in metrics),
+                f"Historical comparison must provide named metrics: {path}")
+        for key, metric in metrics:
+            observation = metric.get("observation") or {}
+            study_id = metric.get("study_id") or observation.get("study_id") or record.get("study_id")
+            output.append(event | metric_result(key, metric, {}, study_id, event["verdict"]))
+    elif kind == "cadworld":
         event["verdict"] = "不可判定"
         for label, variant in (("原盲算", "baseline"), ("二次单元对照", "quadratic_same_nominal_limits")):
             for key, metric in record["metrics"].items():
@@ -321,7 +338,7 @@ def historical_experiment(source, record, path):
                     "relativeTolerance": ref["tol"]["value"], "mesh": record["baseline"]["nominal_mesh_limits_mm"][0],
                     "note": "题面指定一阶四面体，发布参考采用二阶。保留描述性数差。",
                 })
-    elif source["kind"] == "fcvm_buckling":
+    elif kind == "fcvm_buckling":
         checks = record["eigenvalue_checks"]
         event["verdict"] = "参考带内" if checks["published_numeric_band_pass"] else "超出参考带"
         output.append(event | {
@@ -379,7 +396,7 @@ def collect(config, catalog, sources, history, ledgers):
             experiments[case["task_id"]].append(ledger_experiment(batch, path, case))
     for source, path in history:
         require(source["task_id"] in tasks, f"Historical task absent from the release catalog: {source['task_id']}")
-        experiments[source["task_id"]].append(historical_experiment(source, json.loads(sources[path]), path))
+        experiments[source["task_id"]].append(historical_experiment(source, sources[path], path))
 
     overview, results = [], []
     for identifier, task in tasks.items():

@@ -8,7 +8,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from check_shell_ends import fingerprint
-from step_sections import measure
+from step_sections import measure, section_direction
 
 
 def station_maps(long_range, short_range, fractions):
@@ -49,7 +49,7 @@ class Trace:
     def __init__(self, curves, transverse, spacing):
         starts, ends = [], []
         for curve in curves:
-            points = np.asarray(curve["points_mm"])[:, transverse]
+            points = np.asarray(curve["points_mm"]) @ transverse
             for a, b in zip(points[:-1], points[1:]):
                 length = np.linalg.norm(b - a)
                 if length > 0:
@@ -91,7 +91,8 @@ def trace_at(row, transverse, spacing, per_face):
         raise ValueError(f"Station {row['station_mm']:g} mm: {exc}") from exc
 
 
-def compare(long, short, axis, long_range, short_range, fractions, tolerance, spacing, deflection, per_face=False):
+def compare(long, short, axis, long_range, short_range, fractions, tolerance, spacing, deflection, per_face=False, *,
+            direction=None):
     if not all(math.isfinite(v) and v > 0 for v in (tolerance, spacing, deflection)):
         raise ValueError("Tolerance, spacing and deflection must be finite and positive")
     lo, hi = long_range
@@ -103,16 +104,26 @@ def compare(long, short, axis, long_range, short_range, fractions, tolerance, sp
     short_stations, candidates, mapped_ends = _station_maps_with_ends(long_range, short_range, sorted(fractions))
     long_stations = sorted({v for stations in candidates for v in stations})
     source_hashes = [fingerprint(path) for path in (long, short)]
-    dim = "XYZ".index(axis)
-    transverse = [i for i in range(3) if i != dim]
+    normal = np.asarray(section_direction(axis, direction))
+    if axis is None:
+        tangent = np.cross(normal, np.eye(3)[np.argmin(np.abs(normal))])
+        tangent /= np.linalg.norm(tangent)
+        transverse = np.column_stack((tangent, np.cross(normal, tangent)))
+    else:
+        dim = "XYZ".index(axis)
+        transverse = np.eye(3)[:, [i for i in range(3) if i != dim]]
     traces = []
     for path, expected, span, stations in zip((long, short), source_hashes, (long_range, short_range),
                                                (long_stations, short_stations)):
-        data = measure(path, axis, stations_mm=stations, deflection=deflection, per_face=per_face)
+        data = measure(path, axis, stations_mm=stations, deflection=deflection, per_face=per_face, direction=direction)
         if data["sha256"] != expected:
             raise ValueError(f"STEP changed during measurement: {path}")
-        box = data["bounding_box_mm"]
-        if span[0] < box[dim] - 1e-7 or span[1] > box[dim + 3] + 1e-7:
+        if axis is None:
+            low, high = data["station_range_mm"]
+        else:
+            box = data["bounding_box_mm"]
+            low, high = box[dim], box[dim + 3]
+        if span[0] < low - 1e-7 or span[1] > high + 1e-7:
             raise ValueError(f"Axial range is outside the transferred bounding box: {path}")
         traces.append({row["station_mm"]: trace_at(row, transverse, spacing, per_face) for row in data["sections"]})
     long_traces, short_traces = traces
@@ -134,11 +145,14 @@ def compare(long, short, axis, long_range, short_range, fractions, tolerance, sp
                             median_mm=float(np.median(values)), p95_mm=float(np.quantile(values, .95)),
                             max_mm=float(values.max()), within_tolerance=bool(passed)))
     status = "no_match" if not compatible else "unique" if len(compatible) == 1 else "ambiguous"
-    return dict(schema_version=1, kind="step_section_comparison", status=status, length_unit="mm", axis=axis,
+    report = dict(schema_version=1, kind="step_section_comparison", status=status, length_unit="mm", axis=axis,
                 long_sha256=source_hashes[0], short_sha256=source_hashes[1], long_range_mm=long_range,
                 short_range_mm=short_range, short_stations_mm=short_stations, section_curve_deflection_mm=deflection,
                 spacing_mm=spacing, tolerance_mm=tolerance, per_face=per_face,
                 transverse_frame="shared original CAD coordinates", compatible_maps=compatible, candidates=results)
+    if direction is not None:
+        report["section_direction"] = normal.tolist()
+    return report
 
 
 def main():
@@ -146,7 +160,9 @@ def main():
     parser.add_argument("long", type=Path)
     parser.add_argument("short", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--axis", choices=list("XYZ"), required=True)
+    frame = parser.add_mutually_exclusive_group(required=True)
+    frame.add_argument("--axis", choices=list("XYZ"))
+    frame.add_argument("--direction", nargs=3, type=float, metavar=("DX", "DY", "DZ"))
     parser.add_argument("--long-range", nargs=2, type=float, required=True)
     parser.add_argument("--short-range", nargs=2, type=float, required=True)
     parser.add_argument("--fractions", nargs="+", type=float, default=[.02, .25, .5, .75, .98])
@@ -157,7 +173,7 @@ def main():
     args = parser.parse_args()
     try:
         data = compare(args.long, args.short, args.axis, args.long_range, args.short_range, args.fractions,
-                       args.tolerance_mm, args.spacing_mm, args.deflection_mm, args.per_face)
+                       args.tolerance_mm, args.spacing_mm, args.deflection_mm, args.per_face, direction=args.direction)
         with args.output.open("x", encoding="utf-8") as out:
             out.write(json.dumps(data, indent=2, allow_nan=False) + "\n")
     except (OSError, ValueError, RuntimeError) as exc:

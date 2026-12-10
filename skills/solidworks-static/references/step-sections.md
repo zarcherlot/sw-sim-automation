@@ -2,13 +2,16 @@
 
 STEP 带来的几何可以独立量测。先确认单位、形状表示、实体与曲面数、梁轴方向和可识别的截面站位。扫描段的最长包围盒方向有时是截面宽度，可用纵向边、两端及截面重复特征核实梁轴。记录工作坐标和原 STEP 指纹。几何预检已覆盖 OCP 7.9.3.1 和 8.0.1.1。加 `--geometry-identity` 可生成绑定源 SHA-256 的体积、面积和表面回转惯量特征，用于交叉核验另一个批准的 CAD。量测无法区分时应保留跨件证据不足状态。
 
-截面工具使用 Python 3.11+ 和 OCCT 7 系列 Python 绑定（`cadquery-ocp-novtk<8` 或 `cadquery-ocp<8`）。先省略取截参数，用 [截面量测程序](../scripts/step_sections.py) 查看拓扑，再给出轴向与站位。输出路径使用新文件。
+截面工具使用 Python 3.11+ 和 Open CASCADE Python 绑定（`cadquery-ocp-novtk` 或 `cadquery-ocp`）。先省略取截参数，用 [截面量测程序](../scripts/step_sections.py) 查看拓扑，再给出轴向与站位。输出路径使用新文件。
 
 ```powershell
 python ./scripts/step_sections.py model.step inventory.json
 python ./scripts/step_sections.py model.step sections.json --axis Y --stations-mm 0
 python ./scripts/step_sections.py model.step spans.json --axis Y --fractions 0.1 0.5 0.9
+python ./scripts/step_sections.py model.step oblique.json --direction 0.8 0 0.6 --fractions 0.1 0.5 0.9
 ```
+
+斜向模型可用 `--direction DX DY DZ` 指定原 CAD 坐标中的截面法向。程序归一化方向后，以实际几何的投影范围确定分数站位，`--stations-mm` 使用到全局原点的带符号轴向投影。截线、形心和惯性张量仍按全局坐标输出。长短件截面对照也支持 `--direction`，两件使用同一个 CAD 坐标系及投影方向。悬臂自重校核读取收据中的方向，同样用投影站位填写固支端和自由端。
 
 程序把 STEP 导入毫米制几何核，在给定平面和修剪后的几何之间求交。每条截线独立保存几何类型、弧长、端点弦长和带全局坐标的采样点。默认导出弦差为 0.01 mm，可用 `--deflection-mm` 加密并比较关注量。源文件的拟合精度与实物扫描精度还需各自的依据。模型全包围盒、顶点包围盒、给定端面间距和支承跨距各有定义。要对照指定站位，应使用实际坐标。用包围盒分数选取的站位可能偏离标注基准。
 

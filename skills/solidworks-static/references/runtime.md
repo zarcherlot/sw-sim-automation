@@ -13,7 +13,15 @@ pwsh -NoProfile -File "<技能目录>/scripts/sw-static.ps1" -Action solve -Inpu
 
 扩展频率研究时，先按[频率研究的输入](analysis-plan.md#频率研究的输入)冻结工况。分别记录研究创建码、`RunAnalysis()` 返回码以及可重开读出的频率和振型。`22` 对应求解授权失败。工况允许独立模态复算时，应先重开验证原生网格、约束和材料，再把独立特征值及质量加权振型对应随网格证据交付。验封后使用[频率参考配对与超差诊断](gates.md#频率参考配对与超差诊断)。
 
-稳态初场和瞬态热研究的曲线持久化、原生温度结果与探针取值见[瞬态热研究的证据核对](transient-thermal.md)。已保存的实体零件跌落设置、求解回执与物理保存帧走跌落专项入口。直接装配体的小位移静力结果可按实例、配置和变换核对后导出。[跌落及撞击取值](impact-transient-field.md) · [静力装配字段](cylindrical-displacement.md)
+稳态初场和瞬态热研究的曲线持久化、原生温度结果与探针取值见[瞬态热研究的证据核对](transient-thermal.md)。已保存的实体零件跌落设置、求解回执与物理保存帧走跌落专项入口。装配体的小位移静力结果可按实例树、配置和变换核对后导出。[跌落及撞击取值](impact-transient-field.md) · [静力装配字段](cylindrical-displacement.md)
+
+## 装配依赖与实例
+
+`read-assembly-static`、`modal-assembly` 和 `verify-nonlinear-block` 共用装配核验。先将根 `.SLDASM`、所用子装配和零件按原引用层级置于一个可解析的工作包中。请求用绝对 `model` 路径及 SHA-256 固定根装配。以根装配所在目录为基准，在 `component_sha256` 用相对文件路径登记目标配置的全部活动子装配和零件，例如 `modules/drive.sldasm` 和 `parts/shaft.sldprt`。同目录的旧请求可继续直接使用文件名。压缩、镜像或重命名文件后按实际加载路径重新核实。包内路径须为普通文件路径，链接、`..` 和包外引用会报错。
+
+执行器按指定研究配置枚举活动实例。已抑制的分支不计入该配置的活动依赖。实体实例须能加载到同一包内已批准的外部文件。虚拟组件需先另存并核对引用。每个 `component_instances` 条目以原生完整实例名为键，例如 `Drive-1/Shaft-2`，记录相对 `file`、`configuration` 和 16 项 `transform`。同一文件可有多个实例，各自保留装配根坐标下的变换。改用另一配置时重新取得活动依赖和实例清单。[SOLIDWORKS 配置树](https://help.solidworks.com/2023/English/api/sldworksapi/SolidWorks.Interop.sldworks~SolidWorks.Interop.sldworks.IComponent2~GetChildren.html) · [实例变换](https://help.solidworks.com/2019/english/api/sldworksapi/SOLIDWORKS.Interop.sldworks~SOLIDWORKS.Interop.sldworks.IComponent2~Transform2.html)
+
+先用只读定义收据核实实例树和绑定的相对路径。原生开模后逐个比对加载路径、文件摘要和已登记的实例配置及变换。模态建网在隔离目录复制该相对结构，重开时再次校验实际依赖和对应 CWR。
 
 ## 非线性研究子类型与授权记录
 
@@ -21,7 +29,7 @@ pwsh -NoProfile -File "<技能目录>/scripts/sw-static.ps1" -Action solve -Inpu
 
 若非线性求解返回授权错误，执行 `sw-static.ps1 -Action verify-nonlinear-block -InputFile <请求.json> -OutputDirectory <新目录>`。请求写入 `model`、`model_sha256`、`cwr`、`cwr_sha256`、`study`、`configuration`、`expected_subtype`（`static` 或 `dynamic`）以及 `mesh_record`、`solver_record`。后两项各含记录的绝对 `path` 和 `sha256`。在划分网格后和调用 `RunAnalysis()` 后分别记录原始 `code` 和 `cwr` 数组，每个数组项含绝对 `path`、字节数 `size` 和 `sha256`。网格记录另存 `nodes` 与 `elements`。
 
-装配体使用已保存的 `.SLDASM` 工作副本。该入口支持同目录零件文件组成的完全解析单层装配体。请求的 `component_sha256` 以各本地 `.SLDPRT` 文件名为键，以文件摘要为值。回验同时核对加载路径和组件全集，保存实例的配置与变换，并在关模后再次核对组件文件摘要。
+装配体使用已保存的 `.SLDASM` 工作副本。按目标研究配置提供 `component_sha256`，回执存档活动实例树、文件引用和变换，关模后再次核对组件文件摘要。[装配依赖与实例](#装配依赖与实例)
 
 关闭目标零件再运行。核对通过时，`nonlinear-block.json` 记录重开的研究、子类型、配置、绑定的 CWR、正的网格计数和 `Results` 状态。标记 `authorization_blocked` 需要网格码 0、求解授权码 22、两个阶段的同一 CWR 与当前字节一致、重开网格计数一致且 `Results` 为空。记录不全、研究子类型不符或存在已有结果时，保留错误输出，另查原始求解历史。独立求解器产生的结果应单列来源。
 

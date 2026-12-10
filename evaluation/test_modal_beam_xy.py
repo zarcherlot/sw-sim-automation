@@ -153,7 +153,9 @@ class PlaneBeamModesTests(unittest.TestCase):
                 definition["solid_geometry"] = [{"volume_m3":AREA,
                     "unit_density_mass_properties":[*(axis/2),AREA,4*WIDTH+2*AREA,AREA,
                                                    *tensor.diagonal(),tensor[0,1],tensor[2,0],tensor[1,2]]}]
-                fixture = {"kind":"swsRestraintTypeFixed","points_m":[[0,0,0]],"dofs":list(range(6))}
+                fixture = {"kind":"swsRestraintTypeFixed","at":"start","dofs":list(range(6))}
+                if angle:
+                    fixture["axis_direction"] = axis.tolist()
                 definition["boundaries"] = [{"Name":"Anchor","State":0,"Type":2,"selected":[{"nodes":[1]}],
                     "parameters":{"kind":"restraint","restraint_type":fixture["kind"],"translation":[0]*3,"rotation":[0]*3}}]
                 write(native/"definition.json",definition)
@@ -161,6 +163,13 @@ class PlaneBeamModesTests(unittest.TestCase):
                           "supports":{"Anchor":fixture}}
                 modes, _ = solve_beam(native,native/"solve",config)
                 spectra.append([mode["hz"] for mode in modes])
+                if angle:
+                    fixture["axis_direction"] = (-axis).tolist()
+                    with self.assertRaisesRegex(ValueError, "does not match the input joints"):
+                        solve_beam(native,native/"reversed",config)
+                    fixture["axis_direction"] = [0, 0, 1]
+                    with self.assertRaisesRegex(ValueError, "does not follow the measured beam centerline"):
+                        solve_beam(native,native/"off-axis",config)
             np.testing.assert_allclose(*spectra, rtol=1e-6)
 
     def test_same_area_rectangular_beam_has_incompatible_polar_inertia(self):
@@ -423,11 +432,43 @@ class PlaneBeamModesTests(unittest.TestCase):
                     control, _ = solve_beam(aligned, aligned/"solved", expected)
                     self.assertEqual(read(rotated/"solved/spectrum.json")["constraints"]["1"], dofs)
                     np.testing.assert_allclose([m["hz"] for m in actual], [m["hz"] for m in control], rtol=1e-8)
-            angle = math.sqrt(.5)
-            center["reference"]["plane_transform"][:9] = [angle, 0, -angle, 0, 1, 0, angle, 0, angle]
-            write(path, definition)
-            with self.assertRaisesRegex(ValueError, "not global-axis aligned"):
-                solve_beam(rotated, rotated/"oblique", local)
+    def test_oblique_fixtures_preserve_spectrum_under_rigid_rotation(self):
+        config = settings()
+        for key in ("mode_family", "shape_points_m", "xy_subspace_mac_min"):
+            del config[key]
+        c, s = math.cos(0.61), math.sin(0.61)
+        rotation = np.array([[c, 0, -s], [0, 1, 0], [s, 0, c]])
+        offset = np.array([0.4, -0.3, 0.1])
+        with TemporaryDirectory() as temp:
+            aligned, oblique = Path(temp)/"aligned", Path(temp)/"rotated"
+            make_native(aligned, 6, config)
+            shutil.copytree(aligned, oblique)
+            control, _ = solve_beam(aligned, aligned/"solved", config)
+            path = oblique/"mesh-reopened/nodes.csv"
+            table = np.loadtxt(path, delimiter=",", skiprows=1)
+            table[:, 1:] = table[:, 1:] @ rotation + offset
+            np.savetxt(path, table, delimiter=",", header="id,x_m,y_m,z_m", comments="",
+                       fmt=["%d", "%.17g", "%.17g", "%.17g"])
+            receipt = read(oblique/"modal-run.json")
+            receipt["reopened"]["nodes_sha256"] = digest(path)
+            write(oblique/"modal-run.json", receipt)
+            definition = read(oblique/"definition.json")
+            for body in definition["solid_geometry"]:
+                properties = body["unit_density_mass_properties"]
+                properties[:3] = (np.asarray(properties[:3]) @ rotation + offset).tolist()
+                inertia = rotation.T @ np.diag(properties[6:9]) @ rotation
+                properties[6:] = [*inertia.diagonal(), inertia[0, 1], inertia[2, 0], inertia[1, 2]]
+            for boundary in definition["boundaries"]:
+                boundary["reference"]["plane_transform"][:9] = rotation.ravel().tolist()
+            write(oblique/"definition.json", definition)
+            for fixture in config["supports"].values():
+                fixture["points_m"] = (np.asarray(fixture["points_m"]) @ rotation + offset).tolist()
+            actual, signatures = solve_beam(oblique, oblique/"solved", config)
+            np.testing.assert_allclose([item["hz"] for item in actual], [item["hz"] for item in control], rtol=1e-8)
+            self.assertLess(max(item["translation_constraint_residual"] for item in signatures.values()), 1e-12)
+            evidence = read(oblique/"solved/spectrum.json")
+            np.testing.assert_allclose(evidence["oblique_constraints_global"]["1"],
+                                       [[*rotation[2], 0, 0, 0], [0, 0, 0, *rotation[0]]])
 
     def test_native_selection_must_cover_exactly_the_approved_joints(self):
         config = settings()

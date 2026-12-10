@@ -53,15 +53,20 @@ def contour_properties(curves, join_mm):
 
 def predict(data, fixed_mm, free_mm, young_mpa, density_kg_m3, gravity_m_s2,
             uniform_midsurface=False, join_mm=0.002, *, end_extension_mm=(0.0, 0.0)):
-    axis = "XYZ".index(data["axis"])
-    transverse = [i for i in range(3) if i != axis]
+    if data["axis"] is None:
+        section_normal = np.asarray(data.get("section_direction"), dtype=float)
+        if section_normal.shape != (3,) or not np.isfinite(section_normal).all() or not math.isclose(
+                np.linalg.norm(section_normal), 1, rel_tol=0, abs_tol=1e-10):
+            raise ValueError("Section data needs a checked unit normal in model coordinates")
+    else:
+        section_normal = np.eye(3)["XYZ".index(data["axis"])]
     length = abs(free_mm - fixed_mm)
     direction = np.sign(free_mm - fixed_mm)
     gravity = np.asarray(gravity_m_s2, dtype=float)
     g = np.linalg.norm(gravity)
     if not all(math.isfinite(a) and a > 0 for a in (length, young_mpa, density_kg_m3, g)):
         raise ValueError("Span, elastic modulus, density and transverse gravity must be finite and positive")
-    if abs(gravity[axis]) > g * 1e-8:
+    if abs(gravity @ section_normal) > g * 1e-8:
         raise ValueError("This cross-check requires purely transverse gravity")
     if data.get("length_unit") != "mm":
         raise ValueError("Section data must use millimetres")
@@ -72,11 +77,12 @@ def predict(data, fixed_mm, free_mm, young_mpa, density_kg_m3, gravity_m_s2,
             raise ValueError("Endpoint joining tolerance must be positive")
     elif data["solid_count"] != 1:
         raise ValueError("A single verified solid with material sections is required")
-    beam = np.zeros(3)
-    beam[axis] = direction
+    beam = section_normal * direction
     gravity_direction = gravity / g
     bending_direction = np.cross(beam, gravity_direction)
-    bending_axis = bending_direction[transverse]
+    tangent = bending_direction / np.linalg.norm(bending_direction)
+    transverse = np.column_stack((np.cross(tangent, beam), tangent))
+    bending_axis = transverse.T @ bending_direction
     records = []
     for section in data["sections"]:
         distance = (section["station_mm"] - fixed_mm) * direction
@@ -90,7 +96,7 @@ def predict(data, fixed_mm, free_mm, young_mpa, density_kg_m3, gravity_m_s2,
                 raise ValueError("Each measured station must have one connected material section")
             area_measure = parts[0]["area_mm2"]
             full_tensor = np.asarray(parts[0]["centroidal_inertia_tensor_mm4"])
-        inertia = full_tensor[np.ix_(transverse, transverse)]
+        inertia = transverse.T @ full_tensor @ transverse
         if np.min(np.linalg.eigvalsh(inertia)) <= 0 or area_measure <= 0:
             raise ValueError("Material section has a nonpositive area or inertia")
         inv_i = np.linalg.solve(inertia, bending_axis)

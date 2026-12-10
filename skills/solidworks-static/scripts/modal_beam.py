@@ -8,7 +8,7 @@ import numpy as np
 from numpy.polynomial.legendre import leggauss
 import scipy
 from scipy import sparse
-from scipy.linalg import eigh, svdvals
+from scipy.linalg import eigh, null_space, svdvals
 from scipy.sparse.linalg import eigsh
 
 from modal_ccx import axis_of, load_mesh, read, reference_basis, require, write
@@ -177,13 +177,49 @@ def selected_beam_joints(selection, points, name):
     return joints
 
 
-def fixed_degrees(definition, points, rows, config):
+def endpoint_joints(points, rows, valence, condition):
+    selector = condition["at"]
+    require(selector in ("start", "end", "ends"), "Unknown beam support selector.")
+    tips = [node for node, count in valence.items() if count == 1]
+    require(len(tips) == 2 and len(rows) == len(points) - 1,
+            "Endpoint selection requires a single straight, unbranched beam.")
+    origin = points[tips[0]]
+    span = points[tips[1]] - origin
+    length = np.linalg.norm(span)
+    require(length > 0, "The beam endpoints must be distinct.")
+    axis = span / length
+    if "axis_direction" not in condition:
+        # Keep the original positive-global-axis convention for legacy cards.
+        sense = axis[np.argmax(np.abs(axis))]
+    else:
+        direction = np.asarray(condition["axis_direction"], dtype=float)
+        require(direction.shape == (3,) and np.isfinite(direction).all()
+                and math.isclose(np.linalg.norm(direction), 1, rel_tol=0, abs_tol=1e-7),
+                "axis_direction must be a unit vector in model coordinates.")
+        sense = axis @ direction
+        require(np.linalg.norm(np.cross(axis, direction)) <= 1e-7,
+                "axis_direction does not follow the measured beam centerline.")
+    axis *= math.copysign(1, sense)
+    offsets = np.array(list(points.values())) - origin
+    projected = offsets @ axis
+    order = np.argsort(projected)
+    ordered = np.asarray(list(points))[order]
+    actual = {frozenset(row[1:3]) for row in rows}
+    expected = {frozenset((start, end)) for start, end in zip(ordered[:-1], ordered[1:])}
+    require(np.max(np.linalg.norm(offsets - np.outer(projected, axis), axis=1)) <= 1e-7
+            and np.all(np.diff(projected[order]) > 0) and actual == expected,
+            "Endpoint selection requires a single straight, unbranched beam.")
+    return {int(ordered[0]), int(ordered[-1])} if selector == "ends" else {
+        int(ordered[0] if selector == "start" else ordered[-1])}
+
+
+def beam_restraints(definition, points, rows, config):
     active = [b for b in definition["boundaries"] if b["State"] == 0]
     require(all(b["Type"] == 2 and b["parameters"]["kind"] == "restraint" for b in active),
             "Saved beam study contains non-restraint loads.")
     expected = config["supports"]
     require({b["Name"] for b in active} == set(expected), "Saved beam restraint names differ from the approved card.")
-    degrees = {}
+    degrees, oblique = {}, {}
     valence = dict.fromkeys(points, 0)
     for row in rows:
         for n in row[1:3]:
@@ -201,20 +237,20 @@ def fixed_degrees(definition, points, rows, config):
                     "An explicit positive joint_valence requires approved points_m.")
         if requested is None:
             selector = condition["at"]
-            coordinates = np.array(list(points.values()))
-            low, high = coordinates.min(axis=0), coordinates.max(axis=0)
             if selector == "square_xy_corners":
+                # Historical cards retain their published selection rule.
+                require("axis_direction" not in condition, "axis_direction applies to a beam endpoint selector.")
+                coordinates = np.array(list(points.values()))
+                low, high = coordinates.min(axis=0), coordinates.max(axis=0)
                 require(high[2] - low[2] < 1e-7 and math.isclose(high[0]-low[0], high[1]-low[1], rel_tol=1e-5),
-                        "Published square frame must lie in the XY plane.")
+                        "Legacy square_xy_corners selector requires a square in global XY.")
                 requested = [[x,y,low[2]] for x in (low[0],high[0]) for y in (low[1],high[1])]
+                target = {beam_joint_at(points, coordinate) for coordinate in requested}
             else:
-                axis = int(np.argmax(high-low))
-                require(selector in ("start","end","ends") and np.ptp(np.delete(coordinates,axis,axis=1), axis=0).max()<1e-7,
-                        "Endpoint selector requires a single straight axis-aligned beam.")
-                requested = [list(coordinates[np.argmin(coordinates[:,axis])])] if selector != "end" else []
-                if selector != "start":
-                    requested.append(list(coordinates[np.argmax(coordinates[:,axis])]))
-        target = {beam_joint_at(points, coordinate) for coordinate in requested}
+                target = endpoint_joints(points, rows, valence, condition)
+        else:
+            require("axis_direction" not in condition, "axis_direction applies to a beam endpoint selector.")
+            target = {beam_joint_at(points, coordinate) for coordinate in requested}
         require(target, "The approved beam support has no joints.")
         if b["selected"]:
             assigned = selected_beam_joints(b["selected"], points, b["Name"])
@@ -222,17 +258,25 @@ def fixed_degrees(definition, points, rows, config):
                     f"Saved beam support {b['Name']} does not match the input joints. "
                     f"Missing nodes: {sorted(target - assigned)}. Extra nodes: {sorted(assigned - target)}.")
         dofs = condition["dofs"]
+        directions = []
         if condition["kind"] == "swsRestraintTypeReferenceGeometry":
             flags = [i for i, on in enumerate(p["translation_enabled"] + p["rotation_enabled"]) if on]
             require(p["coordinate_type"] == 1 and flags == dofs,
                     "Saved joint support component flags differ.")
-            # Each row is a fixture axis in model coordinates. Homogeneous DOFs are
-            # insensitive to sign, but a permutation changes the restrained components.
             basis = reference_basis(b.get("reference") or {}, 1, None, None)
             if config.get("mode_family") == "xy":
                 require(np.allclose(np.abs(basis), np.eye(3), rtol=0, atol=1e-9),
                         "XY modal transfer requires fixture axes aligned with global axes.")
-            dofs = [3 * (i // 3) + axis_of(basis[i % 3]) - 1 for i in flags]
+            dofs = []
+            for local in flags:
+                axis = basis[local % 3]
+                offset = 3 * (local // 3)
+                if np.linalg.norm(np.delete(axis, np.argmax(np.abs(axis)))) < 1e-7:
+                    dofs.append(offset + axis_of(axis) - 1)
+                else:
+                    row = np.zeros(6)
+                    row[offset:offset+3] = axis
+                    directions.append(row)
         elif config.get("mode_family") == "xy":
             require((condition["kind"], tuple(condition["dofs"])) in (
                 ("swsRestraintTypeFixed", tuple(range(6))), ("swsRestraintTypeImmovable", (0, 1, 2))),
@@ -244,6 +288,14 @@ def fixed_degrees(definition, points, rows, config):
                 require(valence[i] == expected_valence,
                         f"Beam joint at node {i} has {valence[i]} incident elements, expected {expected_valence}.")
             degrees.setdefault(i, set()).update(dofs)
+            if directions:
+                oblique.setdefault(i, []).extend(directions)
+    return degrees, oblique
+
+
+def fixed_degrees(definition, points, rows, config):
+    degrees, oblique = beam_restraints(definition, points, rows, config)
+    require(not oblique, "The requested global degrees do not represent all saved restraint directions.")
     return degrees
 
 
@@ -369,7 +421,7 @@ def xy_subspace_alignment(left, right, orders):
 
 def solve_beam(native, output, config):
     definition, points, rows, lengths, constants, cad_area = native_line_data(native, config)
-    degrees = fixed_degrees(definition, points, rows, config)
+    degrees, oblique = beam_restraints(definition, points, rows, config)
     stiffness, mass = assemble(points, rows, constants)
     dimensions = np.ptp(np.array(list(points.values())), axis=0)
     scale = max(dimensions)
@@ -377,15 +429,34 @@ def solve_beam(native, output, config):
     fixed_translation = constrained[constrained % 6 < 3]
     free = np.setdiff1d(np.arange(6*len(points)), constrained)
     units = np.tile([1, 1, 1, 1/scale, 1/scale, 1/scale], len(points))
-    transform = sparse.diags(units[free])
-    k = transform @ stiffness[free,:][:,free] @ transform
-    m = transform @ mass[free,:][:,free] @ transform
+    projection = None
+    if oblique:
+        blocks = []
+        restraint_rows = []
+        identity = np.eye(6)
+        for node in points:
+            fixed = sorted(degrees.get(node, ()))
+            directions = oblique.get(node)
+            if directions:
+                rows_at_joint = np.vstack((identity[fixed], directions))
+                blocks.append(null_space(rows_at_joint, rcond=1e-10))
+                restraint_rows.append(rows_at_joint)
+            else:
+                blocks.append(identity[:, np.setdiff1d(np.arange(6), fixed)])
+                restraint_rows.append(identity[fixed])
+        projection = sparse.diags(units) @ sparse.block_diag(blocks, format="csc")
+        k = (projection.T @ stiffness @ projection).tocsc()
+        m = (projection.T @ mass @ projection).tocsc()
+    else:
+        transform = sparse.diags(units[free])
+        k = transform @ stiffness[free,:][:,free] @ transform
+        m = transform @ mass[free,:][:,free] @ transform
     young, shear, density, area, inertia, torsion = constants
     ratio = young*inertia/(density*area*scale**4)
     requested = config["mode_count"]
     mode_family = config.get("mode_family")
     xy = mode_family == "xy"
-    computed = min(len(free) if xy else len(free)-2, requested + max(8, requested))
+    computed = min(k.shape[0] if xy else k.shape[0]-2, requested + max(8, requested))
     require(0 < requested <= computed, "Insufficient beam degrees of freedom.")
     bending_axis = None
     if mode_family == "bending":
@@ -399,7 +470,7 @@ def solve_beam(native, output, config):
         values, vectors, families, coupling = xy_eigenpairs(k, m, free % 6, computed, -ratio*.01)
     else:
         values, vectors = eigsh(k, k=computed, M=m, sigma=-ratio*.01, which="LM", tol=1e-10,
-                                v0=np.random.default_rng(2026).normal(size=len(free)))
+                                v0=np.random.default_rng(2026).normal(size=k.shape[0]))
     k_norm, m_norm = matrix_inf_norm(k), matrix_inf_norm(m)
     modes, selected = [], []
     xy_vectors, xy_orders = [], []
@@ -413,9 +484,13 @@ def solve_beam(native, output, config):
         q = vectors[:,i]
         q_peak = float(np.max(np.abs(q)))
         residual = float(np.max(np.abs(k @ q - value*(m @ q)))/(q_peak*(k_norm+abs(value)*m_norm)))
-        full = np.zeros(6*len(points))
-        full[free] = units[free]*q
-        translations = full.reshape(-1,6)[:,:3]
+        if projection is None:
+            full = np.zeros(6*len(points))
+            full[free] = units[free]*q
+        else:
+            full = projection @ q
+        joint_dofs = full.reshape(-1, 6)
+        translations = joint_dofs[:, :3]
         squares = np.sum(translations**2, axis=0)
         components = squares/squares.sum() if squares.sum() > 1e-24 else np.zeros(3)
         peak_shape = float(np.linalg.norm(translations, axis=1).max())
@@ -436,6 +511,16 @@ def solve_beam(native, output, config):
         modes.append(entry)
         require(residual < 1e-8, "Independent beam modal backward error exceeds the gate.")
         restraint = float(np.max(np.abs(full[fixed_translation]), initial=0.0)/max(peak_shape,1e-30))
+        if projection is not None:
+            translation_error = 0.
+            rotation_error = 0.
+            for constraints, joint in zip(restraint_rows, joint_dofs):
+                translation_error = max(translation_error, np.max(np.abs(constraints[:, :3] @ joint[:3]), initial=0.))
+                rotation_error = max(rotation_error, np.max(np.abs(constraints[:, 3:] @ joint[3:]), initial=0.))
+            restraint = float(translation_error / max(peak_shape,1e-30))
+            peak_rotation = np.max(np.abs(joint_dofs[:, 3:]))
+            require(rotation_error <= 1e-8 * max(peak_rotation, 1e-30),
+                    "Independent beam mode violates a saved rotational restraint.")
         selected.append({"components":components.tolist(),"translation_constraint_residual":restraint,
                          "matrix_backward_error":residual,"peak_native_node":peak_node,
                          "max_translation_amplitude":peak_shape})
@@ -451,6 +536,10 @@ def solve_beam(native, output, config):
                                   "shear_Pa":shear,"density_kg_m3":density,"line_length_m":math.fsum(lengths),
                                   "node_count":len(points),"element_count":len(rows),
                                   "matrix_nnz":k.nnz,"constraints":{str(n):sorted(d) for n,d in degrees.items()}}
+    if oblique:
+        spectrum["oblique_constraints_global"] = {
+            str(node): np.array(directions).tolist() for node, directions in oblique.items()
+        }
     if xy:
         spectrum["xy_partition"] = {"dofs": list(XY_DOFS), "normal_dofs": list(NORMAL_DOFS),
                                     "off_block_relative": coupling}

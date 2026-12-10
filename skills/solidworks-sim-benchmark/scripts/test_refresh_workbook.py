@@ -94,6 +94,34 @@ class MetricVerdictTests(unittest.TestCase):
             self.assertEqual(model["overview"][0]["attempts"],1)
             self.assertEqual(model["overview"][0]["batch"],"batch")
 
+    def test_historical_comparison_loads_named_metrics_and_pins_the_receipt(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            catalog, comparison = root/"catalog.jsonl", root/"comparison.json"
+            comparison.touch()
+            report = {"schema_version": 1, "task_id": "housing", "numerical_status": "unmet", "metrics": {
+                "outlet_flux": {
+                    "compliance": "met", "observation": {"value": 95, "metric":{"unit": "W/m²"}},
+                    "reference": {"value": 100, "tolerance":{"relative": 0.1, "absolute": 2, "unit": "W/m²"}},
+                    "comparison": {"target": 100, "value": 95, "unit": "W/m²"},
+                },
+                "twist": {"study_id": "load B", "numerical_status": "unmet",
+                          "value": 0.2, "reference_value": 0.1, "unit": "rad", "absolute_tolerance": 0.01},
+            }}
+            contents = {catalog: b'{"task_id":"housing","status":"active"}\n',
+                        comparison: json.dumps(report).encode()}
+            source = {"kind":"comparison","task_id":"housing","sha256":hashlib.sha256(contents[comparison]).hexdigest()}
+            config = {"dataset":"portable","source_root":root}
+            history = [(source, comparison)]
+            model = collect(config, catalog, contents, history, [])
+            flux, twist = [next(row for row in model["results"] if row["metric"] == name)
+                           for name in ("outlet_flux", "twist")]
+            self.assertEqual((flux["actual"], flux["unit"], flux["verdict"]), (95, "W/m²", VERDICTS["met"]))
+            self.assertEqual((flux["relativeTolerance"], flux["absoluteTolerance"]), (0.1, 2))
+            self.assertEqual((twist["study"], twist["verdict"]), ("load B", VERDICTS["unmet"]))
+            contents[comparison] += b" "
+            with self.assertRaisesRegex(ValueError, "Historical record fingerprint differs"):
+                collect(config, catalog, contents, history, [])
 
     def test_identical_catalogs_with_different_approved_cad_require_release_root(self):
         with TemporaryDirectory() as folder:

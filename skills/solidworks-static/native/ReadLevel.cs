@@ -58,7 +58,7 @@ public partial class StaticRunner {
         string modelHash = TextField(r, "model_sha256"), cwrHash = TextField(r, "cwr_sha256");
         Require(SameDigest(Hash(model), modelHash) && SameDigest(Hash(cwr), cwrHash), "Approved model or CWR fingerprint differs.");
         Require(isAssembly == r.ContainsKey("component_sha256"),
-            "Assembly readback requires component_sha256 for the local part files.");
+            "Assembly readback requires component_sha256 for the resolved component files.");
         var componentFiles = isAssembly ? ModalComponentFiles(r) : null;
         if (isAssembly) CheckModalFiles(model, modelHash, componentFiles);
         string expected = TextField(r, "expected_subtype");
@@ -75,12 +75,13 @@ public partial class StaticRunner {
         string previous = sw.IActiveDoc2 == null ? null : sw.IActiveDoc2.GetTitle();
         bool owned = true;
         int assemblyOpenWarnings = 0;
-        var doc = isAssembly ? OpenModalAssembly(model, true, out assemblyOpenWarnings) : OpenPart(model, true, out owned);
+        string config = TextField(r, "configuration");
+        var doc = isAssembly ? OpenModalAssembly(model, config, true, out assemblyOpenWarnings) : OpenPart(model, true, out owned);
         object evidence;
         object meshEvidence = null;
         try {
             Require(owned, "Expected a newly opened model.");
-            string name = TextField(r, "study"), config = TextField(r, "configuration");
+            string name = TextField(r, "study");
             Require(doc.ConfigurationManager.ActiveConfiguration.Name == config || doc.ShowConfiguration2(config),
                 "Cannot activate configuration " + config);
             var manager = sim.ActiveDoc.StudyManager;

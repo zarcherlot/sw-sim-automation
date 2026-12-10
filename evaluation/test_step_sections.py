@@ -26,6 +26,8 @@ class SectionMeasurements(unittest.TestCase):
             writer = STEPControl_Writer()
             self.assertEqual(writer.Transfer(shape, STEPControl_AsIs), IFSelect_RetDone)
             self.assertEqual(writer.Write(str(path)), IFSelect_RetDone)
+            if "direction" in options:
+                return measure(path, fractions=[0.25, 0.5, 0.75], **options)
             return measure(path, "X", stations_mm=[15], **options)
 
     def test_offset_rotated_solid_has_centroidal_tensor(self):
@@ -106,13 +108,32 @@ class SectionMeasurements(unittest.TestCase):
         self.assertAlmostEqual(sum(c["length_mm"] for row in rows for c in row["curves"]), 14)
         self.assertAlmostEqual(sum(c["length_mm"] for c in section["curves"]), 14)
 
+    def test_oblique_sections_use_projected_geometry_bounds(self):
+        tr = gp_Trsf()
+        tr.SetRotation(gp_Ax1(gp_Pnt(4, -3, 9), gp_Dir(0, 1, 1)), 0.63)
+        box = BRepPrimAPI_MakeBox(gp_Pnt(10, 20, 30), 10, 4, 3).Shape()
+        rotated = BRepBuilderAPI_Transform(box, tr, True).Shape()
+        normal = gp_Vec(1, 0, 0).Transformed(tr)
+        result = self.transfer(rotated, direction=normal.Coord(), per_face=True)
+        start = gp_Vec(*gp_Pnt(10, 20, 30).Transformed(tr).Coord()).Dot(normal)
+        for actual, expected in zip(result["station_range_mm"], [start, start+10]):
+            self.assertAlmostEqual(actual, expected, places=6)
+        for section in result["sections"]:
+            self.assertAlmostEqual(section["station_mm"], start + 10*section["fraction"], places=6)
+            props, = section["solid_material_sections"]
+            self.assertAlmostEqual(props["area_mm2"], 12, places=6)
+            self.assertAlmostEqual(gp_Vec(*props["centroid_mm"]).Dot(normal), section["station_mm"], places=6)
+
 
 class StationComparison(unittest.TestCase):
-    def compare_beams(self, slope, offset=0, short_range=(3, 7), fractions=(.2, .5, .8)):
+    def compare_beams(self, slope, offset=0, short_range=(3, 7), fractions=(.2, .5, .8), angle=0):
         try:
             from compare_step_sections import compare
         except ImportError:
             self.skipTest("The optional NumPy/SciPy dependencies are unavailable")
+
+        transform = gp_Trsf()
+        transform.SetRotation(gp_Ax1(gp_Pnt(), gp_Dir(0, 1, 1)), angle)
 
         def export(path, lo, hi, shift):
             profile = BRepBuilderAPI_MakePolygon()
@@ -120,6 +141,8 @@ class StationComparison(unittest.TestCase):
                 profile.Add(gp_Pnt(x, y, 0))
             profile.Close()
             beam = BRepPrimAPI_MakePrism(BRepBuilderAPI_MakeFace(profile.Wire()).Face(), gp_Vec(0, 0, 1)).Shape()
+            if angle:
+                beam = BRepBuilderAPI_Transform(beam, transform, True).Shape()
             writer = STEPControl_Writer()
             self.assertEqual(writer.Transfer(beam, STEPControl_AsIs), IFSelect_RetDone)
             self.assertEqual(writer.Write(str(path)), IFSelect_RetDone)
@@ -128,7 +151,9 @@ class StationComparison(unittest.TestCase):
             long, short = (Path(directory) / name for name in ("long.step", "short.step"))
             export(long, 0, 10, 0)
             export(short, *short_range, offset)
-            return compare(long, short, "X", [0, 10], short_range, fractions, .0001, .25, .001, per_face=True)
+            direction = gp_Vec(1, 0, 0).Transformed(transform).Coord() if angle else None
+            return compare(long, short, None if angle else "X", [0, 10], short_range, fractions,
+                           .0001, .25, .001, per_face=True, direction=direction)
 
     def test_taper_recovers_unique_physical_stations(self):
         result = self.compare_beams(slope=.2)
@@ -138,6 +163,11 @@ class StationComparison(unittest.TestCase):
         self.assertEqual(center["equivalent_maps"], ["same_coordinates"])
         self.assertEqual(center["mapped_short_ends_in_long_mm"], {"aligned_centers": [3, 7], "same_coordinates": [3, 7]})
         self.assertLess(center["max_mm"], 1e-9)
+
+    def test_oblique_taper_recovers_the_same_unique_mapping(self):
+        result = self.compare_beams(slope=.2, angle=.63)
+        self.assertEqual(result["compatible_maps"], ["aligned_centers"])
+        self.assertEqual(self.compare_beams(slope=.2, angle=.63, offset=.2)["status"], "no_match")
 
     def test_matching_interior_stations_can_leave_an_end_outside_long_span(self):
         result = self.compare_beams(slope=.2, short_range=(-1, 4), fractions=(.3, .5, .8))
@@ -179,6 +209,30 @@ class BeamGravity(unittest.TestCase):
             self.assertAlmostEqual(reading["weight_N"], weight, places=9)
             moment = scale * (start_area * length**2 / 2 + gradient * length**3 / 3)
             self.assertAlmostEqual(reading["root_bending_moment_Nmm"], moment, places=7)
+
+    def test_oblique_self_weight_uses_the_rotated_tensor_and_station_direction(self):
+        try:
+            import numpy as np
+            from beam_gravity import predict
+        except ImportError:
+            self.skipTest("The bending check requires NumPy")
+        tensor = np.array([[25, 0, 0], [0, 9, 2], [0, 2, 16]])
+        c, s = math.cos(.63), math.sin(.63)
+        rotation = np.array([[c, 0, -s], [0, 1, 0], [s, 0, c]])
+
+        def solve(axis, normal, inertia, gravity, origin):
+            sections = [{"station_mm": origin + distance, "solid_material_sections": [
+                {"area_mm2": 12, "centroidal_inertia_tensor_mm4": inertia.tolist()}
+            ]} for distance in [0, 100]]
+            data = {"sha256": "control", "length_unit": "mm", "axis": axis,
+                    "section_direction": normal, "solid_count": 1, "sections": sections}
+            return predict(data, origin, origin + 100, 200000., 7850., gravity)["quadrature_256"]
+
+        gravity = np.array([0, 0, -9.81])
+        aligned = solve("X", None, tensor, gravity, 0)
+        rotated = solve(None, rotation[0], rotation.T @ tensor @ rotation, gravity @ rotation, 8)
+        for key, value in aligned.items():
+            self.assertAlmostEqual(rotated[key], value, places=12)
 
     def test_sparse_end_stations_require_an_explicit_extension(self):
         from beam_gravity import predict

@@ -11,7 +11,7 @@
 | `read-level`、`read-solid-fields`、`read-contact-pair`、`export-solid-mesh` | 按动作的适用域读回归档场、面力、接触或实体节点与连通。 |
 | `probe-advanced`、`inventory-advanced`、`verify-nonlinear-block` | 核实研究类型、设置、执行和授权证据。`probe-advanced` 仅接受频率与热研究，按类型、名称和配置唯一绑定。 |
 | `export-modal-mesh`、`modal-assembly`、`read-plate-boundaries`、`export-shell-buckling-mesh`、`reopen-shell-buckling-mesh` | 归档或重开核对模态、矩形板和壳屈曲网格与设置。 |
-| `read-assembly-static` | 从批准的直接装配读取小位移静力研究身份、实例变换、可量测的实体几何和已保存 Tet10 位移场。可读回边界选区清单。 |
+| `read-assembly-static` | 从批准的装配依赖树读取小位移静力研究身份、实例变换、可量测的实体几何和已保存 Tet10 位移场。可读回边界选区清单。 |
 | `read-thermal`、`read-thermal-shell` | 分别读回实体或纯壳热研究，或只读纯壳的兼容入口。 |
 | `read-drop-study`、`rerun-drop` | 读保存跌落研究，或重算实体零件副本。与实际保存的物理时间一同导出全节点位移。 |
 | `check`、`seal`、`verify` | 离线重放支持的门槛和工件验封。适用于对应的已实现工件契约。 |

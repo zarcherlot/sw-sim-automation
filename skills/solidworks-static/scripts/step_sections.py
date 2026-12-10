@@ -1,4 +1,4 @@
-"""Measure a STEP model and optional axis-aligned transverse sections in millimetres.
+"""Measure a STEP model and optional transverse sections in millimetres.
 
 Requires cadquery-ocp-novtk (or cadquery-ocp). Output is independent of SOLIDWORKS.
 """
@@ -13,12 +13,12 @@ from OCP.BRep import BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Curve
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Common, BRepAlgoAPI_Section
 from OCP.BRepBndLib import BRepBndLib
-from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_Transform
 from OCP.BRepGProp import BRepGProp
 from OCP.GCPnts import GCPnts_QuasiUniformDeflection
 from OCP.GeomAbs import GeomAbs_Circle
 from OCP.GProp import GProp_GProps
-from OCP.gp import gp_Dir, gp_Pln, gp_Pnt
+from OCP.gp import gp_Ax3, gp_Dir, gp_Pln, gp_Pnt, gp_Trsf
 from OCP.IFSelect import IFSelect_RetDone
 from OCP.STEPControl import STEPControl_Reader
 from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_FORWARD, TopAbs_SHELL, TopAbs_SOLID, TopAbs_VERTEX
@@ -131,10 +131,29 @@ def section_curves(section, station, deflection):
     return curves
 
 
-def take_section(shape, solids, axis, station, box, deflection, source_faces=None):
-    anchor = [(box[i] + box[i + 3]) / 2 for i in range(3)]
-    anchor[axis] = station
-    direction = [int(i == axis) for i in range(3)]
+def section_direction(axis, direction):
+    if axis is not None and direction is not None:
+        raise ValueError("Choose one section axis or direction.")
+    if axis is not None:
+        index = "XYZ".index(axis)
+        return tuple(float(i == index) for i in range(3))
+    if direction is None:
+        raise ValueError("Provide a section axis or direction.")
+    vector = tuple(direction)
+    if len(vector) != 3 or not all(math.isfinite(value) for value in vector):
+        raise ValueError("Section direction must contain three finite components.")
+    scale = max(map(abs, vector))
+    if scale == 0:
+        raise ValueError("Section direction must be nonzero.")
+    normalized = tuple(value / scale for value in vector)
+    length = math.hypot(*normalized)
+    return tuple(value / length for value in normalized)
+
+
+def take_section(shape, solids, direction, station, box, deflection, source_faces=None):
+    center = [(lo + hi) / 2 for lo, hi in zip(box[:3], box[3:])]
+    offset = station - math.fsum(point * normal for point, normal in zip(center, direction))
+    anchor = [point + offset * normal for point, normal in zip(center, direction)]
     plane = gp_Pln(gp_Pnt(*anchor), gp_Dir(*direction))
     section = intersection(shape, plane, station)
     half_span = 2 * math.dist(box[:3], box[3:]) + 1
@@ -165,7 +184,7 @@ def read_step(path):
 
 
 def measure(path, axis=None, fractions=(), deflection=0.01, stations_mm=(), per_face=False, *,
-            geometry_identity=False):
+            direction=None, geometry_identity=False):
     with path.open("rb") as stream:
         file_hash = hashlib.file_digest(stream, "sha256").hexdigest()
     shape = read_step(path)
@@ -203,15 +222,25 @@ def measure(path, axis=None, fractions=(), deflection=0.01, stations_mm=(), per_
         if all(math.isfinite(value) and value >= 0 for value in moments):
             identity["surface_gyration_mm2"] = sorted(value / area for value in moments)
         result["geometry_identity"] = identity
-    if axis:
-        i = "XYZ".index(axis)
+    if axis is not None or direction is not None:
+        normal = section_direction(axis, direction)
+        if axis is None:
+            # Use the actual rotated shape bounds for projected stations.
+            transform = gp_Trsf()
+            transform.SetTransformation(gp_Ax3(gp_Pnt(0, 0, 0), gp_Dir(*normal)))
+            local_bounds = bounds(BRepBuilderAPI_Transform(shape, transform, False).Shape())
+            low, high = local_bounds[2], local_bounds[5]
+            result.update(section_direction=normal, station_range_mm=[low, high])
+        else:
+            i = "XYZ".index(axis)
+            low, high = box[i], box[i + 3]
         sources = faces if per_face else None
         for fraction in fractions:
-            station = box[i] + fraction * (box[i + 3] - box[i])
-            section = take_section(shape, solids, i, station, box, deflection, sources)
+            station = low + fraction * (high - low)
+            section = take_section(shape, solids, normal, station, box, deflection, sources)
             result["sections"].append({"fraction": fraction, **section})
         for station in stations_mm:
-            result["sections"].append(take_section(shape, solids, i, station, box, deflection, sources))
+            result["sections"].append(take_section(shape, solids, normal, station, box, deflection, sources))
     with path.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != file_hash:
             raise ValueError("STEP file changed during geometry readback")
@@ -222,7 +251,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("step", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--axis", type=str.upper, choices=list("XYZ"))
+    frame = parser.add_mutually_exclusive_group()
+    frame.add_argument("--axis", type=str.upper, choices=list("XYZ"))
+    frame.add_argument("--direction", nargs=3, type=float, metavar=("DX", "DY", "DZ"),
+                       help="Section normal in the transferred model frame")
     locations = parser.add_mutually_exclusive_group()
     locations.add_argument("--fractions", nargs="+", type=float)
     locations.add_argument("--stations-mm", nargs="+", type=float,
@@ -234,8 +266,13 @@ def main():
     parser.add_argument("--geometry-identity", action="store_true",
                         help="Record rigid-motion invariant measurements for cross-part regression")
     args = parser.parse_args()
-    if (args.fractions or args.stations_mm or args.per_face) and args.axis is None:
-        parser.error("Section locations require a verified --axis")
+    if (args.fractions or args.stations_mm or args.per_face) and args.axis is None and args.direction is None:
+        parser.error("Section locations require --axis or --direction")
+    if args.direction is not None:
+        try:
+            section_direction(None, args.direction)
+        except ValueError as exc:
+            parser.error(str(exc))
     fractions = args.fractions or ([] if args.stations_mm else [0.25, 0.5, 0.75])
     if not all(math.isfinite(f) and 0 < f < 1 for f in fractions):
         parser.error("Fractions must be interior to (0, 1)")
@@ -244,7 +281,7 @@ def main():
     if args.stations_mm and not all(math.isfinite(v) for v in args.stations_mm):
         parser.error("Section coordinates must be finite")
     data = measure(args.step, args.axis, fractions, args.deflection_mm, args.stations_mm or [], args.per_face,
-                   geometry_identity=args.geometry_identity)
+                   direction=args.direction, geometry_identity=args.geometry_identity)
     with args.output.open("x", encoding="utf-8") as target:
         json.dump(data, target, ensure_ascii=False, allow_nan=False, indent=2)
         target.write("\n")

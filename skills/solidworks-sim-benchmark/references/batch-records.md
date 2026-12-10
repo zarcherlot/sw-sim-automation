@@ -80,6 +80,8 @@ python -B $batchTool --batch $ledger record-retry-result $taskId $resultJson $re
 
 `experiment-tracker.json` 配置发布清单、工作簿和已核实的旧实验。可用 `source_root` 指定发布根目录，用 `batch_ledgers` 指定台账路径列表，路径相对于配置文件解析。省略发布根时采用 `candidate/tasks.jsonl` 上两级目录。为每个发布保留独立的发布根目录，使清单字节相同的发布仍可区分。台账的 `source_root` 相对于台账目录解析，须与工作簿配置的发布根一致。台账同时提供 `source_catalog_sha256` 时再核对清单摘要。
 
+归档任意模型的独立比较时，可在 `historical` 中登记 `kind: "comparison"`、`task_id`、相对于配置的 `path` 和 `sha256`。工具用报告中的 `task_id` 与发布清单配对，复用版本 1 比较回执的 `metrics`、`numerical_status`、单位和容差；每项可带 `study_id`。CADWorld 和 FCVM 的旧归档读取仅用于已有配置。
+
 未登记发布根的历史台账可在工作簿配置中按原始发布与批准输入证据固定关联。用 `legacy_release_bindings` 以台账路径为键，记录同一发布的 `source_root`、`catalog_sha256` 和原始 `ledger_sha256`。台账和发布根路径相对于配置文件。关联缺失或摘要变化时，`unbound_ledgers` 保留原因。原台账可继续用其已有格式。
 
 台账状态落盘后刷新已配置的工作簿。总览显示发布清单和最近进度，实验结果保留各批次、工况和指标。台账可用 `experiment_tracker` 指定相对台账目录或绝对路径的配置文件。
