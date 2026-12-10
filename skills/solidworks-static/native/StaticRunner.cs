@@ -404,6 +404,9 @@ public partial class StaticRunner {
             if(args[0]=="read-thermal-shell" || args[0]=="read-thermal") {
                 ReadThermalStudy(path,dir,args[0]=="read-thermal-shell");return 0;
             }
+            if(args[0]=="read-assembly-thermal-contact") {
+                ReadAssemblyThermalContact(path,dir);return 0;
+            }
             if(args[0]=="read-drop-study" || args[0]=="rerun-drop") {
                 DropTestStudy(path,dir,args[0]=="rerun-drop");return 0;
             }

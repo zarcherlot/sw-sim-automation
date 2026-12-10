@@ -55,6 +55,18 @@ python -B $thermalTransfer $nativeArchive $temperatureCsv $thermalReport $reques
 
 移交报告绑定原始 CWR、稳态温度、实际结构求解器、C3D10 输入和 FRD，核对输出温度与传入温度。用指定位置的带符号应力与位移检查膨胀，并对全身反力和原点力矩核对平衡。均匀升温控制件可用端面限轴向和两个横向对称面的解析解。非均匀场以及接触、温变或不可逆材料的等价性按相应工况单独验证。
 
+## 装配热接触
+
+`read-assembly-thermal-contact` 独立重开采用单个面面分布热阻和恒定定温边界的保存稳态研究。分布热阻以 m²·K/W 录入。请求给出绝对路径 `model` 和 `cwr`、对应的 `model_sha256`、`cwr_sha256` 以及 `study`、`configuration`、`component_sha256` 和 `component_instances`。组件与实例格式沿用[装配静力](saved-assembly-static.md#准备请求并运行)。
+
+```powershell
+pwsh -NoProfile -File $native -Action read-assembly-thermal-contact -InputFile $approved -OutputDirectory $newRun -NativeWaitSeconds 120
+```
+
+用 `assembly-thermal-contact.json` 核对两侧持久选区、实际实例、面面积、全局坐标和法向、各自的网格节点编号、热物性及定温边界。用 `nodes.csv` 和 `tet10.csv` 复核网格，节点坐标以 mm 记录。求解许可与温度场可用性由求解回执、求解前后 CWR 摘要和实际场覆盖另行确认。
+
+对于共轴等截面两段实体、整端定温且侧壁绝热的工况，可用串联热阻校核。总热阻为两段的 \(L/(kA)\) 与界面 \(R''/A\) 之和。检查热端、冷端和界面的功率平衡，以及界面温度跳变 \(Q R''/A\)。变化的截面、铺展热流和其他换热条件需用适用的空间模型。
+
 ## 尖端取值与发布比对
 
 ### 表面对环境辐射与端部热流

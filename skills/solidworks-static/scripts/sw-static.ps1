@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('inspect','solve','rerun','rerun-shell','prepare-face-force','read-solid-fields','read-contact-pair','export-solid-mesh','import-step','read-level','verify-nonlinear-block','probe-advanced','inventory-advanced','export-modal-mesh','modal-assembly','read-assembly-static','read-mixed-assembly-static','inspect-assembly-cad','create-assembly-static','rerun-assembly-static','reopen-assembly-static','shell-gravity','shell-bending','shell-ends','rebuild-prism','plan','check','seal','verify','export-shell-buckling-mesh','reopen-shell-buckling-mesh','read-thermal-shell','read-thermal','read-drop-study','rerun-drop','read-plate-boundaries','evaluate')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('inspect','solve','rerun','rerun-shell','prepare-face-force','read-solid-fields','read-contact-pair','export-solid-mesh','import-step','read-level','verify-nonlinear-block','probe-advanced','inventory-advanced','export-modal-mesh','modal-assembly','read-assembly-static','read-mixed-assembly-static','inspect-assembly-cad','create-assembly-static','rerun-assembly-static','reopen-assembly-static','shell-gravity','shell-bending','shell-ends','rebuild-prism','plan','check','seal','verify','export-shell-buckling-mesh','reopen-shell-buckling-mesh','read-thermal-shell','read-thermal','read-assembly-thermal-contact','read-drop-study','rerun-drop','read-plate-boundaries','evaluate')][string]$Action,
     [Parameter(Mandatory)][string]$InputFile,
     [string]$OutputDirectory,
     [string]$OutputFile,
@@ -40,7 +40,7 @@ if ($Action -eq 'evaluate') {
     exit $LASTEXITCODE
 }
 $outputPath = '-'
-if ($Action -in 'inspect','solve','rerun','rerun-shell','prepare-face-force','read-solid-fields','read-contact-pair','export-solid-mesh','import-step','read-level','verify-nonlinear-block','probe-advanced','inventory-advanced','export-modal-mesh','modal-assembly','read-assembly-static','read-mixed-assembly-static','inspect-assembly-cad','create-assembly-static','rerun-assembly-static','reopen-assembly-static','shell-gravity','shell-bending','shell-ends','rebuild-prism','plan','export-shell-buckling-mesh','reopen-shell-buckling-mesh','read-thermal-shell','read-thermal','read-drop-study','rerun-drop','read-plate-boundaries') {
+if ($Action -in 'inspect','solve','rerun','rerun-shell','prepare-face-force','read-solid-fields','read-contact-pair','export-solid-mesh','import-step','read-level','verify-nonlinear-block','probe-advanced','inventory-advanced','export-modal-mesh','modal-assembly','read-assembly-static','read-mixed-assembly-static','inspect-assembly-cad','create-assembly-static','rerun-assembly-static','reopen-assembly-static','shell-gravity','shell-bending','shell-ends','rebuild-prism','plan','export-shell-buckling-mesh','reopen-shell-buckling-mesh','read-thermal-shell','read-thermal','read-assembly-thermal-contact','read-drop-study','rerun-drop','read-plate-boundaries') {
     if (!$OutputDirectory) { throw "$Action requires -OutputDirectory" }
     $outputPath = FullPath $OutputDirectory
 } elseif ($Action -eq 'seal') {
@@ -48,7 +48,7 @@ if ($Action -in 'inspect','solve','rerun','rerun-shell','prepare-face-force','re
     $outputPath = FullPath $OutputFile
 }
 if ($outputPath -ne '-' -and (Test-Path -LiteralPath $outputPath)) { throw "Choose a new output path: $outputPath" }
-$online = $Action -in 'inspect','solve','rerun','rerun-shell','prepare-face-force','read-solid-fields','read-contact-pair','export-solid-mesh','import-step','read-level','verify-nonlinear-block','probe-advanced','inventory-advanced','export-modal-mesh','modal-assembly','read-assembly-static','read-mixed-assembly-static','inspect-assembly-cad','create-assembly-static','rerun-assembly-static','reopen-assembly-static','shell-gravity','shell-bending','shell-ends','rebuild-prism','export-shell-buckling-mesh','reopen-shell-buckling-mesh','read-thermal-shell','read-thermal','read-drop-study','rerun-drop','read-plate-boundaries'
+$online = $Action -in 'inspect','solve','rerun','rerun-shell','prepare-face-force','read-solid-fields','read-contact-pair','export-solid-mesh','import-step','read-level','verify-nonlinear-block','probe-advanced','inventory-advanced','export-modal-mesh','modal-assembly','read-assembly-static','read-mixed-assembly-static','inspect-assembly-cad','create-assembly-static','rerun-assembly-static','reopen-assembly-static','shell-gravity','shell-bending','shell-ends','rebuild-prism','export-shell-buckling-mesh','reopen-shell-buckling-mesh','read-thermal-shell','read-thermal','read-assembly-thermal-contact','read-drop-study','rerun-drop','read-plate-boundaries'
 if ($Action -in 'verify','seal' -and !$InputsFile) { throw "$Action requires -InputsFile with the approved inputs" }
 if ($Action -eq 'verify' -and (!$RunDirectory -or !$ExpectedSha256)) { throw 'verify requires -RunDirectory and -ExpectedSha256' }
 if ($Action -eq 'plan' -and !$InspectionFile) { throw 'plan requires -InspectionFile' }
@@ -93,6 +93,7 @@ try {
         $sources += Join-Path $native 'SavedStudy.cs'
         $sources += Join-Path $native 'SavedShell.cs'
         $sources += Join-Path $native 'SavedThermalShell.cs'
+        $sources += Join-Path $native 'SavedAssemblyThermal.cs'
         $sources += Join-Path $native 'SavedDropTest.cs'
         $sources += Join-Path $native 'DropGeometry.cs'
         $sources += Join-Path $native 'SavedShellBuckling.cs'
