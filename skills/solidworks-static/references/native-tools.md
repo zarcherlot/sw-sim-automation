@@ -8,6 +8,8 @@
 | `plan`、`solve`、`prepare-face-force` | 离线整理批准的重力静力输入，在原生副本求解，或建立固定选区与均布面力研究。CAD ID 依赖同一模型摘要与配置。 |
 | `rerun`、`rerun-shell` | 从已有实体或纯壳静力研究建工作副本并复算。保存原生结果和重开证据。 |
 | `rerun-assembly-static`、`reopen-assembly-static` | 按已批准的组件实例复算保存的装配静力研究，归档并独立重开本次 CWR。[请求及证据](saved-assembly-static.md) |
+| `rerun-mixed-assembly-static`、`read-mixed-assembly-static` | 复算保存的梁或壳与实体混合研究，并独立重开新的原生结果。[混合静力](mixed-assembly-static.md) |
+| `read-edge-weld-static` | 从保存的零件静力研究读回两组焊面、焊边和 CWR 中的原生焊缝统计。[焊缝取证](mixed-assembly-static.md#焊缝取证) |
 | `shell-gravity`、`shell-bending`、`shell-ends`、`rebuild-prism` | 根据原生片体与已核对边界建立或核验相应壳工况。曲面重建按实际等截面域验证。 |
 | `read-level`、`read-solid-fields`、`read-contact-pair`、`export-solid-mesh` | 按动作的适用域读回归档场、面力、接触或实体节点与连通。 |
 | `probe-advanced`、`inventory-advanced`、`verify-nonlinear-block` | 核实研究类型、设置、执行和授权证据。`probe-advanced` 仅接受频率与热研究，按类型、名称和配置唯一绑定。 |

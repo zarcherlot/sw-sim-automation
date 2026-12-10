@@ -43,34 +43,65 @@ public partial class StaticRunner {
         return new {solids,beams,shells};
     }
 
+    static AssemblyStaticInputs MixedAssemblyInput(Dictionary<string,object> request) {
+        string model=TextField(request,"model");
+        Require(Path.IsPathRooted(model) && AssemblyFileType(model,".sldasm"),"Expected an absolute mixed assembly path.");
+        var input=new AssemblyStaticInputs {model=Path.GetFullPath(model),model_hash=TextField(request,"model_sha256"),
+            study=TextField(request,"study"),configuration=TextField(request,"configuration"),files=ModalComponentFiles(request),
+            instances=ObjectAt(request["component_instances"],"component instances")};
+        Require(input.CwrFile.IndexOfAny(Path.GetInvalidFileNameChars())<0,"The mixed study must form a valid CWR name.");
+        Require(input.files.Keys.Concat(new[]{input.ModelFile}).Select(Path.GetFileName)
+            .Distinct(StringComparer.OrdinalIgnoreCase).Count()==input.files.Count+1,"Approved documents must have distinct file names.");
+        return input;
+    }
+
+    static ICWStudy SelectMixedAssemblyStudy(IModelDoc2 doc, AssemblyStaticInputs input) {
+        var study=SelectStudyByIdentity(doc,(int)swsAnalysisStudyType_e.swsAnalysisStudyTypeStatic,input.study,input.configuration,
+            candidate=>candidate.MeshType==(int)swsMeshType_e.swsMeshTypeMixed);
+        var options=study.StaticStudyOptions;
+        Require(!options.LargeDisplacement2 && !options.UseSoftSpring2 && !options.UseInertialRelief2 &&
+            options.ThermalResults==0 && !options.CheckFlowPressure2,
+            "Expected small-displacement mixed mechanics with no artificial support or imported fields.");
+        return study;
+    }
+
+    static void SetMixedAssemblyGravity(IModelDoc2 doc, ICWStudy study, double[] requested, string directory) {
+        var matches=AssemblyStaticBoundaries(study).Where(boundary=>boundary.State==0 && boundary.Type==AssemblyGravityType).ToArray();
+        Require(matches.Length==1,"A mixed gravity change requires one active saved gravity load.");
+        var item=matches[0];
+        var gravity=(ICWGravity)item;
+        int selection;
+        var reference=item.GetReferenceGeometry(out selection);
+        Require(reference!=null && sw.IsSame(reference,GlobalXY(doc))==1 && gravity.Unit==(int)swsUnit_e.swsUnitSI,
+            "Mixed gravity must use SI and the saved global XY basis.");
+        var original=SavedGravityAcceleration(gravity);
+        gravity.GravityBeginEdit();
+        gravity.SetGravitationalAcclerationValues(requested[0],requested[1],requested[2]);
+        int code=gravity.GravityEndEdit();
+        var applied=code==0 ? SavedGravityAcceleration(gravity) : null;
+        Write(Path.Combine(directory,"gravity-change.json"),new {code,original_m_s2=original,requested_m_s2=requested,applied_m_s2=applied});
+        Check(code,"Edit saved mixed gravity");
+        Require(applied.Zip(requested,Close).All(equal=>equal),"The native mixed gravity change differs from approval.");
+        SaveAssemblyStaticCopy(doc,Path.Combine(directory,"save-gravity.json"));
+    }
+
     static void ReadMixedAssemblyStatic(string requestPath,string directory) {
         string frozen=Path.Combine(directory,"request.json");
         File.Copy(requestPath,frozen);
         var request=ReadObject(frozen);
         Keys(request,"model model_sha256 configuration study component_sha256 component_instances cwr cwr_sha256");
-        string model=TextField(request,"model"), cwr=TextField(request,"cwr");
-        string cwrDigest=TextField(request,"cwr_sha256");
-        Require(Path.IsPathRooted(model) && AssemblyFileType(model,".sldasm") &&
-            Path.IsPathRooted(cwr) && AssemblyFileType(cwr,".cwr"),"Expected absolute assembly and CWR paths.");
-        var input=new AssemblyStaticInputs {model=Path.GetFullPath(model),model_hash=TextField(request,"model_sha256"),
-            study=TextField(request,"study"),configuration=TextField(request,"configuration"),files=ModalComponentFiles(request),
-            instances=ObjectAt(request["component_instances"],"component instances")};
-        Require(input.files.Keys.Concat(new[]{input.ModelFile}).Select(Path.GetFileName)
-            .Distinct(StringComparer.OrdinalIgnoreCase).Count()==input.files.Count+1,"Approved documents must have distinct file names.");
+        var input=MixedAssemblyInput(request);
+        string cwr=TextField(request,"cwr"),cwrDigest=TextField(request,"cwr_sha256");
+        Require(Path.IsPathRooted(cwr) && AssemblyFileType(cwr,".cwr"),"Expected an absolute mixed CWR path.");
         CheckModalFiles(input.model,input.model_hash,input.files);
         var graph=AssemblyDependencyGraph(input);
         var references=CheckStoredAssemblyReferences(Path.GetDirectoryName(input.model),graph,true);
         Require(SameDigest(Hash(cwr),cwrDigest),"Approved mixed study CWR fingerprint differs.");
         WithAssemblyPackage(input.model,input,true,(doc,warning)=>{
             var instances=ModalAssemblyInstances(doc,input.files,input.instances);
-            var study=SelectStudyByIdentity(doc,(int)swsAnalysisStudyType_e.swsAnalysisStudyTypeStatic,input.study,input.configuration,
-                candidate=>candidate.MeshType==(int)swsMeshType_e.swsMeshTypeMixed);
-            var options=study.StaticStudyOptions;
-            string currentCwr=BoundStudyCwr(options.ResultFolder,input.model,input.study,cwr);
+            var study=SelectMixedAssemblyStudy(doc,input);
+            string currentCwr=BoundStudyCwr(study.StaticStudyOptions.ResultFolder,input.model,input.study,cwr);
             VerifyStudyCwr(currentCwr,cwr,cwrDigest);
-            Require(!options.LargeDisplacement2 && !options.UseSoftSpring2 && !options.UseInertialRelief2 &&
-                options.ThermalResults==0 && !options.CheckFlowPressure2,
-                "Expected small-displacement mixed mechanics with no artificial support or imported fields.");
             var mesh=study.Mesh;
             Require(study.Results!=null && mesh.MeshState==(int)swsMeshState_e.swsMeshStateExistsAndCurrent &&
                 mesh.Quality==(int)swsMeshQuality_e.swsMeshQualityHigh,"Expected current high-quality mixed results.");
@@ -104,7 +135,8 @@ public partial class StaticRunner {
             var contactRecord=new AssemblyDefinitionReadback();
             var contacts=AssemblyContactDefinition(doc,study,contactRecord,null,false);
             var boundaries=AssemblyStaticBoundaries(study).Select(item=>
-                new {definition=AssemblyStaticBoundaryInventory(doc,item),parameters=item.State==0 ? SavedBoundaryParameters(doc,item) : null})
+                new {definition=AssemblyStaticBoundaryInventory(doc,item),parameters=item.State!=0 ? null :
+                    item.Type==AssemblyEdgeWeldType ? ReadSavedEdgeWeld(doc,study,item,true) : SavedBoundaryParameters(doc,item)})
                 .ToArray();
             VerifyStudyCwr(currentCwr,cwr,cwrDigest);
             var tables=new[]{"nodes.csv","elements-native.csv","displacements.csv","reactions.csv","stress-native.csv"}
@@ -115,9 +147,76 @@ public partial class StaticRunner {
                 result_step=1,frame="assembly_global",mesh.NodeCount,mesh.ElementCount,
                 element_inventory=inventory.OrderBy(row=>row.Key).Select(row=>new {populated_slots=row.Key,count=row.Value}).ToArray(),
                 native_element_row_width=width,materials,contacts,contact_selection_ids=contactRecord.selection_ids,
-                boundaries,reactions=wrench,tables,open_warning=warning,native_solver_invoked=false});
+                boundaries,reactions=wrench,tables,open_warning=warning,native_solver_invoked=false,
+                native_adapter_process_id=System.Diagnostics.Process.GetCurrentProcess().Id});
         });
         CheckModalFiles(input.model,input.model_hash,input.files);
         Require(SameDigest(Hash(cwr),cwrDigest),"Mixed CWR changed after close.");
+    }
+
+    static void RerunMixedAssemblyStatic(string requestPath, string directory, ref string stage) {
+        string frozen=Path.Combine(directory,"request.json");
+        File.Copy(requestPath,frozen);
+        var request=ReadObject(frozen);
+        Keys(request,"model model_sha256 configuration study component_sha256 component_instances mesh_scale",
+            "cwr cwr_sha256 gravity_m_s2");
+        var input=MixedAssemblyInput(request);
+        input.scale=Number(request["mesh_scale"],"mesh scale");
+        Require(input.scale>0,"Expected a positive mixed mesh scale.");
+        var acceleration=request.ContainsKey("gravity_m_s2") ? AssemblyVector(request["gravity_m_s2"],"gravity_m_s2") : null;
+        Require(acceleration==null || (acceleration.All(Finite) && Finite(Norm(acceleration)) && Norm(acceleration)>0),
+            "Expected a finite, nonzero mixed gravity acceleration.");
+        Require(request.ContainsKey("cwr")==request.ContainsKey("cwr_sha256"),"Provide both source CWR path and SHA-256.");
+        CheckModalFiles(input.model,input.model_hash,input.files);
+        string sourceFolder=Path.GetDirectoryName(input.model);
+        var graph=AssemblyDependencyGraph(input);
+        CheckStoredAssemblyReferences(sourceFolder,graph,true);
+
+        stage="read the approved mixed study and component instances";
+        WithAssemblyPackage(input.model,input,true,(doc,warning)=>{
+            var study=SelectMixedAssemblyStudy(doc,input);
+            ModalAssemblyInstances(doc,input.files,input.instances);
+            if (request.ContainsKey("cwr")) {
+                string sourceCwr=TextField(request,"cwr");
+                Require(Path.IsPathRooted(sourceCwr) && AssemblyFileType(sourceCwr,".cwr"),"Expected absolute source CWR path.");
+                string active=BoundStudyCwr(study.StaticStudyOptions.ResultFolder,input.model,study.Name,sourceCwr);
+                VerifyStudyCwr(active,sourceCwr,TextField(request,"cwr_sha256"));
+            }
+            Write(Path.Combine(directory,"definition-source.json"),new {study.Name,study.ConfigurationName,study.MeshType,
+                warning,materials=MixedAssemblyMaterials(doc,study)});
+        });
+        CheckModalFiles(input.model,input.model_hash,input.files);
+        stage="persist mixed work copy references";
+        string work=Path.Combine(directory,"work"), model=Path.Combine(work,input.ModelFile), cwr=Path.Combine(directory,input.CwrFile);
+        var components=CopyAssemblyPackage(input,work,graph,directory);
+        var references=CheckStoredAssemblyReferences(work,graph,true);
+        if (acceleration!=null) {
+            stage="persist the approved gravity change";
+            WithAssemblyPackage(model,input,false,(doc,warning)=>{
+                ModalAssemblyInstances(doc,components,input.instances);
+                SetMixedAssemblyGravity(doc,SelectMixedAssemblyStudy(doc,input),acceleration,directory);
+            });
+        }
+        SolveAssemblyPackage(input,model,cwr,directory,components,doc=>SelectMixedAssemblyStudy(doc,input),digest=>{
+            string modelHash=Hash(model);
+            CheckModalFiles(model,modelHash,components);
+            CheckModalFiles(input.model,input.model_hash,input.files);
+            Require(SameDigest(AssemblyCwrDigest(directory,cwr,true),digest),"Mixed CWR changed during native save.");
+            string reopenRequest=Path.Combine(directory,"reopen-request.json");
+            Write(reopenRequest,new {model,model_sha256=modelHash,cwr,cwr_sha256=digest,input.study,input.configuration,
+                component_sha256=components,component_instances=input.instances});
+            var files=new[]{"request.json","definition-source.json","reopen-request.json","mesh.json","solver.json",
+                            "save.json",input.CwrFile,"work/"+input.ModelFile}
+                .Concat(components.Keys.Select(file=>"work/"+file));
+            if (acceleration!=null) files=files.Concat(new[]{"gravity-change.json","save-gravity.json"});
+            string receipt=Path.Combine(directory,"mixed-static-solve.json");
+            Write(receipt,new {schema="mixed-assembly-static-solve/1",native_solver_invoked=true,
+                native_adapter_process_id=System.Diagnostics.Process.GetCurrentProcess().Id,saved_references=references,
+                files=AssemblyInventory(new Bundle(directory),files)});
+            Console.WriteLine(Json.Serialize(new {receipt,sha256=Hash(receipt),cwr,cwr_sha256=digest,
+                native_adapter_process_id=System.Diagnostics.Process.GetCurrentProcess().Id,
+                reopen_request=reopenRequest,reopen_request_sha256=Hash(reopenRequest),native_solver_invoked=true,
+                native_reopen_succeeded=false}));
+        },ref stage);
     }
 }

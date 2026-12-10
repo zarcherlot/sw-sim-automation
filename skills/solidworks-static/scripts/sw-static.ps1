@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('inspect','solve','rerun','rerun-shell','prepare-face-force','read-solid-fields','read-contact-pair','export-solid-mesh','import-step','read-level','verify-nonlinear-block','probe-advanced','inventory-advanced','export-modal-mesh','modal-assembly','read-assembly-static','read-mixed-assembly-static','inspect-assembly-cad','create-assembly-static','rerun-assembly-static','reopen-assembly-static','shell-gravity','shell-bending','shell-ends','rebuild-prism','plan','check','seal','verify','export-shell-buckling-mesh','reopen-shell-buckling-mesh','read-thermal-shell','read-thermal','read-assembly-thermal-contact','read-drop-study','rerun-drop','read-plate-boundaries','evaluate')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('inspect','solve','rerun','rerun-shell','prepare-face-force','read-solid-fields','read-contact-pair','export-solid-mesh','import-step','read-level','verify-nonlinear-block','probe-advanced','inventory-advanced','export-modal-mesh','modal-assembly','read-assembly-static','read-mixed-assembly-static','rerun-mixed-assembly-static','read-edge-weld-static','inspect-assembly-cad','create-assembly-static','rerun-assembly-static','reopen-assembly-static','shell-gravity','shell-bending','shell-ends','rebuild-prism','plan','check','seal','verify','export-shell-buckling-mesh','reopen-shell-buckling-mesh','read-thermal-shell','read-thermal','read-assembly-thermal-contact','read-drop-study','rerun-drop','read-plate-boundaries','evaluate')][string]$Action,
     [Parameter(Mandatory)][string]$InputFile,
     [string]$OutputDirectory,
     [string]$OutputFile,
@@ -26,7 +26,8 @@ if (([bool]$RemoteLoadEvidenceFile -ne [bool]$RemoteLoadEvidenceSha256) -or ($Re
 if ($CheckSolverListing -and $Action -ne 'read-level') { throw '-CheckSolverListing requires read-level' }
 if ($ImportAsMultibodyPart -and $Action -ne 'import-step') { throw '-ImportAsMultibodyPart requires import-step' }
 $assemblySolve = $Action -in 'create-assembly-static','rerun-assembly-static'
-if ($SolveOnly -and !$assemblySolve) { throw '-SolveOnly requires create-assembly-static or rerun-assembly-static' }
+$mixedSolve = $Action -eq 'rerun-mixed-assembly-static'
+if ($SolveOnly -and !$assemblySolve -and !$mixedSolve) { throw '-SolveOnly requires an assembly static solve action' }
 function FullPath([string]$PathValue) {
     $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PathValue)
 }
@@ -43,7 +44,7 @@ if ($Action -eq 'evaluate') {
     exit $LASTEXITCODE
 }
 $outputPath = '-'
-if ($Action -in 'inspect','solve','rerun','rerun-shell','prepare-face-force','read-solid-fields','read-contact-pair','export-solid-mesh','import-step','read-level','verify-nonlinear-block','probe-advanced','inventory-advanced','export-modal-mesh','modal-assembly','read-assembly-static','read-mixed-assembly-static','inspect-assembly-cad','create-assembly-static','rerun-assembly-static','reopen-assembly-static','shell-gravity','shell-bending','shell-ends','rebuild-prism','plan','export-shell-buckling-mesh','reopen-shell-buckling-mesh','read-thermal-shell','read-thermal','read-assembly-thermal-contact','read-drop-study','rerun-drop','read-plate-boundaries') {
+if ($Action -in 'inspect','solve','rerun','rerun-shell','prepare-face-force','read-solid-fields','read-contact-pair','export-solid-mesh','import-step','read-level','verify-nonlinear-block','probe-advanced','inventory-advanced','export-modal-mesh','modal-assembly','read-assembly-static','read-mixed-assembly-static','rerun-mixed-assembly-static','read-edge-weld-static','inspect-assembly-cad','create-assembly-static','rerun-assembly-static','reopen-assembly-static','shell-gravity','shell-bending','shell-ends','rebuild-prism','plan','export-shell-buckling-mesh','reopen-shell-buckling-mesh','read-thermal-shell','read-thermal','read-assembly-thermal-contact','read-drop-study','rerun-drop','read-plate-boundaries') {
     if (!$OutputDirectory) { throw "$Action requires -OutputDirectory" }
     $outputPath = FullPath $OutputDirectory
 } elseif ($Action -eq 'seal') {
@@ -51,7 +52,7 @@ if ($Action -in 'inspect','solve','rerun','rerun-shell','prepare-face-force','re
     $outputPath = FullPath $OutputFile
 }
 if ($outputPath -ne '-' -and (Test-Path -LiteralPath $outputPath)) { throw "Choose a new output path: $outputPath" }
-$online = $Action -in 'inspect','solve','rerun','rerun-shell','prepare-face-force','read-solid-fields','read-contact-pair','export-solid-mesh','import-step','read-level','verify-nonlinear-block','probe-advanced','inventory-advanced','export-modal-mesh','modal-assembly','read-assembly-static','read-mixed-assembly-static','inspect-assembly-cad','create-assembly-static','rerun-assembly-static','reopen-assembly-static','shell-gravity','shell-bending','shell-ends','rebuild-prism','export-shell-buckling-mesh','reopen-shell-buckling-mesh','read-thermal-shell','read-thermal','read-assembly-thermal-contact','read-drop-study','rerun-drop','read-plate-boundaries'
+$online = $Action -in 'inspect','solve','rerun','rerun-shell','prepare-face-force','read-solid-fields','read-contact-pair','export-solid-mesh','import-step','read-level','verify-nonlinear-block','probe-advanced','inventory-advanced','export-modal-mesh','modal-assembly','read-assembly-static','read-mixed-assembly-static','rerun-mixed-assembly-static','read-edge-weld-static','inspect-assembly-cad','create-assembly-static','rerun-assembly-static','reopen-assembly-static','shell-gravity','shell-bending','shell-ends','rebuild-prism','export-shell-buckling-mesh','reopen-shell-buckling-mesh','read-thermal-shell','read-thermal','read-assembly-thermal-contact','read-drop-study','rerun-drop','read-plate-boundaries'
 if ($Action -in 'verify','seal' -and !$InputsFile) { throw "$Action requires -InputsFile with the approved inputs" }
 if ($Action -eq 'verify' -and (!$RunDirectory -or !$ExpectedSha256)) { throw 'verify requires -RunDirectory and -ExpectedSha256' }
 if ($Action -eq 'plan' -and !$InspectionFile) { throw 'plan requires -InspectionFile' }
@@ -107,6 +108,7 @@ try {
         $sources += Join-Path $native 'NewAssemblyBolt.cs'
         $sources += Join-Path $native 'NewAssemblyStaticLoads.cs'
         $sources += Join-Path $native 'MixedAssemblyStatic.cs'
+        $sources += Join-Path $native 'SavedEdgeWeld.cs'
         $sources += Join-Path $native 'AssemblyStaticDefinition.cs'
         $sources += Join-Path $native 'AssemblyStaticResults.cs'
         $sources += Join-Path $native 'FaceForce.cs'
@@ -140,6 +142,31 @@ try {
                     ConvertTo-Json | Set-Content -LiteralPath $reopenRequest -Encoding utf8NoBOM
                 $reopenDirectory = $outputPath + '.native-reopen-' + [guid]::NewGuid().ToString('N').Substring(0,8)
                 & $exe 'reopen-assembly-static' $reopenRequest $reopenDirectory $NativeWaitSeconds
+            }
+            if ($LASTEXITCODE -ne 0) { $solveOutput }
+        } elseif ($mixedSolve -and !$SolveOnly) {
+            $solveOutput = & $exe @nativeArgs
+            if ($LASTEXITCODE -eq 0) {
+                $solved = $solveOutput | Select-Object -Last 1 | ConvertFrom-Json
+                if ((Get-FileHash -LiteralPath $solved.reopen_request).Hash -ne $solved.reopen_request_sha256) {
+                    throw 'The saved mixed reopen request differs from the native solve handoff.'
+                }
+                $reopenDirectory = $outputPath + '.native-reopen-' + [guid]::NewGuid().ToString('N').Substring(0,8)
+                & $exe 'read-mixed-assembly-static' $solved.reopen_request $reopenDirectory $NativeWaitSeconds
+                if ($LASTEXITCODE -eq 0) {
+                    $readback = Join-Path $reopenDirectory 'mixed-static.json'
+                    $reopened = Get-Content -LiteralPath $readback -Raw -Encoding utf8 | ConvertFrom-Json
+                    $mesh = Get-Content -LiteralPath (Join-Path $outputPath 'mesh.json') -Raw -Encoding utf8 | ConvertFrom-Json
+                    if ($reopened.cwr_sha256 -ne $solved.cwr_sha256 -or $reopened.native_solver_invoked -ne $false -or
+                        $reopened.native_adapter_process_id -eq $solved.native_adapter_process_id -or
+                        $reopened.NodeCount -ne $mesh.nodes -or $reopened.ElementCount -ne $mesh.elements) {
+                        throw 'The independent mixed readback differs from the native solver handoff.'
+                    }
+                    $solved.native_reopen_succeeded = $true
+                    $solved | Add-Member -NotePropertyName readback -NotePropertyValue $readback
+                    $solved | Add-Member -NotePropertyName readback_sha256 -NotePropertyValue (Get-FileHash -LiteralPath $readback).Hash.ToLowerInvariant()
+                    $solved | ConvertTo-Json -Compress
+                }
             }
             if ($LASTEXITCODE -ne 0) { $solveOutput }
         } else {

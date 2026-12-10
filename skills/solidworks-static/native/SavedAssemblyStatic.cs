@@ -253,11 +253,36 @@ public partial class StaticRunner {
         CheckModalFiles(model,reboundHash,components);
         var savedReferences=CheckStoredAssemblyReferences(work,graph,true);
 
+        SolveAssemblyPackage(input,model,cwr,directory,components,
+            doc=>SelectSavedStudy(doc,input.study,input.configuration),solvedHash=>{
+            // The solver's study/result COM objects are no longer used once the CAD is saved.
+            // Persist the handoff before closing so a new adapter can finish if session cleanup fails.
+            string modelHash=Hash(model);
+            CheckModalFiles(model,modelHash,components);
+            Require(SameDigest(AssemblyCwrDigest(directory,cwr,true),solvedHash),"CWR changed during native save.");
+            Write(Path.Combine(directory,"cad.json"),new {source_model_sha256=input.model_hash,model_sha256=modelHash,
+                component_sha256=components,saved_references=savedReferences});
+            string receipt=Path.Combine(directory,AssemblySolveReceipt);
+            // Solver scratch files (such as .DSP) may disappear as the native document closes.
+            var durable=new[]{"request.json","cad.json","mesh.json","mesh-basis.json","save-mesh.json",
+                "save.json","solver-start.json","solver.json","definition-work.json",input.CwrFile,
+                create ? "creation-source.json" : "definition-source.json","work/"+input.ModelFile}
+                .Concat(components.Keys.Select(file=>"work/"+file));
+            Write(receipt,new {schema=AssemblySolveSchema,native_adapter_process_id=Process.GetCurrentProcess().Id,
+                files=AssemblyInventory(new Bundle(directory),durable)});
+            Console.WriteLine(Json.Serialize(new {receipt,sha256=Hash(receipt),cwr,cwr_sha256=solvedHash,
+                native_solver_invoked=true,native_reopen_succeeded=false}));
+        },ref stage);
+    }
+
+    static void SolveAssemblyPackage(AssemblyStaticInputs input, string model, string cwr, string directory,
+            Dictionary<string,string> components, Func<IModelDoc2,ICWStudy> selectStudy, Action<string> persistSolved,
+            ref string stage) {
         // Keep definition enumeration out of the writable solver document.
         string nativeStage="open the approved solve copy";
         try {
             WithAssemblyPackage(model,input,false,(doc,warning)=>{
-                var study=SelectSavedStudy(doc,input.study,input.configuration);
+                var study=selectStudy(doc);
                 var options=study.StaticStudyOptions;
                 ModalAssemblyInstances(doc,components,input.instances);
                 Write(Path.Combine(directory,"open-solve.json"),new {warning});
@@ -308,23 +333,7 @@ public partial class StaticRunner {
 
                 nativeStage="save native results and record the disk handoff";
                 SaveAssemblyStaticCopy(doc,Path.Combine(directory,"save.json"));
-                // The solver's study/result COM objects are no longer used once the CAD is saved.
-                // Persist the handoff before closing so a new adapter can finish if session cleanup fails.
-                string modelHash=Hash(model);
-                CheckModalFiles(model,modelHash,components);
-                Require(SameDigest(AssemblyCwrDigest(directory,cwr,true),solvedHash),"CWR changed during native save.");
-                Write(Path.Combine(directory,"cad.json"),new {source_model_sha256=input.model_hash,model_sha256=modelHash,
-                    component_sha256=components,saved_references=savedReferences});
-                string receipt=Path.Combine(directory,AssemblySolveReceipt);
-                // Solver scratch files (such as .DSP) may disappear as the native document closes.
-                var durable=new[]{"request.json","cad.json","mesh.json","mesh-basis.json","save-mesh.json",
-                    "save.json","solver-start.json","solver.json","definition-work.json",input.CwrFile,
-                    create ? "creation-source.json" : "definition-source.json","work/"+input.ModelFile}
-                    .Concat(components.Keys.Select(file=>"work/"+file));
-                Write(receipt,new {schema=AssemblySolveSchema,native_adapter_process_id=Process.GetCurrentProcess().Id,
-                    files=AssemblyInventory(new Bundle(directory),durable)});
-                Console.WriteLine(Json.Serialize(new {receipt,sha256=Hash(receipt),cwr,cwr_sha256=solvedHash,
-                    native_solver_invoked=true,native_reopen_succeeded=false}));
+                persistSolved(solvedHash);
                 nativeStage="close the solved assembly package";
             });
         } catch {
@@ -429,7 +438,8 @@ public partial class StaticRunner {
 
     static partial void RunAssemblyStaticAction(string action, string path, string directory, ref bool handled) {
         if (action!="rerun-assembly-static" && action!="reopen-assembly-static" &&
-            action!="create-assembly-static" && action!="inspect-assembly-cad" && action!="read-mixed-assembly-static") return;
+            action!="create-assembly-static" && action!="inspect-assembly-cad" && action!="read-mixed-assembly-static" &&
+            action!="rerun-mixed-assembly-static" && action!="read-edge-weld-static") return;
         handled=true;
         string stage="read approved request";
         try {
@@ -437,6 +447,11 @@ public partial class StaticRunner {
             else if (action=="read-mixed-assembly-static") {
                 stage="reopen the pinned mixed assembly study";
                 ReadMixedAssemblyStatic(path,directory);
+            }
+            else if (action=="rerun-mixed-assembly-static") RerunMixedAssemblyStatic(path,directory,ref stage);
+            else if (action=="read-edge-weld-static") {
+                stage="reopen saved weld faces, edges and force results";
+                ReadPartEdgeWeldStatic(path,directory);
             }
             else if (action=="reopen-assembly-static") ReplayAssemblyStatic(path,directory,ref stage);
             else RunAssemblyStatic(path,directory,action=="create-assembly-static",ref stage);
