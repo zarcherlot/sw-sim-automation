@@ -47,43 +47,6 @@ python -B $batchTool --batch $ledger record-retry-result $taskId $resultJson $re
 
 盲算回合结束且需要跨会话重做时，先从应用确认该回合已终止，再执行 `retry-blind <taskId> --thread-id <id> --turn-id <terminal-turn-id> --reason <reason>`。如果恢复需要独立记录的适配器，可用 `--adapter <manifest>` 登记其摘要。输入和当前尝试的相对路径均从 `batch.json` 所在目录解析，尝试须在本件目录内。该命令保留原会话、目录与日志，分配新的尝试编号并把本件退回待派发。主 session 按下一步新建仿真 session，再核验新尝试。
 
-## 许可输入与限时答卷
-
-### 输入快照验收
-
-在协调侧从冻结的原始发布中确定许可路径和文件摘要。按清单复制题面和声明的数据，将相对 `path`、`bytes` 和 SHA-256 登记到 `input-manifest.json`，并在台账固定清单摘要。设置本件的 `allowed_input_paths` 为批准路径数组。使用以 `/` 分隔的规范相对路径。
-
-```powershell
-python -B $batchTool --batch $ledger check-inputs $taskId
-```
-
-设置许可清单后，工具要求快照的完整目录树与清单一致，只额外容纳根目录的 `input-manifest.json`。缺项、清单外文件或目录、符号链接及 Windows 重解析点都会阻塞。派发与验封时重复核对。已有未设置许可清单的台账沿用逐文件摘要检查。
-
-正式盲测要用实际代理、求解器子进程和已启用工具另验隔离。先用合成哨兵验证题面只读、写入限于本次输出、评分侧和邻题不可读，再用可达的阳性对照验证网络及回环限制。确认超时能回收整棵进程树，并实测评分材料仅在封存和停机后对独立评测进程可见。许可清单与分目录只约束交付内容。同账号目录分置的结果按工程基线记录。
-
-### 由写入方发布答卷
-
-在台账为本件设置正的 `answer_timeout_s`。可用 `answer_units` 对象登记许可数量键及单位。派发后，在启动计时的求解工作前由协调侧建立时钟。时钟固定本件、尝试编号、输入摘要和单调截止时间。重复启动读取同一时钟。协调侧保持台账和时钟可核验，写入方只需本次尝试及其批准输入。开始、发布与关停使用同一台机器、同一次开机的单调时钟。截止证据依赖受信的发布器和监督进程。正式盲测还应验证候选进程无权改写可信时钟、快照回执和终止确认。
-
-```powershell
-python -B $batchTool --batch $ledger start-answer-clock $taskId
-$publisher = Join-Path (Split-Path -Parent $batchTool) 'answer_checkpoint.py'
-python -B $publisher $attemptDir --answer $draftAnswer --report $draftReport
-```
-
-每版 JSON 包含本件 `task`、求解软件 `software` 和非空的带符号有限数值 `quantities`。报告可省略。补写报告时连同对应答案一起发布。调用者也可在单一写入进程中直接调用 `publish_checkpoint(attempt, answer_bytes, report_bytes)`。发布会关闭临时文件并在同目录原子替换预览文件，再把同版字节写入 `observed/` 下的专属快照。只有答案及其可选报告写完、关闭且单调时间严格早于截止时才提交快照回执。中途退出缺回执的版本会被忽略，截止发布失败返回 124。运行期监控进程状态、时钟和日志，等写入进程树退出后再读取答卷文件，避免占用 Windows 替换所需的文件句柄。
-
-### 停机后验封并移交评测
-
-由协调侧在确认盲算回合结束且所有后端子进程已退出后，在尝试目录写入 `terminal.json`。记录 `schema_version: 1`、`task_id`、`attempt`、`case_thread_id`、`blind_turn_id`、台账返回的 `clock_sha256`、`process_tree_stopped: true` 及 `status`（`complete`、`timed_out` 或 `blocked`）。工具核对回执归属和摘要。停止进程树由实际调度器完成，终止回执由协调侧出具。需要重跑时按新尝试登记时钟。
-
-```powershell
-python -B $batchTool --batch $ledger seal-handoff $taskId handoff-draft.json --terminal-receipt terminal.json
-python -B $batchTool --batch $ledger check-handoff $taskId $resultJson $reportedSha256
-```
-
-限时封存草稿可用 `{"artifacts": []}`。封存选择最后一份完整且按时的快照，在 `case-result.json` 的 `timed_answer` 中登记答案、可选报告、快照回执、时钟和终止回执。协调侧验哈希后把 `timed_answer.answer` 指向的版本交给独立评测。无完整快照时保留诊断，并按实际阻塞落账。封存与求解器终止状态可分别核对。原生工具仍按独立重开证据推进台账的评测回合。
-
 ## 验封凭证
 
 - 算例会话将 `case-result.json` 写入尝试目录，字段包括 `schema_version: 1`、`task_id`、`status: sealed`、`input_manifest_sha256`。各档原生清单、请求、字段结果与核验资料用 `{"path": "相对路径", "sha256": "摘要"}` 登记。会话交付该 JSON 路径和独立报出的 SHA-256。已有无版本字段的首版交接按版本 1 核验。
@@ -116,7 +79,7 @@ python -B $batchTool --batch $ledger check-handoff $taskId $resultJson $reported
 
 ## 实验 Excel
 
-`experiment-tracker.json` 配置发布清单、工作簿和已核实的旧实验。可用 `source_root` 指定发布根目录，用 `batch_ledgers` 指定台账路径列表，路径相对于配置文件解析。省略发布根时采用 `candidate/tasks.jsonl` 上两级目录。为每个发布保留独立的发布根目录，使清单字节相同的发布仍可区分。台账的 `source_root` 相对于台账目录解析，须与工作簿配置的发布根一致。台账同时提供 `source_catalog_sha256` 时再核对清单摘要。
+`experiment-tracker.json` 配置发布清单、工作簿和已核实的旧实验。可用 `source_root` 指定发布根目录，用 `batch_ledgers` 指定台账路径列表，路径相对于配置文件解析。省略发布根时采用清单路径上两级目录。为每个发布保留独立的发布根目录，使清单字节相同的发布仍可区分。台账的 `source_root` 相对于台账目录解析，须与工作簿配置的发布根一致。台账同时提供 `source_catalog_sha256` 时再核对清单摘要。
 
 归档任意模型的独立比较时，可在 `historical` 中登记 `kind: "comparison"`、`task_id`、相对于配置的 `path` 和 `sha256`。工具用报告中的 `task_id` 与发布清单配对，并核对指标和总评。若原报告声明独立验封链接，请把验封与封存件一并保存在配置目录可核对的路径下。每项可带 `study_id`。CADWorld 和 FCVM 的旧归档读取沿用已有配置。
 

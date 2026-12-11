@@ -1,14 +1,14 @@
 # SOLIDWORKS Simulation Automation
 
-`sw-sim-automation` 为 Windows 桌面上的 SOLIDWORKS Simulation 提供线性静力分析自动化工具。它覆盖实体和薄壳的建模、求解与结果复核，并可在 Codex 中组织可续跑的算例盲测。
+`sw-sim-automation` 为 Windows 桌面上的 SOLIDWORKS Simulation 提供线性静力分析自动化工具。工具覆盖已验证的实体、薄壳与装配工况，用于准备工程输入、执行研究、重开结果及核对验收证据。
 
-[快速开始](#快速开始) · [文档与目录](#文档与目录) · [评测与回归](#评测与回归) · [MIT 许可证](LICENSE)
+[快速开始](#快速开始) · [文档与目录](#文档与目录) · [工程验收与回归](#工程验收与回归) · [MIT 许可证](LICENSE)
 
 ## 主要功能
 
 - **原生静力分析**。导入 STEP 并检查零件配置、几何和研究定义。复算已有实体静力研究，或为符合条件的模型建立固定面重力、实体均布面力、等厚薄壳自重或边总力研究。[原生执行器手册](skills/solidworks-static/references/runtime.md) · [薄壳边总力](skills/solidworks-static/references/shell-bending.md)
 - **结果复核与验封**。从重开的模型和 CWR 结果文件读取位移、应力和反力，核对网格变化和载荷平衡，并以 SHA-256 将求解工件与批准输入绑定。对符合条件的 Tet10 实体网格，还可独立复算线弹性屈曲因子。[数值核验与参考配对](skills/solidworks-static/references/gates.md) · [实体弹性屈曲复算](skills/solidworks-static/references/solid-buckling.md)
-- **算例盲测**。逐件派发仿真、验封交付、对照独立参考评分，并从批次台账恢复进度。配置台账后可随批次状态更新 Excel 实验记录。限时外部求解支持许可输入清单和由写入方提交的截止前答卷快照。[批次台账与交接](skills/solidworks-sim-benchmark/references/batch-records.md) · [限时答卷](skills/solidworks-sim-benchmark/references/batch-records.md#许可输入与限时答卷)
+- **工程验收**。按批准的 CAD 版本和工况固定输入摘要，以原生重开记录和独立参考核对指标、取值口径与容差。通过 `evaluate` 汇总多工况的有效性、达标状态和待补证据。[工程验收入口](evaluation/grading.md#多工况裁决) · [验收门槛](skills/solidworks-static/references/gates.md)
 
 ## 运行环境
 
@@ -52,29 +52,28 @@ Get-Content -LiteralPath "$run/inspection/inspection.json" -Raw
 
 ### 在 Codex 中使用
 
-从仓库根目录执行以下命令，将两个完整的技能目录安装到项目的 `.agents/skills`。[Codex 技能目录约定](https://learn.chatgpt.com/docs/build-skills#where-codex-loads-local-skills)
+从仓库根目录执行以下命令，将工程分析技能安装到项目的 `.agents/skills`。[Codex 技能目录约定](https://learn.chatgpt.com/docs/build-skills#where-codex-loads-local-skills)
 
 ```powershell
 New-Item -ItemType Directory -Path '.agents/skills' -Force | Out-Null
-Copy-Item -LiteralPath 'skills/solidworks-static','skills/solidworks-sim-benchmark' `
-    -Destination '.agents/skills' -Recurse
+Copy-Item -LiteralPath 'skills/solidworks-static' -Destination '.agents/skills' -Recurse
 ```
 
-在 Codex 中打开仓库目录，用 `$solidworks-static` 发起单件分析，附上零件路径、配置或研究名称、工况与待查指标。批量盲测用 `$solidworks-sim-benchmark`，并提供数据集位置、算例范围和批次输出目录。自动派发和接续需要可用的 Codex 桌面会话工具，批次工作目录按本机实际路径配置。[批次启动与恢复](skills/solidworks-sim-benchmark/SKILL.md)
+在 Codex 中打开仓库目录，用 `$solidworks-static` 发起工程分析，附上批准的零件或装配体、配置或研究名称、工况及待查指标。需要判定达标时，同时提供判据和来源。[静力分析入口](skills/solidworks-static/SKILL.md)
 
 ## 文档与目录
 
 | 目录 | 内容 |
 | --- | --- |
 | [`skills/solidworks-static/`](skills/solidworks-static/) | 单件分析技能、PowerShell 入口、C# 执行器和输入文件规范。[技能说明](skills/solidworks-static/SKILL.md) · [JSON Schema](skills/solidworks-static/native/contracts/) |
-| [`skills/solidworks-sim-benchmark/`](skills/solidworks-sim-benchmark/) | 批次编排技能、状态台账与 Excel 汇总工具。[技能说明](skills/solidworks-sim-benchmark/SKILL.md) |
-| [`evaluation/`](evaluation/) | 评测入口、示例算例、回归用例与参考判据。[评分协议](evaluation/grading.md) · [验证记录](evaluation/verification.md) |
+| [`skills/solidworks-sim-benchmark/`](skills/solidworks-sim-benchmark/) | 开发回归批次、验封台账与 Excel 汇总工具。[技能说明](skills/solidworks-sim-benchmark/SKILL.md) |
+| [`evaluation/`](evaluation/) | 工程验收入口、示例、离线回归与参考判据。[验收协议](evaluation/grading.md) · [验证记录](evaluation/verification.md) |
 
-## 评测与回归
+## 工程验收与回归
 
-[GeoFEM-Bench 0.2.1 全量基线](evaluation/baselines/geofem-bench-0.2.1-20261211/README.md) 记录了 Windows 全量运行的官方评分表与复评摘要。
+保存批准的模型与分析请求，按适用入口保存求解工件和独立重开证据。用 `verify` 核对工件及摘要，用 `compare-metrics` 在同一工况、测区、分量和单位下对照独立参考。多工况判据可由 `evaluate` 统一核验。[验收输入与调用](evaluation/grading.md) · [原生运行与验封](skills/solidworks-static/references/runtime.md)
 
-盲测时只向被测会话提供本件批准的几何与工况。评测方先核验工件和摘要，再依据同一工况、测区、分量、单位和容差对照独立参考。仓库附带一个从 STEP 导入、分档求解到封存和评分的薄壳算例。[端到端复现脚本](evaluation/cases/shell-bending/replay.ps1) · [评分输入与调用](evaluation/grading.md)
+仓库附带从 STEP 导入、分档求解到验封与判据核对的薄壳示例。验证工具版本时，可将 `skills/solidworks-sim-benchmark` 复制到项目的 `.agents/skills`，再用 `$solidworks-sim-benchmark` 组织开发回归。[薄壳示例复现](evaluation/cases/shell-bending/replay.ps1) · [回归批次](skills/solidworks-sim-benchmark/SKILL.md)
 
 完整离线回归使用 Windows x64、Python 3.11 x64、PowerShell 7（`pwsh`）和 64 位 .NET Framework C# 编译器。编译器应位于 `%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe`。Windows 上的离线验封会用它编译 C# 检查程序。安装依赖后，回归在本机读取测试夹具，无需启动 SOLIDWORKS 或加载 Simulation 插件。
 
@@ -98,7 +97,7 @@ foreach ($suite in 'evaluation', 'skills/solidworks-static/tests', 'skills/solid
 
 ## 贡献
 
-欢迎提交 Issue 或 Pull Request。报告问题时，请附 SOLIDWORKS 与 Simulation 版本、复现命令、预期与实际结果，以及可共享的最小输入和日志。修改求解、读回或评分逻辑时，请附相应的回归结果。
+欢迎提交 Issue 或 Pull Request。报告问题时，请附 SOLIDWORKS 与 Simulation 版本、复现命令、预期与实际结果，以及可共享的最小输入和日志。修改求解、读回或验收逻辑时，请附相应的回归结果。
 
 ## 许可证
 

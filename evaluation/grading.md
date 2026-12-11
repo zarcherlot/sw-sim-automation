@@ -1,6 +1,6 @@
-# 独立评分
+# 工程验收与独立参考对照
 
-`grade.py` 使用 Python 3.11+ 标准库，支持首轮手工封存件、原生 `static_run_seal` 版本 1、薄壳边力 `static_shell_bending_seal` 版本 1 和已保存研究的 `saved-static-study/1`。评分方在求解前冻结物理用例和参考资料的字节摘要，收到独立交付的封存 SHA-256 后评分。盲算环境只安装技能子目录。评分资料由评测方保管。
+`grade.py` 使用 Python 3.11+ 标准库，支持手工封存件、原生 `static_run_seal` 版本 1、薄壳边力 `static_shell_bending_seal` 版本 1 和已保存研究的 `saved-static-study/1`。在求解前固定批准的工况和验收判据摘要。验收时用独立交付的 SHA-256 核对封存工件，再按批准口径对照独立参考。
 
 ## 对照已独立验封的任意点指标
 
@@ -15,8 +15,6 @@ python -B evaluation/grade.py compare-metrics --verification $verify --verificat
 瞬态热、模态时程、冲击、跌落等时域点值须在双方 `load_case` 登记实际样本秒值 `time_s` 和物理零点的稳定标识 `time_origin`。例如 `solver_start` 与 `first_geometric_contact` 是两个事件。`ModalTimeHistory`、`modal_time_history` 等大小写和分隔符变体按同一时域标签处理。双方仍须登记各自正整数 `result_step`，时域允许不同步索引对应同一实际时刻。静力和频域沿用步号配对。
 
 双方以同一物理事件为零点时，直接配对实际秒值。零点不同时，将已核实的事件时刻和来源随已固定摘要的回执或参考包登记在 `load_case.time_alignment`。例如本地时钟以求解起点为零，已核实几何首碰发生于该时钟的 0.005 s，可登记 `{"origin":"first_geometric_contact","origin_time_s":0.005,"source":"实际首碰量测及其出处"}`。评分从本地 `time_s` 减去 `origin_time_s`，再按共同事件及换算后的实时时刻配对。`time_pairing` 记录实际用于比较的零点及两侧秒值。事件时刻须来自该工况的核验证据。
-
-AgentFEM 与 GeoPINONet 解析器用于各自的发布格式。前者按边连通性和批准平面核对支承与载荷；后者按 CAD 摘要、发布源标识、工况与实际面法向配对 CSV。GeoPINONet 同工况验收还需要已固定摘要的原始求解条件、离散覆盖与容差出处。
 
 ## 多工况裁决
 
@@ -108,7 +106,7 @@ python -B evaluation/grade.py --case $physicalCase --case-sha256 $caseHash --sea
 python evaluation/grade.py --case $frozenCase --case-sha256 $recordedCaseHash --seal $seal --seal-sha256 $submittedHash --run-dir $run --output $newComparison
 ```
 
-以下为用例形状示例。材料和测量面的坐标来自出题依据，独立于被测会话生成的计划。用数值为零的 `coordinate_m` 指定平面时，仍有全局坐标含义。`response_sign` 为可选的方向校验，取 `negative`、`positive` 或 `zero`。
+以下为用例形状示例。材料和测量面的坐标来自已批准的物理工况。用数值为零的 `coordinate_m` 指定平面时，仍有全局坐标含义。`response_sign` 为可选的方向校验，取 `negative`、`positive` 或 `zero`。
 
 ```json
 {
@@ -136,13 +134,3 @@ python evaluation/grade.py --case $frozenCase --case-sha256 $recordedCaseHash --
 判据也可单独冻结。省略用例中的 `criterion`，同时传入 `--criterion <文件> --criterion-sha256 <预先记录的摘要>`。可读取首轮的 `frozen-criterion.json`，或本仓库的点值指标合同。两处都给出判据时会校验一致性。点值指标合同还会核验分量、端面引用、采样和单位。[回归指标合同](criteria/static-24-criterion.json)
 
 返回码 0 表示评分通过或完成无目标的表征，3 表示数值有效但超出回归容差，2 表示证据、判据或执行存在错误。成功及失败均输出 JSON 到新路径，失败包含原因。查询历史手工封存件时使用原生运行子目录作为 `--run-dir`。可用 `python -B evaluation/test_workflow.py` 在 Windows 上运行离线回归，测试使用临时合成工件和公开 CLI。
-
-## CADFEM-Bench AgentFEM 支架
-
-完成独立验封后，用 Python 3.11 及 NumPy、meshio 运行家族评测入口。
-
-```powershell
-python -X utf8 -B evaluation/review_agentfem.py $batchLedger $taskId $reviewKey --output $comparisonJson
-```
-
-评测键取自台账中该件当前的派发记录。输出使用该评测目录内的绝对新路径。入口核对验封和发布档案指纹，从 Gmsh 及原始 NPZ 重算发布的承载面节点均值和全体已导出实体节点的峰值，再对照独立验封读数。保留面积均值、角点采样及网格差异作为诊断。数值结论写在 `numerical_status`。发布配对不足时仍输出有依据的数值对照，并记录具体缺口。成功写入评测记录时退出 0，验封或评测入口失败时退出 2。
