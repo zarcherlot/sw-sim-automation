@@ -30,6 +30,8 @@ pwsh -NoProfile -File $native -Action evaluate -InputFile $set -ExpectedSha256 $
 - 评价集合按 `evaluation-set.schema.json` 提供 `kind: evaluation_set`、`schema_version: 1`、同一 `contract_id` 和 `design_revision`，以及 `case_runs`。每项写 `case_id`、`primary_run_id` 和 `supporting_run_ids`。
 - 合同包含相同的版本和身份，另有 `case_models`（工况 ID 到批准模型 SHA-256）和 `criteria`（版本化判据数组）。每条判据按约定包含指标口径、取样、限值及依据、`decision_basis` 与 `required_checks`。默认以判据 ID 查找观察值，可用 `observation_id` 指定。位移的有向投影写 `quantity: displacement`、`component: projection`、`direction`、`value_mode` 以及 `aggregation`。同样可声明明确的 X、Y 或 Z 分量。历史的 `UY/max_downward` 仍按向下幅值处理。
 - 版本 1 运行清单的 `runs` 按运行 ID 索引。可引用独立 `verification`，或提供 `case`、`seal` 和绝对 `run_directory` 重放支持的实体与壳静力封存件。文件引用同时提供绝对 `path` 和 `sha256`。独立回执和其封存件携带相同的 `task_id`、`design_revision`、`run_id`。静力重放以批准用例的 `evaluation_identity` 记录 `case_id`、`design_revision` 和 `run_id`，并用 `observation_id` 命名结果。
+- 编制合同时，在 `case_inputs` 按工况 ID 固定批准输入。独立回执使用 `case_inputs[case_id].input_manifest_sha256`，取计算前批准的输入清单文件摘要。该清单应覆盖模型配置、材料、载荷、支承、步号及其他定义该工况的输入。回执与封存件中的输入清单摘要均须匹配。直接重验使用 `case_inputs[case_id].replay_case_sha256[run_id]`，取对应批准 `case` 文件的摘要，重验会继续核对该文件列出的输入及封存工件。
+- 主运行和已提供的支撑运行均按各自入口核对合同绑定。一个工况可同时登记两种入口。已有版本 1 评价集合、运行清单和回执可沿用。迁移旧合同时，依据独立保管的批准输入补填对应摘要，再重新计算合同 SHA-256。待评运行清单的摘要只校验提交本身。缺少批准绑定时，逐项保留 `insufficient` 和 `APPROVED_INPUT_BINDING_MISSING`，摘要冲突时该项证据无效。
 - 回执的每个观察值可用 `checks` 按检查 ID 标记 `pass`、`fail` 或 `unknown`。支持运行需与主运行的模型、物理工况和指标绑定一致。区间由主运行的独立回执提供 `band.lower`、`band.upper`、`band.method` 和 `band.evidence_run_ids`，且包含名义值及其运行 ID。单次点值或相邻网格差不会自动生成区间。
 - `planning` 可记录任务意图 `intent`、`design_allowed`、`remaining_solves`、`minimum_additional_solves`、`dominant_uncertainty` 和 `stalled`。汇总器从这些已登记的状态给出后续动作和预算状态。合格界限等号计入允许范围，任何可信超限都保留，其他工况的待判状态仍逐项可见。
 

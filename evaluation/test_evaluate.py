@@ -5,9 +5,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 from decision import action, decide, matches_metric
+from evaluate import evaluate
 
 
 HERE = Path(__file__).resolve().parent
@@ -83,7 +85,8 @@ class DecisionTests(unittest.TestCase):
                              limit_source="frozen acceptance requirement")
                         for case,basis in (("case-b","point"),("case-a","band"))]
             shared = dict(schema_version=1,contract_id="bracket",design_revision="revision-2")
-            contract = write("contract.json",dict(shared,criteria=criteria,case_models={"case-a":digest,"case-b":digest}))
+            contract = write("contract.json",dict(shared,criteria=criteria,case_models={"case-a":digest,"case-b":digest},
+                             case_inputs={key: {"input_manifest_sha256": digest} for key in ("case-a", "case-b")}))
             selection = write("set.json",dict(shared,kind="evaluation_set",case_runs=[
                 dict(case_id="case-b",primary_run_id="b2",supporting_run_ids=[]),
                 dict(case_id="case-a",primary_run_id="a2",supporting_run_ids=["a2b"])]))
@@ -122,6 +125,59 @@ class DecisionTests(unittest.TestCase):
                     self.assertEqual(result["items"][1]["reason_code"], reason)
                     if check == "fail":
                         self.assertEqual(result["items"][1]["validity"], "invalid")
+
+    def test_receipt_inputs_are_frozen_for_primary_and_support(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+
+            def write(name, record):
+                path = root / name
+                path.write_text(json.dumps(record), encoding="utf-8")
+                return dict(path=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+            model = {"sha256": "a" * 64}
+            metric = dict(quantity="displacement", component="Z", value_mode="signed", aggregation="min",
+                          region_ref="tip", unit="mm", frame="model_global", sampling="nodal")
+            gate = "G1.load_binding"
+            shared = dict(schema_version=1, contract_id="approved service force", design_revision="r1")
+            approved_manifest = write("service.json", {"force_N": -16})["sha256"]
+            lighter_manifest = write("lighter.json", {"force_N": -8})["sha256"]
+            criterion = dict(kind="criterion", schema_version=1, id="tip", case_id="service", metric=metric,
+                             required_checks=[gate], decision_basis="point", limit=dict(op="lower", lower=-1),
+                             limit_source="service displacement requirement")
+            frozen = dict(shared, case_models={"service": model["sha256"]}, criteria=[criterion])
+            selection = write("set.json", dict(shared, kind="evaluation_set", case_runs=[
+                dict(case_id="service", primary_run_id="primary", supporting_run_ids=["support"])]))
+
+            def receipt(run_id, manifest, force, value):
+                identity = dict(task_id="service", design_revision="r1", run_id=run_id, input_manifest_sha256=manifest)
+                seal = write(run_id + "-sealed.json", dict(identity, status="sealed"))
+                observation = dict(model=model, load_case={"force_N": force}, metric=metric,
+                                   numerically_valid=True, value=value, checks={gate: "pass"})
+                return dict(verification=write(run_id + "-receipt.json", dict(identity, schema_version=1,
+                            inputs_verified=True, native_reopen_verified=True, physical_checks_passed=True,
+                            case_result=seal["path"], case_result_sha256=seal["sha256"], observations={"tip": observation})))
+
+            for role, legacy, inconsistent_observation, expected in (
+                (None, False, False, ("some_unmet", "valid", "OUTSIDE_LIMIT")),
+                ("primary", False, False, ("undetermined", "invalid", "RUN_EVIDENCE_INVALID")),
+                ("support", False, True, ("undetermined", "invalid", "RUN_EVIDENCE_INVALID")),
+                (None, True, False, ("undetermined", "insufficient", "APPROVED_INPUT_BINDING_MISSING")),
+            ):
+                with self.subTest(role=role, legacy=legacy):
+                    contract = frozen if legacy else dict(frozen, case_inputs={
+                        "service": {"input_manifest_sha256": approved_manifest.upper()}})
+                    runs = {key: receipt(key, lighter_manifest if key == role else approved_manifest,
+                                        -8 if key == role and not inconsistent_observation else -16,
+                                        -0.8229 if key == role else -1.6457) for key in ("primary", "support")}
+                    args = SimpleNamespace()
+                    for name, ref in (("contract", write("contract.json", contract)), ("evaluation_set", selection),
+                                      ("runs", write("runs.json", dict(schema_version=1, runs=runs)))):
+                        setattr(args, name, Path(ref["path"]))
+                        setattr(args, name + "_sha256", ref["sha256"])
+                    result = evaluate(args)
+                    item = result["items"][0]
+                    self.assertEqual((result["overall"], item["validity"], item["reason_code"]), expected)
 
 
 if __name__ == "__main__":

@@ -74,12 +74,25 @@ Copy-Item -LiteralPath 'skills/solidworks-static','skills/solidworks-sim-benchma
 
 盲测时只向被测会话提供本件批准的几何与工况。评测方先核验工件和摘要，再依据同一工况、测区、分量、单位和容差对照独立参考。仓库附带一个从 STEP 导入、分档求解到封存和评分的薄壳算例。[端到端复现脚本](evaluation/cases/shell-bending/replay.ps1) · [评分输入与调用](evaluation/grading.md)
 
-在 Windows 上可从仓库根目录运行以下离线回归。测试覆盖请求和数值核验、工件篡改检测、参考评分以及批次接续，运行时无需启动 SOLIDWORKS。
+完整离线回归使用 Windows x64、Python 3.11 x64、PowerShell 7（`pwsh`）和 64 位 .NET Framework C# 编译器。编译器应位于 `%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe`。Windows 上的离线验封会用它编译 C# 检查程序。安装依赖后，回归在本机读取测试夹具，无需启动 SOLIDWORKS 或加载 Simulation 插件。
+
+从仓库根目录在 PowerShell 7 中执行以下命令。`requirements-test.txt` 固定 NumPy、SciPy、scikit-fem 和 meshio。`requirements-test-geometry.txt` 同时安装 OCP，开启 STEP 截面、薄壳端边和重建测试。只需运行基础回归时可改用 `requirements-test.txt`，缺少 OCP 的几何测试会跳过。将虚拟环境的 `Scripts` 加入 `PATH`，使 PowerShell 子进程也使用同一解释器。[基础依赖](requirements-test.txt) · [完整几何依赖](requirements-test-geometry.txt)
 
 ```powershell
-python -B evaluation/test_workflow.py
-python -B -m unittest discover -s skills/solidworks-sim-benchmark/scripts -p 'test_*.py'
+$testEnv = Join-Path ([IO.Path]::GetTempPath()) 'sw-sim-offline-tests'
+python -m venv $testEnv
+$env:PATH = "$(Join-Path $testEnv 'Scripts');$env:PATH"
+$env:PYTHONUTF8 = '1'
+python -m pip install -r requirements-test-geometry.txt
+if ($LASTEXITCODE -ne 0) { throw '测试依赖安装失败。' }
+
+foreach ($suite in 'evaluation', 'skills/solidworks-static/tests', 'skills/solidworks-sim-benchmark/scripts') {
+    python -B -m unittest discover -s $suite -p 'test_*.py'
+    if ($LASTEXITCODE -ne 0) { throw "回归失败：$suite" }
+}
 ```
+
+在断网机器上安装时，可在同为 Windows x64 和 Python 3.11 的联网机器上用 `python -m pip download -r requirements-test-geometry.txt -d wheelhouse` 预备安装包，再用 `python -m pip install --no-index --find-links wheelhouse -r requirements-test-geometry.txt` 安装。GitHub Actions 在 Windows 上使用完整依赖并运行上述三套发现式回归。[离线回归工作流](.github/workflows/offline-regression.yml)
 
 ## 贡献
 

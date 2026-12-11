@@ -65,7 +65,8 @@ python -B $batchTool --batch $ledger record-retry-result $taskId $resultJson $re
   工具从选定台账读取批准输入和冻结运行时，生成 `case-result.json` 中的规范路径、文件长度和摘要，并在落盘前执行同一套 `check-handoff` 核验。返回值包含结果路径和 SHA-256。重新验封使用该摘要。`frozen_manifest.path` 记录清单文件名，`frozen_skill.path` 采用清单中的路径，批准依赖采用其登记根下的路径。已有封存可继续用 `check-handoff` 读取。
 - 已有交付的 `input_snapshot_files` 按批准输入清单校验。顶层 `input_manifest` 的旧式相对引用须精确解析到该件批准的 `input-manifest.json`。
 - `check-handoff` 核对输入和交接文件完整性。主会话按工况选择冻结运行时的验封入口。静力原生重放可用 `sw-static.ps1 -Action verify`。批次采用原生网格和独立模态求解时，使用该批次的模态验封入口核对 CWR、重开节点和连接、转译输入重放及独立模态证据，并查验材料和支承的读回记录。用 `native_result_scope` 和 `method` 记录各自来源。独立验封 JSON 至少登记 `task_id`、`case_thread_id`、`inputs_verified: true`、`native_reopen_verified: true`、`case_result`、`case_result_sha256`，以及本次工况的实际核验结论。
-- 评测回合将评分 JSON 写在封存工件之外，包含 `task_id`、`review_key`、`numerical_status`（`met`、`unmet` 或 `indeterminate`）、`independent_verification` 和 `independent_verification_sha256`。按现有独立评分入口及数据集源档生成实际参考、取值口径与偏差。主 session 传入已验封记录及其 SHA-256。只有独立验封明确包含布尔值 `physical_checks_passed: true`，台账才接受 `met` 或 `unmet`。
+- 评测回合将评分 JSON 写在封存工件之外，包含 `task_id`、`review_key`、`numerical_status`（`met`、`unmet` 或 `indeterminate`）、`independent_verification` 和 `independent_verification_sha256`。台账核对回合、独立验封和实际封存件，验证比较口径、容差、逐项与汇总结论。只有独立验封明确包含布尔值 `physical_checks_passed: true`，台账才接受 `met` 或 `unmet`。
+- `compare-metrics` 的版本 1 回执包含 `reference_sha256` 和按指标 ID 索引的 `metrics`。台账用已验封观察值和回执内的参考定义重新配对、换算和计算容差。历史扁平比较可沿用具名指标对象、数组或单指标字段，以及原有发布来源或参考摘要。每个有结论的指标须有可配对的测量值、参考值、单位和适用容差。至少一个指标确认超差时总评为 `unmet`，所有指标达标时总评为 `met`，其余为 `indeterminate`。
 - 频率评测从独立验封的 `metrics` 取值，按工况、模态编号、振型和单位核对发布表格的行。发布表同时给出理论值和软件结果时，沿用任务指定的比较列并保留另一列。发布未给验收容差时，数值达标结论填 `indeterminate`，网格和约束门槛单独报告。
 
 ## 沉淀记录
@@ -80,13 +81,13 @@ python -B $batchTool --batch $ledger record-retry-result $taskId $resultJson $re
 
 `experiment-tracker.json` 配置发布清单、工作簿和已核实的旧实验。可用 `source_root` 指定发布根目录，用 `batch_ledgers` 指定台账路径列表，路径相对于配置文件解析。省略发布根时采用 `candidate/tasks.jsonl` 上两级目录。为每个发布保留独立的发布根目录，使清单字节相同的发布仍可区分。台账的 `source_root` 相对于台账目录解析，须与工作簿配置的发布根一致。台账同时提供 `source_catalog_sha256` 时再核对清单摘要。
 
-归档任意模型的独立比较时，可在 `historical` 中登记 `kind: "comparison"`、`task_id`、相对于配置的 `path` 和 `sha256`。工具用报告中的 `task_id` 与发布清单配对，复用版本 1 比较回执的 `metrics`、`numerical_status`、单位和容差；每项可带 `study_id`。CADWorld 和 FCVM 的旧归档读取仅用于已有配置。
+归档任意模型的独立比较时，可在 `historical` 中登记 `kind: "comparison"`、`task_id`、相对于配置的 `path` 和 `sha256`。工具用报告中的 `task_id` 与发布清单配对，并核对指标和总评。若原报告声明独立验封链接，请把验封与封存件一并保存在配置目录可核对的路径下。每项可带 `study_id`。CADWorld 和 FCVM 的旧归档读取沿用已有配置。
 
 未登记发布根的历史台账可在工作簿配置中按原始发布与批准输入证据固定关联。用 `legacy_release_bindings` 以台账路径为键，记录同一发布的 `source_root`、`catalog_sha256` 和原始 `ledger_sha256`。台账和发布根路径相对于配置文件。关联缺失或摘要变化时，`unbound_ledgers` 保留原因。原台账可继续用其已有格式。
 
 台账状态落盘后刷新已配置的工作簿。总览显示发布清单和最近进度，实验结果保留各批次、工况和指标。台账可用 `experiment_tracker` 指定相对台账目录或绝对路径的配置文件。
 
-`excel_refresh.status` 为 `updated` 时返回工作簿路径。`unbound_ledgers` 中的 `catalog_digest_mismatch` 表示发布根匹配，当前清单与已登记摘要不同。找到原清单并核对版本后再关联。`pending` 返回读取、构建或替换失败的原因。工具更新后，令 `runtime.spreadsheet_tools` 指向已安装且包含 `set_default_font.py` 的 `container_tools`。普通刷新会重查台账登记的凭证，比较凭证缺失时表中结论为不可判定。恢复正确凭证后运行 `next` 或普通刷新即可补入读数。台账和工作簿已同步时，`next` 直接返回当前行动。需要单独刷新时，将技能目录和批次根目录的绝对路径分别设为 `$skillDir` 和 `$runsDir`。
+`excel_refresh.status` 为 `updated` 时返回工作簿路径。`unbound_ledgers` 中的 `catalog_digest_mismatch` 表示发布根匹配，当前清单与已登记摘要不同。找到原清单并核对版本后再关联。`pending` 返回读取、构建或替换失败的原因。工具更新后，令 `runtime.spreadsheet_tools` 指向已安装且包含 `set_default_font.py` 的 `container_tools`。普通刷新会重查台账登记的凭证。凭证不全、内容未能复核或汇总冲突时，工作簿将评分显示为不可判定，并保留可读的测量值和原始台账。恢复正确的已登记凭证后运行 `next` 或普通刷新即可更新。台账和工作簿已同步时，`next` 直接返回当前行动。需要单独刷新时，将技能目录和批次根目录的绝对路径分别设为 `$skillDir` 和 `$runsDir`。
 
 ```powershell
 python -X utf8 -B (Join-Path $skillDir 'scripts/refresh_workbook.py') --config (Join-Path $runsDir 'experiment-tracker.json')

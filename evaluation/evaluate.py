@@ -14,26 +14,41 @@ else:
 
 require = grade.require
 TOKEN = re.compile(r"^G[0-3]\.[a-z][a-z0-9_]*$")
+SHA256 = re.compile(r"[a-fA-F0-9]{64}")
+
+
+class MissingInputBinding(ValueError):
+    pass
 
 
 def approved_ref(ref):
     path = Path(ref["path"])
-    require(path.is_absolute() and re.fullmatch(r"[a-fA-F0-9]{64}", ref["sha256"]),
+    require(path.is_absolute() and SHA256.fullmatch(ref["sha256"]),
             "Use an absolute path and SHA-256 for each run artifact")
     return path.resolve(), ref["sha256"]
 
 
-def replay_run(entry, case_id, revision, run_id):
+def replay_run(entry, case_id, revision, run_id, approved_inputs):
     expected = dict(case_id=case_id, design_revision=revision, run_id=run_id)
     if "verification" in entry:
+        approved_manifest = approved_inputs.get("input_manifest_sha256")
+        if approved_manifest is None:
+            raise MissingInputBinding(f"No approved input manifest for run {run_id}")
         receipt, receipt_hash = approved_ref(entry["verification"])
         proof, _, seal = grade.read_verification(receipt, receipt_hash)
         for record in (proof, seal):
             require(record["task_id"] == case_id and record["design_revision"] == revision and record["run_id"] == run_id,
                     "Run belongs to another case, design or run ID")
+        require(proof["input_manifest_sha256"].lower() == approved_manifest.lower(),
+                f"Run {run_id} uses an input manifest different from the approved physical case")
         require(type(proof["physical_checks_passed"]) is bool, "Invalid physical check status")
         return proof["observations"], proof["physical_checks_passed"], receipt
+    approved_case = approved_inputs.get("replay_case_sha256", {}).get(run_id)
+    if approved_case is None:
+        raise MissingInputBinding(f"No approved physical case file for replay of run {run_id}")
     case_file, case_hash = approved_ref(entry["case"])
+    require(case_hash.lower() == approved_case.lower(),
+            f"Run {run_id} uses a case file different from the approved physical case")
     seal_file, seal_hash = approved_ref(entry["seal"])
     root = Path(entry["run_directory"])
     require(root.is_absolute(), "Use an absolute sealed run directory")
@@ -57,7 +72,7 @@ def observation_from(run, model_hash, metric_id, expected_metric):
     return row
 
 
-def item_decision(criterion, model_hash, selected, available, revision, cache):
+def item_decision(criterion, model_hash, approved_inputs, selected, available, revision, cache):
     case_id, criterion_id = criterion["case_id"], criterion["id"]
     metric_id = criterion.get("observation_id", criterion_id)
     report = dict(case_id=case_id, criterion_id=criterion_id, verdict_ref=None)
@@ -68,7 +83,7 @@ def item_decision(criterion, model_hash, selected, available, revision, cache):
     def load_run(run_id):
         key = case_id, run_id
         if key not in cache:
-            cache[key] = replay_run(available[run_id], case_id, revision, run_id)
+            cache[key] = replay_run(available[run_id], case_id, revision, run_id, approved_inputs)
         return cache[key]
 
     try:
@@ -115,6 +130,10 @@ def item_decision(criterion, model_hash, selected, available, revision, cache):
         result = decision.decide(criterion["limit"], row["value"], criterion["decision_basis"], band)
         report["verdict_ref"] = str(primary[2])
         return dict(report, **result)
+    except MissingInputBinding as exc:
+        missing = decision.decide(criterion["limit"], None, criterion["decision_basis"],
+                                  validity="insufficient", reason="APPROVED_INPUT_BINDING_MISSING")
+        return dict(report, **missing, detail=str(exc))
     except (ValueError, KeyError, TypeError, OSError, IndexError, AttributeError, OverflowError) as exc:
         error = decision.decide(criterion["limit"], None, criterion["decision_basis"],
                                 validity="invalid", reason="RUN_EVIDENCE_INVALID")
@@ -152,6 +171,18 @@ def evaluate(args):
         identifiers.add((case_id, criterion_id))
     cases = {case_id for case_id, _ in identifiers}
     require(cases and set(model_hashes) == cases, "List the approved model digest for each evaluated case")
+    case_inputs = contract.get("case_inputs", {})
+    require(isinstance(case_inputs, dict) and case_inputs.keys() <= cases, "Invalid approved case inputs")
+    for case_id, binding in case_inputs.items():
+        require(isinstance(binding, dict) and binding.keys() <= {"input_manifest_sha256", "replay_case_sha256"},
+                f"Invalid approved input binding for {case_id}")
+        if "input_manifest_sha256" in binding:
+            require(isinstance(binding["input_manifest_sha256"], str) and SHA256.fullmatch(binding["input_manifest_sha256"]),
+                    f"Invalid approved input manifest digest for {case_id}")
+        replays = binding.get("replay_case_sha256", {})
+        require(isinstance(replays, dict) and all(run_id and isinstance(digest, str) and SHA256.fullmatch(digest)
+                                                 for run_id, digest in replays.items()),
+                f"Invalid approved replay case digests for {case_id}")
     by_case, used = {}, set()
     for row in selection["case_runs"]:
         case_id, primary, supporting = (row[key] for key in ("case_id", "primary_run_id", "supporting_run_ids"))
@@ -171,7 +202,8 @@ def evaluate(args):
             "Invalid evaluation intent")
 
     cache = {}
-    items = [item_decision(row, model_hashes[row["case_id"]].lower(), by_case.get(row["case_id"]),
+    items = [item_decision(row, model_hashes[row["case_id"]].lower(), case_inputs.get(row["case_id"], {}),
+                           by_case.get(row["case_id"]),
                            available, revision, cache) for row in criteria]
     statuses = {item["compliance"] for item in items}
     pending = sum(item["compliance"] in {"indeterminate", "not_evaluated"} for item in items)

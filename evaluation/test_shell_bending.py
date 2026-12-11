@@ -72,7 +72,9 @@ class ShellBendingEvidence(unittest.TestCase):
         actual["probe_region"] = bound_region(r["metric"]["region"])
         return actual
 
-    def prepare(self, *, reaction=8):
+    def prepare(self, *, force=8, reaction=None):
+        reaction = force if reaction is None else reaction
+        self.request["load"]["force_N"] = [0, 0, -force]
         write(self.request_path, self.request)
         approved_request = self.run_dir / "request.json"
         shutil.copyfile(self.request_path, approved_request)
@@ -83,8 +85,8 @@ class ShellBendingEvidence(unittest.TestCase):
         write(self.case, dict(kind="shell_bending", schema_version=1, inputs=inputs,
                               expected=dict(mesh_rel_tol=0.003, balance_rel_tol=0.005)))
         write(self.reference_path, self.reference)
-        residual = abs(reaction-8) / 8
-        values = [-0.8225, -0.8228]
+        residual = abs(reaction - force) / force
+        values = [-0.8225 * force / 8, -0.8228 * force / 8]
         change = abs(values[1]-values[0]) / abs(values[1])
         passed = change <= self.request["mesh_rel_tol"] and residual <= self.request["balance_rel_tol"]
         write(self.summary, dict(kind="shell_bending", schema_version=1, engineering_requirement="not_specified",
@@ -104,12 +106,13 @@ class ShellBendingEvidence(unittest.TestCase):
             xyz = [0.24, 0, 0]
             reading = dict(node=3, region_nodes=4, support_nodes=4, value_mm=value, max_support_translation_mm=0,
                            xyz_m=xyz, u_mm=[0, 0, value], reaction_N=[0, 0, reaction], node_method="native end-edge associations",
-                           reaction_moment_about_origin_Nm=[0, -1.92, 0], global_ures_mm=dict(node=3, value=abs(value), xyz_m=xyz))
+                           reaction_moment_about_origin_Nm=[0, -0.24 * reaction, 0],
+                           global_ures_mm=dict(node=3, value=abs(value), xyz_m=xyz))
             write(folder / "live.json", reading)
             write(folder / "level.json", dict(
                 mesh, kind="shell_bending_level", solver_code=0, input_sha256=digest(self.model), request_sha256=request_hash,
                 definition_sha256=digest(definition), model=str(model), model_sha256=digest(model),
-                cwr=str(cwr), cwr_sha256=digest(cwr), applied_force_N=[0, 0, -8],
+                cwr=str(cwr), cwr_sha256=digest(cwr), applied_force_N=[0, 0, -force],
                 force_residual_ratio=residual, live=reading, reopened=reading,
             ))
 
@@ -142,6 +145,57 @@ class ShellBendingEvidence(unittest.TestCase):
         self.assertEqual(result["compliance"], "met")
         self.assertEqual(result["signed_value_mm"], -0.8228)
         self.assertEqual(result["observation"]["load_case"]["restraints"][0]["constrained_dofs"][-1], "RZ")
+
+    def test_evaluate_replay_uses_approved_physical_case_for_each_run(self):
+        def sealed_case(force, run_id):
+            folder = self.root / f"{run_id}-{force}N"
+            self.run_dir = folder / "run"
+            self.run_dir.mkdir(parents=True)
+            self.summary = self.run_dir / "summary.json"
+            self.request_path, self.case, self.approved, self.seal = (folder / name for name in
+                ("request.json", "case.json", "approved.json", "submission.json"))
+            self.prepare(force=force)
+            case = read(self.case)
+            case["expected"]["region_ref"] = "tip"
+            case.update(evaluation_identity=dict(case_id="service", design_revision="r1", run_id=run_id),
+                        observation_id="tip")
+            write(self.case, case)
+            self.seal_run()
+            return dict(case=dict(path=str(self.case), sha256=digest(self.case)),
+                        seal=dict(path=str(self.seal), sha256=digest(self.seal)), run_directory=str(self.run_dir))
+
+        primary = sealed_case(16, "primary")
+        lighter = sealed_case(8, "primary")
+        support = sealed_case(16, "support")
+        lighter_support = sealed_case(8, "support")
+        shared = dict(schema_version=1, contract_id="design", design_revision="r1")
+        selection = self.root / "set.json"
+        write(selection, dict(shared, kind="evaluation_set", case_runs=[dict(case_id="service",
+              primary_run_id="primary", supporting_run_ids=["support"])]))
+        metric = dict(self.reference["metric"], region_ref="tip")
+        del metric["region"]
+        criterion = dict(kind="criterion", schema_version=1, id="tip", case_id="service", metric=metric,
+                         required_checks=["G2.reopened_value_matches"], decision_basis="point",
+                         limit=dict(op="lower", lower=-1), limit_source="approved displacement limit")
+        contract = self.root / "contract.json"
+        approved = {key: row["case"]["sha256"] for key, row in (("primary", primary), ("support", support))}
+        registry = self.root / "registry.json"
+        for i, (actual, backing, bindings, code, reason) in enumerate((
+            (primary, support, approved, 3, "OUTSIDE_LIMIT"),
+            (lighter, support, approved, 4, "RUN_EVIDENCE_INVALID"),
+            (primary, lighter_support, approved, 4, "RUN_EVIDENCE_INVALID"),
+            (primary, support, {"primary": approved["primary"]}, 4, "APPROVED_INPUT_BINDING_MISSING"),
+        )):
+            with self.subTest(reason=reason, attempt=i):
+                write(contract, dict(shared, case_models={"service": digest(self.model)}, criteria=[criterion],
+                                     case_inputs={"service": {"replay_case_sha256": bindings}}))
+                write(registry, dict(schema_version=1, runs=dict(primary=actual, support=backing)))
+                output = self.root / f"verdict-{i}.json"
+                self.invoke([sys.executable, "-B", ROOT / "grade.py", "evaluate", "--output", output,
+                             "--evaluation-set", selection, "--evaluation-set-sha256", digest(selection),
+                             "--contract", contract, "--contract-sha256", digest(contract), "--runs", registry,
+                             "--runs-sha256", digest(registry)], code)
+                self.assertEqual(read(output)["items"][0]["reason_code"], reason)
 
     def test_failed_force_balance_blocks_reference_judgment(self):
         self.prepare(reaction=7)

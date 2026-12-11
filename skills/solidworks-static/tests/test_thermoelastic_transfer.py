@@ -1,4 +1,4 @@
-"""Check the conduction solver's file receipt at the thermoelastic entry point."""
+"""Check thermal field provenance and fixture reaction attribution."""
 
 import hashlib
 import json
@@ -8,9 +8,11 @@ import sys
 import tempfile
 import unittest
 
+import numpy as np
+
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
-from thermoelastic_ccx import load_inputs
+from thermoelastic_ccx import fixture_dofs, load_inputs, support_reactions
 
 
 def digest(path):
@@ -18,6 +20,28 @@ def digest(path):
 
 
 class ThermoelasticTransfer(unittest.TestCase):
+    def test_repeated_and_adjacent_fixtures_count_each_node_direction_once(self):
+        xyz = {1: np.array([0, 0, 0]), 2: np.array([1, 0, 0]),
+               3: np.array([0, 1, 0]), 4: np.array([0, 0, 1])}
+        mesh = {"boundaries": [dict(face={"surface": "plane"}, native_node_ids=nodes)
+                              for nodes in ([1, 2, 3], [1, 2, 4])]}
+        reactions = {1: [5, 6, 7], 2: [11, 12, 13], 3: [17, 18, 19], 4: [23, 24, 25]}
+        control = [dict(face_index=0, directions=["X", "Y", "Z"]), dict(face_index=1, directions=["X"])]
+        split_and_repeated = [dict(face_index=0, directions=["X"]), control[1],
+                              dict(face_index=0, directions=["Y", "Z"]), control[1]]
+
+        fixtures, fixed = fixture_dofs(mesh, xyz, control)
+        repeated, fixed_repeated = fixture_dofs(mesh, xyz, split_and_repeated)
+        self.assertEqual(fixed_repeated, fixed)
+        self.assertEqual(len(fixed), 10)
+        faces, shared = support_reactions(fixtures, reactions)
+        self.assertEqual((faces, shared), support_reactions(repeated, reactions))
+        self.assertEqual([row["force_N"] for row in faces], [[17, 36, 39], [23, 0, 0]])
+        self.assertEqual([row["exclusive_DOFs"] for row in faces], [7, 1])
+        self.assertEqual([row["shared_DOFs"] for row in faces], [2, 2])
+        self.assertEqual(shared, [dict(face_indices=[0, 1], DOFs=2, force_N=[16, 0, 0])])
+        np.testing.assert_array_equal(np.sum([row["force_N"] for row in faces + shared], axis=0), [56, 36, 39])
+
     def test_written_field_bound_to_mesh_and_thermal_request(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

@@ -6,7 +6,6 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -18,7 +17,8 @@ from xml.etree import ElementTree
 from xml.sax.saxutils import quoteattr
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from batch_state import file_lock, pinned_json, require
+from batch_state import file_lock, pinned_json, require, validate_score
+from comparison_evidence import comparison_metrics, first_number as number, is_digest, validate_comparison
 
 
 BEIJING = timezone(timedelta(hours=8))
@@ -62,53 +62,50 @@ def record_time(*stamps):
     return max(values, default=None)
 
 
-def number(*values):
-    return next((value for value in values if type(value) in (int, float) and math.isfinite(value)), None)
+def mapping(value):
+    return value if isinstance(value, dict) else {}
 
 
-def scored_metrics(score):
-    rows = score.get("metrics")
-    if isinstance(rows, dict) and rows:
-        return [(key, row) for key, row in rows.items() if isinstance(row, dict)]
-    if isinstance(rows, list) and rows:
-        return [(row.get("key") or row.get("metric") or row.get("name"), row)
-                for row in rows if isinstance(row, dict)]
-    descriptor = score.get("metric")
-    if isinstance(descriptor, str):
-        return [(descriptor, score)]
-    if isinstance(descriptor, dict) and descriptor.get("key"):
-        return [(descriptor["key"], descriptor | score)]
-    return []
+def decision_label(value):
+    if isinstance(value, str):
+        return DECISIONS.get(value, value)
+    return DECISIONS.get(mapping(value).get("decision"), "")
+
+
+def insufficient_metrics(report):
+    return [(key, dict(row, numerical_status="indeterminate", compliance="indeterminate"))
+            for key, row in comparison_metrics(report, allow_incomplete=True)]
 
 
 def metric_result(key, metric, proof, study_id, overall):
-    if "compliance" in metric and "observation" in metric:
-        paired = metric.get("comparison")
-        issues = metric.get("issues", [])
+    if "compliance" in metric and isinstance(metric.get("observation"), dict):
+        paired = mapping(metric.get("comparison"))
+        issues = metric.get("issues")
+        issues = [item for item in issues if isinstance(item, dict)] if isinstance(issues, list) else []
         observation = metric["observation"]
-        metric = metric | {"numerical_status":metric["compliance"], "pairable":paired is not None,
-                           "pairing_issues":[f"{item['field']} ({item['reason']})" for item in issues]}
-        if paired is not None:
-            tolerance = (metric.get("reference") or {}).get("tolerance") or {}
-            metric.update(value=paired["value"],reference_value=paired["target"],unit=paired["unit"],
+        reference = mapping(metric.get("reference"))
+        metric = metric | {"numerical_status":metric["compliance"], "pairable":bool(paired),
+                           "pairing_issues":[f"{item.get('field', '')} ({item.get('reason', '')})" for item in issues]}
+        if paired:
+            tolerance = mapping(reference.get("tolerance"))
+            metric.update(value=paired.get("value"),reference_value=paired.get("target"),unit=paired.get("unit"),
                           relative_tolerance=number(tolerance.get("relative"), metric.get("relative_tolerance")),
                           absolute_tolerance=number(tolerance.get("absolute"), metric.get("absolute_tolerance")),
                           denominator_in_metric_units=paired.get("relative_scale_in_reported_units"))
             metric.pop("reference",None)
         else:
-            measured_unit = observation.get("metric", {}).get("unit")
-            reference = metric.get("reference") or {}
+            measured_unit = mapping(observation.get("metric")).get("unit")
             metric.update(value=observation.get("value"),unit=measured_unit)
-            if reference.get("metric", {}).get("unit")!=measured_unit:
+            if mapping(reference.get("metric")).get("unit")!=measured_unit:
                 metric.pop("reference",None)
     levels = proof.get("levels", [])
     finest = levels[-1] if levels else {}
     reference = metric.get("reference")
     tol = metric.get("tol") or metric.get("published_tolerance")
-    tol = tol if isinstance(tol, dict) else {}
     if isinstance(reference, dict):
         tol = reference.get("tol", tol)
         reference = reference.get("value")
+    tol = mapping(tol)
     unit = metric.get("unit") or proof.get("metric", {}).get("unit")
     if not unit and key.startswith("max_displacement_") and key.endswith("_mm"):
         unit = "mm"
@@ -124,7 +121,7 @@ def metric_result(key, metric, proof, study_id, overall):
         verdict = overall
     issues = metric.get("pairing_issues") or []
     note = ""
-    if issues:
+    if isinstance(issues, (list, str)) and issues:
         note = str(issues[0])
     elif metric.get("difference_kind") == "descriptive":
         note = "描述性差值。"
@@ -195,22 +192,23 @@ def ledger_experiment(batch, ledger_path, case):
     review = case.get("review", {})
     when = record_time(*(case.get(key) for key in TIME_KEYS), review.get("completed_utc"),
                        review.get("started_utc"), review.get("dispatch_recorded_utc"), batch.get("created_local"))
-    verdict = VERDICTS.get(case.get("score"), "")
-    consolidation = case.get("consolidation", {})
+    has_score = "score" in case or bool(case.get("comparison"))
+    verdict = VERDICTS["indeterminate"] if has_score else ""
+    consolidation = mapping(case.get("consolidation"))
     event = {
         "id": case["task_id"], "status": status, "stage": stage, "verdict": verdict,
         "time": when, "attempt": case.get("attempt"), "batch": batch["batch_id"],
-        "source": ledger_path.as_uri(), "code": DECISIONS.get(consolidation.get("code", {}).get("decision"), ""),
-        "skill": DECISIONS.get(consolidation.get("skill", {}).get("decision"), ""),
+        "source": ledger_path.as_uri(), "code": decision_label(consolidation.get("code")),
+        "skill": decision_label(consolidation.get("skill")),
     }
-    proof, score, annotations, note = {}, {}, {}, blocked
+    root = ledger_path.parent
+    proof, score, annotations, notes = {}, {}, {}, [blocked]
+    verification = None
+    metrics = []
     try:
         if case.get("verification"):
-            path, proof = pinned_json(ledger_path.parent, case["verification"], case["verification_sha256"])
-            event["source"] = path.as_uri()
-        if case.get("comparison"):
-            path, score = pinned_json(ledger_path.parent, case["comparison"], case["comparison_sha256"])
-            event["source"] = path.as_uri()
+            verification, proof = pinned_json(root, case["verification"], case["verification_sha256"])
+            event["source"] = verification.as_uri()
         if case.get("comparison_annotations"):
             added = case["comparison_annotations"]
             _, annotation = pinned_json(ledger_path.parent, added["path"], added["sha256"])
@@ -218,10 +216,20 @@ def ledger_experiment(batch, ledger_path, case):
                     annotation["case_result_sha256"] == case["case_result_sha256"],
                     "Comparison annotations belong to a different seal")
             annotations = annotation["studies"]
-    except (KeyError, OSError, ValueError):
-        note = "台账所列凭证缺失或摘要不符。"
-        if case.get("comparison") and not score:
-            verdict = event["verdict"] = VERDICTS["indeterminate"]
+    except (KeyError, OSError, TypeError, ValueError):
+        notes.append("台账所列验封或评测注记凭证缺失或摘要不符。")
+    if has_score:
+        try:
+            require(is_digest(case.get("comparison_sha256")), "Missing recorded comparison SHA-256")
+            path, score = pinned_json(root, case["comparison"], case["comparison_sha256"])
+            event["source"] = path.as_uri()
+            checked, verified_metrics = validate_score(root, case, verification, proof, score)
+            require(case.get("score", checked) == checked, "Comparison conclusion differs from the ledger")
+            metrics = verified_metrics
+            verdict = event["verdict"] = VERDICTS[checked]
+        except (KeyError, OSError, TypeError, ValueError):
+            notes.append("评分证据不足或与台账记录不符。")
+            metrics = insufficient_metrics(score)
 
     studies = proof.get("studies") or ([proof] if proof else [])
     by_id = {study.get("id", "static"): study for study in studies}
@@ -243,7 +251,6 @@ def ledger_experiment(batch, ledger_path, case):
         elif native_scope == "mesh only":
             provenance = (f"计划重开原生 CWR 网格，并用 {method} 独立复算。"
                           if method else "计划重开原生 CWR 网格并独立复算。")
-    metrics = scored_metrics(score)
     if not metrics:
         if measurements:
             metrics = [(key, row) for (_, key), row in measurements.items()]
@@ -268,27 +275,27 @@ def ledger_experiment(batch, ledger_path, case):
             row.update(skipRelativeComparison=True, meshChange=None)
         mesh_note = "该指标未通过网格门槛。" if provenance and evidence.get("mesh_gate") is False else ""
         restraint_note = "该指标未通过平移约束门槛。" if provenance and evidence.get("translation_constraint_gate") is False else ""
-        notes = (pairing_note, provenance, mesh_note, restraint_note, row["note"])
-        output.append(event | row | {"note": note or " ".join(filter(None, notes))})
+        metric_notes = [*notes, pairing_note, provenance, mesh_note, restraint_note, row["note"]]
+        output.append(event | row | {"note": " ".join(filter(None, metric_notes))})
     if not output:
-        output.append(event | {"note": note or provenance or ("评分已落账，数值详见原记录。" if score else "")})
+        output.append(event | {"note": " ".join(filter(None, [*notes, provenance]))})
     supplemental = case.get("supplemental_review")
     if status == "受阻" and supplemental:
         try:
+            require(is_digest(supplemental.get("comparison_sha256")), "Missing supplemental comparison SHA-256")
             path, independent = pinned_json(ledger_path.parent, supplemental["comparison"],
                                             supplemental["comparison_sha256"])
             require(independent["task_id"] == case["task_id"], "Independent comparison belongs to another case")
-            independent_verdict = VERDICTS[independent["open_source_numerical_status"]]
-            independent_metrics = scored_metrics(independent)
             descriptors = case["frozen_checks"]["outputs"]
-            if not independent_metrics and len(descriptors) == 1 and "open_source_value" in independent:
-                independent_metrics = [(descriptors[0]["key"], independent | {"value": independent["open_source_value"]})]
+            if not comparison_metrics(independent) and len(descriptors) == 1 and "open_source_value" in independent:
+                independent = independent | {"metric": descriptors[0]["key"], "value": independent["open_source_value"]}
+            checked, independent_metrics = validate_comparison(independent, status_key="open_source_numerical_status")
             for key, metric in independent_metrics:
-                row = metric_result(key, metric, {}, "开源复算", independent_verdict)
+                row = metric_result(key, metric, {}, "开源复算", VERDICTS[checked])
                 output.append(event | row | {"source": path.as_uri(), "note": blocked or row["note"]})
-        except (KeyError, OSError, ValueError):
+        except (KeyError, OSError, TypeError, ValueError):
             output.append(event | {"study": "开源复算", "verdict": "不可判定",
-                                  "note": "独立复算的评测凭证缺失、摘要不符或无法读取。"})
+                                  "note": "独立复算的评分证据不足或与台账记录不符。"})
     release = case.get("supplemental_release")
     if release:
         try:
@@ -304,7 +311,7 @@ def ledger_experiment(batch, ledger_path, case):
     return event | {"results": output}
 
 
-def historical_experiment(source, data, path):
+def historical_experiment(source, data, path, *, root=None):
     kind = source["kind"]
     expected = source.get("sha256")
     if kind == "comparison" or expected is not None:
@@ -317,16 +324,29 @@ def historical_experiment(source, data, path):
              "batch": "本地历史", "source": path.as_uri()}
     output = []
     if kind == "comparison":
-        require(record.get("schema_version") == 1 and record.get("numerical_status") in VERDICTS,
-                f"Unsupported historical comparison format: {path}")
-        event["verdict"] = VERDICTS[record["numerical_status"]]
-        metrics = scored_metrics(record)
-        require(metrics and all(isinstance(key, str) and key.strip() for key, _ in metrics),
-                f"Historical comparison must provide named metrics: {path}")
+        note = ""
+        try:
+            if "independent_verification" in record or "independent_verification_sha256" in record:
+                base = root or path.parent
+                digest = record["independent_verification_sha256"]
+                require(is_digest(digest), "Missing archived verification SHA-256")
+                verification, proof = pinned_json(base, path.parent / record["independent_verification"], digest)
+                case = dict(task_id=source["task_id"], verification_sha256=digest)
+                checked, metrics = validate_score(base, case, verification, proof,
+                                                  record | {"independent_verification": verification})
+            else:
+                checked, metrics = validate_comparison(record)
+        except (KeyError, OSError, TypeError, ValueError):
+            checked, note = "indeterminate", "历史评分证据不足。"
+            metrics = insufficient_metrics(record)
+        event["verdict"] = VERDICTS[checked]
         for key, metric in metrics:
-            observation = metric.get("observation") or {}
+            observation = mapping(metric.get("observation"))
             study_id = metric.get("study_id") or observation.get("study_id") or record.get("study_id")
-            output.append(event | metric_result(key, metric, {}, study_id, event["verdict"]))
+            row = metric_result(key, metric, {}, study_id, event["verdict"])
+            output.append(event | row | {"note": " ".join(filter(None, [note, row["note"]]))})
+        if not output:
+            output.append(event | {"note": note})
     elif kind == "cadworld":
         event["verdict"] = "不可判定"
         for label, variant in (("原盲算", "baseline"), ("二次单元对照", "quadratic_same_nominal_limits")):
@@ -354,7 +374,7 @@ def historical_experiment(source, data, path):
     return event | {"results": output}
 
 
-def collect(config, catalog, sources, history, ledgers):
+def collect(config, catalog, sources, history, ledgers, *, history_root=None):
     tasks = {}
     for line in sources[catalog].decode("utf-8-sig").splitlines():
         if line.strip():
@@ -396,7 +416,7 @@ def collect(config, catalog, sources, history, ledgers):
             experiments[case["task_id"]].append(ledger_experiment(batch, path, case))
     for source, path in history:
         require(source["task_id"] in tasks, f"Historical task absent from the release catalog: {source['task_id']}")
-        experiments[source["task_id"]].append(historical_experiment(source, sources[path], path))
+        experiments[source["task_id"]].append(historical_experiment(source, sources[path], path, root=history_root))
 
     overview, results = [], []
     for identifier, task in tasks.items():
@@ -541,7 +561,7 @@ def refresh(config_path, *, force=False, previews=None):
         if config.get("source_register"):
             register = (root / config["source_register"]).resolve(strict=True)
             sources[register] = register.read_bytes()
-        model = collect(config, catalog, sources, history, ledgers)
+        model = collect(config, catalog, sources, history, ledgers, history_root=root)
         if register is not None:
             model["source_records"] = json.loads(sources[register].decode("utf-8-sig"))["records"]
         signature = sha256(settings)

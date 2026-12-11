@@ -1,0 +1,43 @@
+name: Offline regression
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-regression:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: '1'
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+          architecture: x64
+          cache: pip
+          cache-dependency-path: requirements-test*.txt
+      - name: Install dependencies and check the offline toolchain
+        run: |
+          $compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) { throw "Missing .NET Framework compiler at $compiler" }
+          python -m pip install -r requirements-test-geometry.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c 'import OCP, meshio, numpy, scipy, skfem'
+      - name: Evaluation tests
+        run: python -B -m unittest discover -s evaluation -p 'test_*.py'
+      - name: SOLIDWORKS static tests
+        run: python -B -m unittest discover -s skills/solidworks-static/tests -p 'test_*.py'
+      - name: Benchmark batch and workbook tests
+        run: python -B -m unittest discover -s skills/solidworks-sim-benchmark/scripts -p 'test_*.py'

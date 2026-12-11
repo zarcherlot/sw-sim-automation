@@ -56,17 +56,20 @@ class BatchStateTests(unittest.TestCase):
         attempt = Path(case["attempt_directory"])
         result = attempt / "case-result.json"
         receipt = write(attempt.parent / "verification.json", {
-            "task_id": case["task_id"], "case_thread_id": "fixture-thread",
+            "schema_version": 1, "task_id": case["task_id"], "case_thread_id": "fixture-thread",
             "inputs_verified": True, "native_reopen_verified": True, "physical_checks_passed": True,
             "case_result": str(result), "case_result_sha256": digest(result),
+            "input_manifest_sha256": case["input_manifest_sha256"],
         })
         return receipt
 
     def score(self, case, receipt, **values):
+        rows = {} if "metric" in values else {"metrics": {"tip": {
+            "value": 0.05, "reference_value": 0.05, "unit": "mm", "relative_tolerance": 0.05}}}
         return write(receipt.with_name("comparison.json"), {
-            "task_id": case["task_id"], "numerical_status": "met",
+            "schema_version": 1, "task_id": case["task_id"], "numerical_status": "met", "reference_sha256": "a" * 64,
             "independent_verification": str(receipt), "independent_verification_sha256": digest(receipt),
-            **values,
+            **(rows | values),
         })
 
     def scored_case(self):
@@ -280,12 +283,22 @@ class BatchStateTests(unittest.TestCase):
         from refresh_workbook import ledger_experiment
 
         receipt = self.proof(self.first)
-        score = self.score(self.first, receipt, metric={"key": "max_displacement_mm", "unit": "mm"},
+        proof = json.loads(receipt.read_bytes())
+        score = self.score(self.first, receipt, metric="max_displacement_mm",
+                           case_result={"path": proof["case_result"], "sha256": proof["case_result_sha256"]},
                            native_max_displacement_mm=0.5, reference_mm=0.48, relative_tolerance=0.05)
+        archive = json.loads(score.read_bytes())
+        del archive["schema_version"], archive["reference_sha256"]
+        archive["source_evidence"] = [{"path": "published-results.jsonl", "sha256": "a" * 64}]
+        write(score, archive)
         case = dict(self.first, stage="scored", score="met", comparison=str(score),
-                    comparison_sha256=digest(score), verification=str(receipt), verification_sha256=digest(receipt))
-        result, = ledger_experiment({"batch_id": "fixture"}, self.ledger, case)["results"]
+                    comparison_sha256=digest(score), verification=str(receipt), verification_sha256=digest(receipt),
+                    consolidation={"code": "applied", "skill": "applied to the batch handoff reference"})
+        event = ledger_experiment({"batch_id": "fixture"}, self.ledger, case)
+        self.assertEqual((event["code"], event["skill"]), ("已更新", "applied to the batch handoff reference"))
+        result, = event["results"]
         self.assertEqual((result["actual"], result["reference"], result["relativeTolerance"]), (0.5, 0.48, 0.05))
+        self.assertEqual(result["verdict"], "达标")
 
     def test_retry_result_adopts_only_a_sealed_subdirectory_in_the_same_session(self):
         current = dict(self.first, stage="running", thread_id="fixture-thread")
@@ -484,6 +497,60 @@ class BatchStateTests(unittest.TestCase):
                 uncertain = self.score(self.first, receipt, numerical_status="indeterminate")
                 self.run_cli("record-score", self.first["task_id"], uncertain)
 
+    def test_record_score_rejects_incomplete_or_inconsistent_receipts_atomically(self):
+        receipt = self.proof(self.first)
+        case = dict(self.first, stage="review_complete", verification=str(receipt), verification_sha256=digest(receipt))
+        self.setup_ledger(case)
+        original = self.ledger.read_bytes()
+        good = self.score(case, receipt)
+        report = json.loads(good.read_bytes())
+        tip = report["metrics"]["tip"]
+        for name, changed in (
+            ("only a self-reported pass", {k: report[k] for k in (
+                "task_id", "numerical_status", "independent_verification", "independent_verification_sha256")}),
+            ("reference missing", {k: v for k, v in report.items() if k != "reference_sha256"}),
+            ("reference digest malformed", dict(report, reference_sha256="not a digest")),
+            ("unsupported version", dict(report, schema_version=2)),
+            ("missing tolerance", dict(report, metrics={"tip": {k: v for k, v in tip.items() if k != "relative_tolerance"}})),
+            ("metric label contradicts arithmetic", dict(report, metrics={"tip": dict(tip, value=.5, numerical_status="met")})),
+            ("aggregate contradicts arithmetic", dict(report, numerical_status="unmet")),
+            ("seal digest differs", dict(report, case_result_sha256="f" * 64)),
+        ):
+            with self.subTest(name=name):
+                self.run_cli("record-score", case["task_id"], write(good, changed), code=2)
+                self.assertEqual(self.ledger.read_bytes(), original)
+        outcome = self.run_cli("record-score", case["task_id"], write(good, report))
+        self.assertEqual(outcome["action"], "consolidate")
+
+    def test_record_score_recomputes_the_grade_compare_metrics_receipt(self):
+        receipt = self.proof(self.first)
+        proof = json.loads(receipt.read_bytes())
+        scope = dict(model=dict(sha256="a" * 64, configuration="default", representation="solid"),
+                     load_case=dict(analysis_type="linear_static", result_step=1, material="steel",
+                                    loads=["-16 N"], restraints=["fixed left"], connections=[]),
+                     metric=dict(quantity="displacement", component="Z", aggregation="min", sampling="nodal",
+                                 frame="model_global", region="tip", surface="whole", value_mode="signed", unit="mm"))
+        write(receipt, dict(proof, observations={"tip": dict(scope, value=-1.65, numerically_valid=True)}))
+        reference = write(self.root / "reference.json", dict(schema_version=1, task_id=self.first["task_id"],
+                          metrics={"tip": dict(scope, value=-1.64, source="approved published displacement",
+                          tolerance=dict(unit="mm", absolute=0.02, relative=0, source="published tolerance"))}))
+        comparison = self.root / "comparison.json"
+        grade = TOOL.parents[3] / "evaluation/grade.py"
+        done = subprocess.run([sys.executable, "-B", grade, "compare-metrics", "--verification", receipt,
+                               "--verification-sha256", digest(receipt), "--reference", reference,
+                               "--reference-sha256", digest(reference), "--output", comparison],
+                              capture_output=True, encoding="utf-8", timeout=20)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        report = json.loads(comparison.read_bytes())
+        case = dict(self.first, stage="review_complete", verification=str(receipt), verification_sha256=digest(receipt))
+        self.setup_ledger(case)
+        row = report["metrics"]["tip"]
+        for key, modified in (("observation", dict(row["observation"], value=-0.8)),
+                              ("comparison", dict(row["comparison"], allowed_difference=3))):
+            self.run_cli("record-score", case["task_id"], write(comparison,
+                         dict(report, metrics={"tip": dict(row, **{key: modified})})), code=2)
+        self.run_cli("record-score", case["task_id"], write(comparison, report))
+
     def test_applied_improvements_need_a_successful_check(self):
         self.setup_ledger(self.scored_case())
         changed = write(self.root / "changed.json", {"generic": True})
@@ -502,9 +569,9 @@ class BatchStateTests(unittest.TestCase):
         changed = write(self.root/"implementation.json",{"selector":"CAD ID"})
         side = Path(self.second["input_directory"])/"part.step"
         model = {"path":str(side),"sha256":digest(side)}
-        verification = write(self.root/"other-verification.json",dict(task_id=self.second["task_id"],
-                             approved_model_sha256=digest(side),inputs_verified=True,
-                             native_reopen_verified=True,physical_checks_passed=True))
+        verification = self.proof(self.second)
+        verification_data = dict(json.loads(verification.read_bytes()), approved_model_sha256=digest(side))
+        write(verification, verification_data)
         comparison = self.score(self.second,verification)
         proof = dict(schema_version=1,task_id=self.second["task_id"],approved_model=model,inputs_verified=True,
                      native_reopen_verified=True,numerical_status="met",
@@ -524,10 +591,9 @@ class BatchStateTests(unittest.TestCase):
         side.write_bytes(b"second approved geometry")
         model["sha256"] = digest(side)
         self.assertIn("verification does not establish",consolidate(2))
-        write(verification,dict(task_id=self.second["task_id"],approved_model_sha256=digest(side),
-                                inputs_verified=True,native_reopen_verified=True,physical_checks_passed=True))
+        write(verification, dict(verification_data, approved_model_sha256=digest(side)))
         proof["verification"]["sha256"] = digest(verification)
-        self.assertIn("verdict is not bound",consolidate(2))
+        self.assertIn("case's independent verification",consolidate(2))
         self.score(self.second,verification)
         proof["comparison"]["sha256"] = digest(comparison)
         self.assertIn("Provide geometry receipts",consolidate(2))

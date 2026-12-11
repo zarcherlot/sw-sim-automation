@@ -5,7 +5,22 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from refresh_workbook import VERDICTS, collect, ledger_experiment, metric_result, refresh
+from point_reference import point_comparison
+from refresh_workbook import VERDICTS, collect, historical_experiment, ledger_experiment, metric_result, refresh
+
+
+def verified_case(root, task_id):
+    seal = root / "case-result.json"
+    seal.write_text(json.dumps(dict(task_id=task_id, status="sealed", input_manifest_sha256="a" * 64)), encoding="utf-8")
+    verification = root / "verification.json"
+    verification.write_text(json.dumps(dict(task_id=task_id, case_result=seal.name,
+                            case_result_sha256=hashlib.sha256(seal.read_bytes()).hexdigest(),
+                            inputs_verified=True, native_reopen_verified=True, physical_checks_passed=True)), encoding="utf-8")
+    fingerprint = hashlib.sha256(verification.read_bytes()).hexdigest()
+    case = dict(task_id=task_id, verification=verification.name, verification_sha256=fingerprint)
+    comparison = dict(task_id=task_id, independent_verification=verification.name,
+                      independent_verification_sha256=fingerprint)
+    return case, comparison
 
 
 class MetricVerdictTests(unittest.TestCase):
@@ -53,9 +68,12 @@ class MetricVerdictTests(unittest.TestCase):
             root = Path(folder)
             (root / "catalog.jsonl").write_text('{"task_id":"part","status":"active"}\n', encoding="utf-8")
             comparison = root / "comparison.json"
-            record = b'{"metrics":{"tip":{"value":0.05,"reference_value":0.05,"unit":"mm"}}}'
-            case = {"task_id": "part", "stage": "scored", "score": "met", "comparison": comparison.name,
-                    "comparison_sha256": hashlib.sha256(record).hexdigest()}
+            identity, bound = verified_case(root, "part")
+            tip = dict(value=0.05, reference_value=0.05, unit="mm", relative_tolerance=0.05, numerical_status="met")
+            record = json.dumps(dict(bound, numerical_status="met", reference_sha256="f" * 64,
+                                     metrics={"tip": tip})).encode()
+            case = dict(identity, stage="scored", score="met", comparison=comparison.name,
+                        comparison_sha256=hashlib.sha256(record).hexdigest())
             ledger = root / "batch.json"
             ledger.write_text(json.dumps({"batch_id": "batch", "source_root": ".", "cases": [case]}), encoding="utf-8")
             original = ledger.read_bytes()
@@ -99,12 +117,15 @@ class MetricVerdictTests(unittest.TestCase):
             root = Path(folder).resolve()
             catalog, comparison = root/"catalog.jsonl", root/"comparison.json"
             comparison.touch()
-            report = {"schema_version": 1, "task_id": "housing", "numerical_status": "unmet", "metrics": {
-                "outlet_flux": {
-                    "compliance": "met", "observation": {"value": 95, "metric":{"unit": "W/m²"}},
-                    "reference": {"value": 100, "tolerance":{"relative": 0.1, "absolute": 2, "unit": "W/m²"}},
-                    "comparison": {"target": 100, "value": 95, "unit": "W/m²"},
-                },
+            scope = dict(model=dict(sha256="a" * 64, configuration="default", representation="solid"),
+                         load_case=dict(analysis_type="steady", result_step=1, material="metal",
+                                        restraints=[], loads=["heat input"], connections=[]),
+                         metric=dict(quantity="heat_flux", component="normal", aggregation="average", sampling="nodal",
+                                     frame="model_global", region="outlet", surface="outer", value_mode="signed", unit="W/m²"))
+            flux_row = point_comparison(dict(scope, value=95, numerically_valid=True), dict(scope, value=100,
+                source="published outlet flux", tolerance=dict(relative=0.1, absolute=2, unit="W/m²", source="publication")))
+            report = {"schema_version": 1, "task_id": "housing", "numerical_status": "unmet", "reference_sha256": "a" * 64,
+                      "metrics": {"outlet_flux": flux_row,
                 "twist": {"study_id": "load B", "numerical_status": "unmet",
                           "value": 0.2, "reference_value": 0.1, "unit": "rad", "absolute_tolerance": 0.01},
             }}
@@ -122,6 +143,40 @@ class MetricVerdictTests(unittest.TestCase):
             contents[comparison] += b" "
             with self.assertRaisesRegex(ValueError, "Historical record fingerprint differs"):
                 collect(config, catalog, contents, history, [])
+
+    def test_workbook_downgrades_a_pinned_but_incomplete_legacy_score(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            case, bound = verified_case(root, "sample")
+            comparison = root / "comparison.json"
+            for metrics in ({}, {"tip": dict(value=0.05, reference_value=0.05, unit="mm", numerical_status="met")}):
+                with self.subTest(metrics=metrics):
+                    comparison.write_text(json.dumps(dict(bound, numerical_status="met", metrics=metrics)), encoding="utf-8")
+                    pinned = dict(case, stage="scored", score="met", comparison=comparison.name,
+                                  comparison_sha256=hashlib.sha256(comparison.read_bytes()).hexdigest())
+                    run = ledger_experiment({"batch_id": "sample"}, root / "batch.json", pinned)
+                    self.assertEqual(run["verdict"], VERDICTS["indeterminate"])
+                    self.assertTrue(all(row["verdict"] == VERDICTS["indeterminate"] for row in run["results"]))
+                    if metrics:
+                        self.assertEqual(run["results"][0]["actual"], 0.05)
+
+    def test_historical_comparison_rechecks_its_declared_verification(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            _, bound = verified_case(root, "sample")
+            archived = root / "archive" / "comparison.json"
+            archived.parent.mkdir()
+            record = dict(bound, independent_verification="../verification.json", schema_version=1, numerical_status="met",
+                          reference_sha256="f" * 64, metrics={"tip": dict(value=1, reference_value=1, unit="mm",
+                          absolute_tolerance=0.01, numerical_status="met")})
+            contents = json.dumps(record).encode()
+            archived.write_bytes(contents)
+            source = dict(kind="comparison", task_id="sample", sha256=hashlib.sha256(contents).hexdigest())
+            self.assertEqual(historical_experiment(source, contents, archived, root=root)["verdict"], VERDICTS["met"])
+            (root / "case-result.json").write_text("{}", encoding="utf-8")
+            result = historical_experiment(source, contents, archived, root=root)
+            self.assertEqual(result["verdict"], VERDICTS["indeterminate"])
+            self.assertEqual(result["results"][0]["actual"], 1)
 
     def test_identical_catalogs_with_different_approved_cad_require_release_root(self):
         with TemporaryDirectory() as folder:
@@ -251,10 +306,10 @@ class SupplementalReleaseTests(unittest.TestCase):
                                encoding="utf-8")
             release = {"path": receipt.name, "sha256": hashlib.sha256(receipt.read_bytes()).hexdigest(),
                        "verified_utc": "2026-01-01T00:02:00+00:00"}
-            case = {"task_id": "sample", "case_result_sha256": "a" * 64, "stage": "consolidated", "score": "unmet",
+            case = {"task_id": "sample", "case_result_sha256": "a" * 64, "stage": "consolidated", "score": "indeterminate",
                     "consolidated_utc": "2026-01-01T00:00:00+00:00", "supplemental_release": release}
             run = ledger_experiment({"batch_id": "sample-batch"}, directory / "batch.json", case)
-            self.assertEqual(run["verdict"], VERDICTS["unmet"])
+            self.assertEqual(run["verdict"], VERDICTS["indeterminate"])
             result = run["results"][-1]
             self.assertEqual(result["verdict"], VERDICTS["met"])
             self.assertEqual(result["source"], receipt.as_uri())
@@ -272,7 +327,10 @@ class SupplementalReviewTests(unittest.TestCase):
             comparison = directory / "comparison.json"
             comparison.write_text(json.dumps({"task_id": "sample", "open_source_numerical_status": "met",
                                               "open_source_value": 332.97, "reference_value": 333.0,
-                                              "relative_tolerance": 0.01, "unit": "K"}), encoding="utf-8")
+                                              "published_tolerance": {"kind": "rel", "value": 0.01},
+                                              "unit": "K", "reference_unit": "K",
+                                              "pairing_issues": ["Published reference was rounded before release."],
+                                              "reference_source": "Published temperature and tolerance"}), encoding="utf-8")
             case = {"task_id": "sample", "stage": "consolidated", "blocked_reason": "Authorization denied",
                     "frozen_checks": {"outputs": [{"key": "temperature_K"}]},
                     "supplemental_review": {"comparison": comparison.name,

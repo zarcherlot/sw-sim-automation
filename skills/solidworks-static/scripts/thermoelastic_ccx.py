@@ -1,6 +1,7 @@
 """Solve small-deformation thermoelasticity on a pinned SOLIDWORKS Tet10 thermal mesh."""
 
 import argparse
+from collections import defaultdict
 import csv
 from hashlib import sha256
 import io
@@ -77,8 +78,7 @@ def load_inputs(archive, request, temperature_path, source_report):
 
 def fixture_dofs(mesh, xyz, requested):
     directions = {"X": 1, "Y": 2, "Z": 3}
-    fixtures = []
-    fixed = set()
+    fixtures = {}
     for item in requested:
         index, axes = item["face_index"], item["directions"]
         require(type(index) is int and 0 <= index < len(mesh["boundaries"]) and
@@ -88,14 +88,38 @@ def fixture_dofs(mesh, xyz, requested):
         require(face["face"]["surface"] == "plane", "This transfer supports global Cartesian restraints on planar faces.")
         nodes = set(face["native_node_ids"])
         require(nodes and nodes <= xyz.keys(), "A fixture has incomplete mesh selection.")
-        dofs = {(node, directions[axis]) for node in nodes for axis in axes}
-        fixed.update(dofs)
-        fixtures.append((item, sorted(nodes), dofs))
+        fixtures.setdefault(index, set()).update((node, directions[axis]) for node in nodes for axis in axes)
+    fixed = sorted(set().union(*fixtures.values()))
     center = np.mean(list(xyz.values()), axis=0)
     identity = np.eye(3)
-    rigid = [np.r_[identity[dof - 1], np.cross(identity[dof - 1], xyz[node] - center)] for node, dof in sorted(fixed)]
+    rigid = [np.r_[identity[dof - 1], np.cross(identity[dof - 1], xyz[node] - center)] for node, dof in fixed]
     require(rigid and np.linalg.matrix_rank(rigid) == 6, "A rigid-body motion remains in the specified fixture set.")
-    return fixtures, sorted(fixed)
+    return fixtures, fixed
+
+
+def support_reactions(fixtures, reactions):
+    owners = defaultdict(list)
+    for face_index in sorted(fixtures):
+        for dof in fixtures[face_index]:
+            owners[dof].append(face_index)
+
+    forces = defaultdict(lambda: np.zeros(3))
+    counts = defaultdict(int)
+    for (node, direction), faces in sorted(owners.items()):
+        key = tuple(faces)
+        forces[key][direction - 1] += reactions[node][direction - 1]
+        counts[key] += 1
+
+    support = []
+    for face_index, dofs in fixtures.items():
+        key = (face_index,)
+        axes = {direction for _, direction in dofs}
+        support.append(dict(face_index=face_index, directions=["XYZ"[axis - 1] for axis in sorted(axes)],
+                            nodes=len({node for node, _ in dofs}), force_N=forces[key].tolist(),
+                            exclusive_DOFs=counts[key], shared_DOFs=len(dofs) - counts[key]))
+    shared = [dict(face_indices=list(faces), DOFs=counts[faces], force_N=forces[faces].tolist())
+              for faces in sorted(counts) if len(faces) > 1]
+    return support, shared
 
 
 def build_deck(xyz, cells, temperatures, fixed, request, path):
@@ -143,11 +167,8 @@ def solve(archive, temperature, source_report, request_path, output, executable,
     require(all(np.isfinite(list(rows.values())).all() for rows in fields.values()), "Nonfinite CalculiX fields.")
     temperature_error = max(abs(fields["NDTEMP"][node][0] - value) for node, value in temps.items())
     require(temperature_error <= max(1e-4, max(temps.values()) * 5e-6), "Structural solve used a different temperature field.")
-    support = []
     reactions = {node: np.array(value) for node, value in fields["FORC"].items()}
-    for spec, nodes, dofs in fixtures:
-        forces = {node: np.array([f if (node, k) in dofs else 0 for k, f in enumerate(reactions[node], 1)]) for node in nodes}
-        support.append({**spec, "nodes": len(nodes), "force_N": np.sum(list(forces.values()), axis=0).tolist()})
+    support, shared = support_reactions(fixtures, reactions)
     force = np.sum(list(reactions.values()), axis=0)
     moment = np.sum([np.cross(xyz[node], reaction) for node, reaction in reactions.items()], axis=0)
     displacement = np.array(list(fields["DISP"].values())) * 1000
@@ -159,6 +180,7 @@ def solve(archive, temperature, source_report, request_path, output, executable,
                   thermal_request_sha256=request["thermal_request_sha256"], temperature_sha256=request["temperature_sha256"],
                   solver=str(executable), solver_sha256=solver_sha256, solver_code=process.returncode,
                   deck_sha256=digest(deck), frd_sha256=digest(frd), geometry=geometry, supporting_faces=support,
+                  shared_support_reactions=shared,
                   max_imported_temperature_error_K=temperature_error, min_temperature_K=min(temps.values()),
                   max_temperature_K=max(temps.values()), fixed_DOFs=len(fixed),
                   displacement_mm_min=displacement.min(axis=0).tolist(), displacement_mm_max=displacement.max(axis=0).tolist(),

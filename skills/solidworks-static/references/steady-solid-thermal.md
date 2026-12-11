@@ -56,6 +56,8 @@ python -B $thermalTransfer $nativeArchive $temperatureCsv $thermalReport $reques
 
 稳态导热回执固定实际生成的温度表、两份原生网格表和热工况请求。缺少输出摘要的旧回执需从批准的热工况重新生成。移交报告绑定原始 CWR、稳态温度、实际结构求解器、C3D10 输入和 FRD，核对输出温度与传入温度。用指定位置的带符号应力与位移检查膨胀，并对全身反力和原点力矩核对平衡。均匀升温控制件可用端面限轴向和两个横向对称面的解析解。非均匀场以及接触、温变或不可逆材料的等价性按相应工况单独验证。
 
+同一 `face_index` 的多条夹具合并方向。`supporting_faces` 每个面只列一次，`force_N` 汇总该面独占的节点与方向，`exclusive_DOFs` 和 `shared_DOFs` 标明数量。相邻面共同约束的节点与方向计入 `shared_support_reactions`，每组列出涉及的 `face_indices`、去重后的 `DOFs` 和反力向量。将独占和共享的反力相加可得到所有约束自由度的反力。`net_reaction_N` 和 `net_reaction_moment_Nm` 仍按 FRD 全部节点的力和关于模型原点的力矩汇总。
+
 ## 装配热接触
 
 `read-assembly-thermal-contact` 独立重开采用单个面面分布热阻和恒定定温边界的保存稳态研究。分布热阻以 m²·K/W 录入。请求给出绝对路径 `model` 和 `cwr`、对应的 `model_sha256`、`cwr_sha256` 以及 `study`、`configuration`、`component_sha256` 和 `component_instances`。组件与实例格式沿用[装配静力](saved-assembly-static.md#准备请求并运行)。

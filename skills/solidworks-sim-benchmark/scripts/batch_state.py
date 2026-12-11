@@ -11,10 +11,7 @@ from pathlib import Path
 import sys
 from tempfile import NamedTemporaryFile
 
-
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
+from comparison_evidence import is_digest, require, validate_comparison
 
 
 def timestamp():
@@ -455,20 +452,49 @@ def retry_review(args, ledger, case, root):
     case["stage"] = "verified"
 
 
+def validate_score(root, case, verification, proof, score):
+    require(score["task_id"] == proof["task_id"] == case["task_id"]
+            and proof["native_reopen_verified"] is True and proof["inputs_verified"] is True
+            and is_digest(case["verification_sha256"]) and is_digest(score.get("independent_verification_sha256"))
+            and local_path(root, score["independent_verification"]) == verification
+            and score["independent_verification_sha256"].lower() == case["verification_sha256"].lower(),
+            "Score does not refer to this case's independent verification")
+    if case.get("review"):
+        require(score.get("review_key") == case["review"]["key"], "Score belongs to a different review")
+    require("thread_id" not in case or proof.get("case_thread_id") == case["thread_id"],
+            "Independent verification belongs to another case session")
+
+    seal_hash = proof.get("case_result_sha256")
+    require(is_digest(seal_hash), "Independent verification lacks a sealed case result SHA-256")
+    sealed, seal = pinned_json(root, proof["case_result"], seal_hash)
+    manifest = seal.get("input_manifest_sha256")
+    require(seal["task_id"] == case["task_id"] and seal["status"] == "sealed" and is_digest(manifest),
+            "Independent verification names another sealed case result")
+    for record in (case, proof):
+        if "input_manifest_sha256" in record:
+            require(is_digest(record["input_manifest_sha256"]) and record["input_manifest_sha256"].lower() == manifest.lower(),
+                    "Independent verification names a different approved input manifest")
+    for record in (case, score):
+        if "case_result" in record:
+            reference = record["case_result"]
+            if isinstance(reference, dict):
+                require(is_digest(reference.get("sha256")) and reference["sha256"].lower() == seal_hash.lower(),
+                        "Comparison or ledger names a different sealed case result")
+                reference = reference["path"]
+            require(local_path(root, reference) == sealed, "Comparison or ledger names a different sealed case result")
+        if "case_result_sha256" in record:
+            digest = record["case_result_sha256"]
+            require(is_digest(digest) and digest.lower() == seal_hash.lower(),
+                    "Comparison or ledger names a different sealed case result")
+    return validate_comparison(score, proof)
+
+
 def checked_score(root, case, comparison_path, expected=None):
     verification, proof = pinned_json(root, case["verification"], case["verification_sha256"])
     path = local_path(root, comparison_path)
     score, digest = read_record(path, expected)
-    require(score["task_id"] == case["task_id"] and score["numerical_status"] in ("met", "unmet", "indeterminate")
-            and proof["task_id"] == case["task_id"] and proof["native_reopen_verified"] is True
-            and local_path(root, score["independent_verification"]) == verification
-            and score["independent_verification_sha256"].lower() == case["verification_sha256"].lower(),
-            "Score does not refer to this case's independent verification")
-    require(proof.get("physical_checks_passed") is True or score["numerical_status"] == "indeterminate",
-            "Insufficient physical evidence requires an indeterminate score")
-    if case.get("review"):
-        require(score.get("review_key") == case["review"]["key"], "Score belongs to a different review")
-    return path, digest, score["numerical_status"]
+    status, _ = validate_score(root, case, verification, proof, score)
+    return path, digest, status
 
 
 def record_score(args, ledger, case, root):
@@ -558,9 +584,11 @@ def reuse_evidence(root, case, assessment, decisions):
                 verification["approved_model_sha256"].lower()==model_digest and verification["inputs_verified"] is True and
                 verification["native_reopen_verified"] is True and verification["physical_checks_passed"] is True,
                 "The independent verification does not establish the passing part")
-        _, comparison = pinned_json(root,report["comparison"]["path"],report["comparison"]["sha256"])
-        require(comparison["task_id"]==report["task_id"] and comparison["numerical_status"]=="met" and
-                comparison["independent_verification_sha256"].lower()==report["verification"]["sha256"].lower(),
+        score_case = dict(task_id=report["task_id"], verification_sha256=report["verification"]["sha256"])
+        require(is_digest(report["comparison"]["sha256"]), "Missing regression comparison digest")
+        _, comparison = pinned_json(root, report["comparison"]["path"], report["comparison"]["sha256"])
+        score, _ = validate_score(root, score_case, evidence, verification, comparison)
+        require(score == "met",
                 "The regression verdict is not bound to its independent verification")
         geometry = report.get("geometry", {})
         first = [geometry_identity(root, ref) for ref in geometry.get("reviewed", ())]
@@ -597,6 +625,7 @@ def record_consolidation(args, ledger, case, root):
     review = {"schema_version": 1, "code": code, "skill": skill, "checks": checks,
               "reuse":reuse_evidence(root,case,assessment,(code,skill))}
     if case["stage"] == "scored":
+        require(is_digest(case.get("comparison_sha256")), "Missing recorded comparison SHA-256")
         _, receipt_sha256, score = checked_score(root, case, case["comparison"], case["comparison_sha256"])
         require(score == case["score"], "Scoring status differs from the ledger")
         review["comparison_sha256"] = receipt_sha256
