@@ -37,7 +37,8 @@ public partial class StaticRunner {
         return new {node,value=value(node),xyz_m=positions[node]};
     }
 
-    static object ReadAssemblyContactResult(IModelDoc2 doc, ICWStudy study, string directory, AssemblyStaticInputs input) {
+    static object ReadAssemblyContactResult(IModelDoc2 doc, ICWStudy study, string directory, AssemblyStaticInputs input,
+            string digest) {
         var pair=input.creation==null ? null : input.creation.contact;
         if (pair==null) return null;
         int[] types=pair.coefficient>0 ? new[]{0,1} : new[]{0};
@@ -67,7 +68,8 @@ public partial class StaticRunner {
         string activation=normal.residual_N==null ? "unavailable" :
             Math.Max(Norm(normal.source_N),Norm(normal.target_N))>input.force_tolerance ? "active" : "below_force_tolerance";
         var record=new {step=1,frame="assembly_global",source_instance=pair.source.instance,target_instance=pair.target.instance,
-            friction_coefficient=pair.coefficient,activation,observations};
+            friction_coefficient=pair.coefficient,activation,observations,binding=new {cwr_sha256=digest,
+                source_face_id=pair.source.id,target_face_id=pair.target.id}};
         Write(Path.Combine(directory,"contact-result.json"),record);
         Require(observations.All(item=>item.residual_N!=null && Norm(item.residual_N)<=input.force_tolerance),
             "Missing local contact forces or contact action–reaction exceeds the approved tolerance.");
@@ -150,7 +152,7 @@ public partial class StaticRunner {
                 force_residual_norm_N=Norm(forceResidual),moment_residual_norm_Nm=Norm(momentResidual),
                 force_tolerance_N=input.force_tolerance,moment_tolerance_Nm=input.moment_tolerance}};
         var path=Path.Combine(directory,"result.json");
-        var contactResult=ReadAssemblyContactResult(doc,study,directory,input);
+        var contactResult=ReadAssemblyContactResult(doc,study,directory,input,digest);
         if (contactResult==null && definition.bolt_names.Length==0) Write(path,result);
         else {
             var report=ObjectAt(Json.DeserializeObject(Json.Serialize(result)),"assembly result");

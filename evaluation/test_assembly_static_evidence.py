@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import math
 import shutil
 import subprocess
 import tempfile
@@ -19,6 +20,10 @@ def digest(path):
 
 def write_json(path, payload):
     path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 @unittest.skipUnless(os.name == "nt" and PWSH, "The offline native launcher requires Windows and PowerShell")
@@ -143,3 +148,167 @@ class AssemblyStaticEvidence(unittest.TestCase):
         self.instances["Child-1/Arm-1"]["configuration"] = "Other"
         self.write_definitions()
         self.verify(2, "Resolved component instances differ from approval")
+
+    def prepare_bolt_reopen(self, count, *, bound_contact):
+        request = read_json(self.approved)
+        base, top = "Arm-1", "Child-1/Arm-1"
+        material = dict(name="Steel", young_pa=2e11, poisson=0.3, density_kg_m3=7850)
+        support = dict(component=base, face_id="AQ==")
+        contact_source = dict(component=base, face_id="Ag==")
+        contact_target = dict(component=top, face_id="Aw==")
+        request["face_groups"][0]["selection_source"] = "cad_face"
+        request["create"] = dict(material=material, fixed_faces=[support], face_forces=[], bonded_pairs=[],
+                                 no_penetration_pair=dict(source=contact_source, target=contact_target,
+                                                          friction_coefficient=0), bolts=[])
+        creation = dict(configuration="Default", target_study_present=False, component_instances=self.instances,
+                        model_sha256=request["model_sha256"])
+        cwr_hash = digest(self.cwr)
+        bolt_results, bolt_seats = [], []
+        selection_ids = {"boundary/0/0": "BA==", "contacts/0/source/0": "BQ==", "contacts/0/target/0": "Bg=="}
+        boundaries = [dict(state=0, type=1, parameters=dict(kind="restraint", restraint_type="swsRestraintTypeFixed"),
+                           selected=[dict(kind="face", instance=base)])]
+        mesh_coords = [(99, 99, 99)]
+        for index in range(count):
+            head_id, nut_id = ("Bw==", "CA==") if index == 0 else ("CQ==", "Cg==")
+            request["create"]["bolts"].append(dict(
+                head=dict(component=top, edge_id=head_id), nut=dict(component=base, edge_id=nut_id),
+                head_diameter_mm=14, nut_diameter_mm=14, shank_diameter_mm=6, preload_N=1000))
+            parameters = dict(kind="bolt", nut_instance=base, head_diameter_mm=14, nut_diameter_mm=14,
+                              shank_diameter_mm=6, preload_N=1000, native_axis_nut_to_head=[0, 0, 1])
+            if count == 2:
+                parameters.update(request_index=index, head_instance=top, approved_head_edge_id=head_id,
+                                  approved_nut_edge_id=nut_id, young_pa=material["young_pa"], poisson=material["poisson"])
+            name = f"Bolt-{index+1}"
+            boundaries.append(dict(name=name, type=36, state=0, parameters=parameters))
+            bolt = dict(name=name, step=1, native_step_count=1, code=0, unit_system="SI", frame="assembly_global",
+                        case_kind="preload_only", axis_nut_to_head=[0, 0, 1], cwr_sha256=cwr_hash,
+                        data_raw=[0, 0, 0, 0, 0, 0, 1000, 1000, *([0]*8)],
+                        axial_N=[0, 0, 1000], axial_signed_N=1000, shear_N=[0, 0, 0], shear_resultant_N=0)
+            seats = {}
+            for end, instance, edge, z, sign in (("head", top, head_id, 12, 1), ("nut", base, nut_id, 0, -1)):
+                x0 = index * 30
+                ids = list(range(len(mesh_coords)+1, len(mesh_coords)+7))
+                for n in range(6):
+                    angle = n * math.tau / 6
+                    mesh_coords.append((x0+7*math.cos(angle), 7*math.sin(angle), z))
+                seat = dict(instance=instance, approved_edge_id=edge, center_m=[x0/1000, 0, z/1000],
+                            normal=[0, 0, sign], hole_radius_m=0.004, bearing_radius_m=0.007)
+                seats[end] = seat
+                bolt[end] = dict(seat, resolved_edge_id=edge, bearing_face_id="Cw==", node_ids=ids,
+                                 max_angular_gap_rad=math.tau/6)
+            bolt_results.append(bolt)
+            bolt_seats.append(seats)
+        properties = {name: dict(value=material[key], temperature_curve=False)
+                      for name, key in (("EX", "young_pa"), ("NUXY", "poisson"), ("DENS", "density_kg_m3"))}
+        state = dict(study="Static", configuration="Default", component_instances=self.instances,
+                     materials=[dict(material=dict(name="Steel", model_type=0, properties_SI=properties))],
+                     boundaries=boundaries, contacts=dict(global_type=1, sets=[dict(
+                         State=0, ContactSetType=0, Options=2, friction=False, friction_coefficient=0,
+                         source=[dict(kind="face", instance=base, selection_code=0)],
+                         target=[dict(kind="face", instance=top, selection_code=0)])]))
+        definition = dict(definition=state, selection_ids=selection_ids)
+        if bound_contact:
+            creation.update(bolt_seats=bolt_seats, contact_pair=dict(source_face_id=contact_source["face_id"],
+                                                                    target_face_id=contact_target["face_id"]))
+        write_json(self.run / "creation-source.json", creation)
+        write_json(self.approved, request)
+        shutil.copyfile(self.approved, self.run / "request.json")
+        for phase in ("work", "reopened"):
+            write_json(self.run / f"definition-{phase}.json", definition)
+        mesh = self.run / "mesh.json"
+        write_json(mesh, dict(read_json(mesh), nodes=len(mesh_coords)))
+        self.prepare_separate_reopen(process=200)
+
+        stage = self.run / "reopened"
+        nodes = stage / "nodes.csv"
+        nodes.write_text("id,x_mm,y_mm,z_mm\n" + "".join(f"{index},{x},{y},{z}\n"
+                         for index, (x, y, z) in enumerate(mesh_coords, 1)), encoding="utf-8")
+        result_file = stage / "result.json"
+        result = read_json(result_file)
+        result["nodes"] = len(mesh_coords)
+        result["tables"]["nodes.csv"] = digest(nodes)
+        result["balance"]["applied"]["force_N"] = result["balance"]["support_union"]["force_N"] = [0, 0, 0]
+        for side in ("applied", "support_union"):
+            result["balance"][side]["moment_about_global_origin_Nm"] = [0, 0, 0]
+        contact = dict(step=1, frame="assembly_global", source_instance=base, target_instance=top,
+                       friction_coefficient=0, activation="active", observations=[dict(
+                           type="normal", source_code=0, target_code=0, source_N=[0, 0, -1000],
+                           target_N=[0, 0, 1000], residual_N=[0, 0, 0])])
+        if bound_contact:
+            contact["binding"] = dict(creation["contact_pair"], cwr_sha256=cwr_hash)
+        result["local_contact"] = contact
+        if count == 1:
+            result["bolt"] = bolt_results[0]
+        else:
+            result["bolts"] = bolt_results
+        self.write_bolt_reopen(result)
+        return result
+
+    def write_bolt_reopen(self, result):
+        stage = self.run / "reopened"
+        write_json(stage / "result.json", result)
+        if "bolt" in result:
+            write_json(stage / "bolt-result.json", result["bolt"])
+        else:
+            write_json(stage / "bolt-results.json", dict(bolts=result["bolts"]))
+        contact = stage / "contact-result.json"
+        if "local_contact" in result:
+            write_json(contact, result["local_contact"])
+        else:
+            contact.unlink(missing_ok=True)
+
+    def verify_created(self, code, message):
+        self.verify(code, message, schema="saved-assembly-static/2")
+
+    def test_archived_single_bolt_contact_format(self):
+        self.prepare_bolt_reopen(1, bound_contact=False)
+        self.verify_created(0, '"ok":true')
+
+    def test_dual_bolt_bound_contact_format(self):
+        self.prepare_bolt_reopen(2, bound_contact=True)
+        self.verify_created(0, '"ok":true')
+
+    def test_rehashed_native_bolt_axial_or_shear_summary(self):
+        result = self.prepare_bolt_reopen(2, bound_contact=True)
+        for field, bad in (("axial_signed_N", -1000), ("shear_N", [0, 0, 1])):
+            with self.subTest(field=field):
+                bolt = result["bolts"][0]
+                original = bolt[field]
+                bolt[field] = bad
+                self.write_bolt_reopen(result)
+                self.verify_created(2, "Reported bolt axial or shear force disagrees")
+                bolt[field] = original
+
+    def test_rehashed_bolt_imprint_missing_or_wrong_mesh_node(self):
+        result = self.prepare_bolt_reopen(2, bound_contact=True)
+        for node, message in ((50000000, "is absent from the archived mesh"), (1, "outside the approved bolt imprint circle")):
+            with self.subTest(node=node):
+                result["bolts"][0]["head"]["node_ids"][0] = node
+                self.write_bolt_reopen(result)
+                self.verify_created(2, message)
+
+    def test_rehashed_bolt_contact_record_removed_on_both_sides(self):
+        result = self.prepare_bolt_reopen(2, bound_contact=False)
+        del result["local_contact"]
+        self.write_bolt_reopen(result)
+        self.verify_created(2, "Missing native contact result")
+
+    def test_rehashed_contact_invalid_binding_step_status_or_force(self):
+        from copy import deepcopy
+
+        result = self.prepare_bolt_reopen(2, bound_contact=True)
+        correct = result["local_contact"]
+        for change, message in (
+            (lambda contact: contact.pop("binding"), "Missing approved face and CWR binding"),
+            (lambda contact: contact["binding"].update(source_face_id="AQ=="), "does not bind the approved face selections"),
+            (lambda contact: contact.update(target_instance="Arm-1"), "differs from the approved instances"),
+            (lambda contact: contact.update(step=2), "differs from the approved instances, step or friction"),
+            (lambda contact: contact["observations"][0].update(target_code=1), "Native contact result query failed"),
+            (lambda contact: contact["observations"][0].update(target_N=[0, 0, 900], residual_N=[0, 0, -100]),
+             "Contact action–reaction exceeds"),
+        ):
+            with self.subTest(message=message):
+                result["local_contact"] = deepcopy(correct)
+                change(result["local_contact"])
+                self.write_bolt_reopen(result)
+                self.verify_created(2, message)

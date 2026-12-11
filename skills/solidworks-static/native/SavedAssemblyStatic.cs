@@ -210,8 +210,11 @@ public partial class StaticRunner {
                 foreach (var face in input.creation.SelectedFaces())
                     ResolveNewAssemblyFace(doc,face);
                 AssemblyStaticFaceGroups(doc,null,new ICWLoadsAndRestraints[0],input.face_groups,instances,null);
+                var contact=input.creation.contact;
                 Write(Path.Combine(directory,"creation-source.json"),new {target_study_present=false,input.configuration,
-                    model_sha256=input.model_hash,component_instances=instances});
+                    model_sha256=input.model_hash,component_instances=instances,
+                    bolt_seats=input.creation.bolts.Select(bolt=>ReadApprovedBoltSeats(doc,bolt)).ToArray(),
+                    contact_pair=contact==null ? null : new {source_face_id=contact.source.id,target_face_id=contact.target.id}});
                 Write(Path.Combine(directory,"open-source.json"),new {warning});
                 return;
             }
@@ -429,7 +432,11 @@ public partial class StaticRunner {
         stage="reopen the independently verified assembly";
         ReopenAssemblyStatic(verified.input,verified.model,verified.model_hash,verified.cwr,verified.cwr_hash,
             verified.components,verified.definition,directory);
-        Require(SameJson(verified.reopened,ReadObject(Path.Combine(directory,"reopened/result.json"))),
+        var observed=ReadObject(Path.Combine(directory,"reopened/result.json"));
+        if (verified.input.creation!=null && verified.input.creation.contact!=null &&
+            !ObjectAt(Field(verified.reopened,"local_contact"),"archived contact").ContainsKey("binding"))
+            ObjectAt(Field(observed,"local_contact"),"reopened contact").Remove("binding");
+        Require(SameJson(verified.reopened,observed),
             "Independent native readback differs from sealed results.");
         Write(Path.Combine(directory,"verification.json"),new {schema=manifest["schema"],native_adapter_process_id=Process.GetCurrentProcess().Id,
             manifest_sha256=TextField(request,"manifest_sha256"),model_sha256=verified.model_hash,cwr_sha256=verified.cwr_hash,

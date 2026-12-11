@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 
@@ -121,6 +122,8 @@ public partial class StaticRunner {
         public string model, model_hash, cwr, cwr_hash;
         public Dictionary<string,string> components;
         public Dictionary<string,object> definition, work_definition, mesh, reopened;
+        public Dictionary<string,object>[] source_bolt_seats;
+        public bool require_contact_binding;
     }
 
     static void CheckAssemblyBalance(Dictionary<string,object> row, AssemblyStaticInputs input) {
@@ -215,6 +218,16 @@ public partial class StaticRunner {
                 SameDigest(TextField(source,"model_sha256"),input.model_hash) &&
                 SameJson(source["component_instances"],ObjectAt(definition["definition"],"definition")["component_instances"]),
                 "New study is not bound to the original CAD and its approved configuration.");
+            result.source_bolt_seats=OptionalAssemblyRows(source,"bolt_seats");
+            Require(!source.ContainsKey("bolt_seats") || result.source_bolt_seats.Length==input.creation.bolts.Length,
+                "Approved CAD bearing seats do not match the bolt inventory.");
+            if (source.ContainsKey("contact_pair") && input.creation.contact!=null) {
+                var pair=ObjectAt(Field(source,"contact_pair"),"approved CAD contact pair");
+                Require(TextField(pair,"source_face_id")==input.creation.contact.source.id &&
+                    TextField(pair,"target_face_id")==input.creation.contact.target.id,
+                    "Approved CAD contact faces differ from the original request.");
+                result.require_contact_binding=true;
+            }
             CheckNewAssemblyDefinition(input.creation,definition,null);
         }
         var state=ObjectAt(definition["definition"],"study definition");
@@ -260,25 +273,193 @@ public partial class StaticRunner {
         return result;
     }
 
+    const double AssemblyBoltImprintToleranceM=2e-8;
+
+    static double BoltDot(double[] a, double[] b) {
+        return a.Zip(b,(left,right)=>left*right).Sum();
+    }
+
+    static double BoltAngularGap(double[][] offsets, double[] normal) {
+        var start=offsets[0];
+        var angles=offsets.Select(v=>{
+            var cross=new[]{start[1]*v[2]-start[2]*v[1],start[2]*v[0]-start[0]*v[2],start[0]*v[1]-start[1]*v[0]};
+            return Math.Atan2(BoltDot(normal,cross),BoltDot(start,v));
+        }).OrderBy(value=>value).ToArray();
+        return angles.Skip(1).Concat(new[]{angles[0]+2*Math.PI}).Zip(angles,(next,current)=>next-current).Max();
+    }
+
+    static double CheckAssemblyBoltForce(double[] raw, double[] axis, AssemblyStaticInputs input,
+            AssemblyBoltInput approved, string name) {
+        Require(raw.Length==16 && raw.All(Finite),"Unexpected native bolt force and moment array.");
+        var axial=raw.Skip(4).Take(3).ToArray();
+        var shear=raw.Take(3).ToArray();
+        double signedAxial=BoltDot(axial,axis);
+        // Native connector component and resultant columns are stored at different precisions.
+        double axialRoundoff=2e-7*Math.Max(1,raw[7]), shearRoundoff=2e-7*Math.Max(1,raw[3]);
+        Require(signedAxial>0 && Math.Abs(signedAxial-raw[7])<=axialRoundoff && raw[3]>=0 &&
+            Norm(axial.Zip(axis,(component,direction)=>component-signedAxial*direction).ToArray())<=axialRoundoff &&
+            Math.Abs(Norm(shear)-raw[3])<=shearRoundoff && Math.Abs(BoltDot(shear,axis))<=shearRoundoff,
+            "Native connector forces differ from the approved bolt axis and reported resultants: "+name);
+        if (!input.creation.HasExternalLoad)
+            Require(Math.Abs(signedAxial-approved.preload_N)<=input.force_tolerance &&
+                (input.creation.bolts.Length>1 || raw[3]<=input.force_tolerance),
+                "Preload-only bolt force differs from the approved axial preload or exceeds the single-bolt shear tolerance: "+name);
+        return signedAxial;
+    }
+
+    static Dictionary<int,double[]> ReadAssemblyEvidenceNodes(string path, double expectedCount) {
+        var positions=new Dictionary<int,double[]>();
+        using (var reader=new StreamReader(path)) {
+            Require(reader.ReadLine()=="id,x_mm,y_mm,z_mm","Unexpected archived assembly node table header.");
+            string line;
+            while ((line=reader.ReadLine())!=null) {
+                var fields=line.Split(',');
+                int id=0;
+                Require(fields.Length==4 && int.TryParse(fields[0],NumberStyles.None,CultureInfo.InvariantCulture,out id) &&
+                    id>0 && !positions.ContainsKey(id),"Invalid or repeated archived assembly mesh node ID.");
+                var xyz=new double[3];
+                for (int i=0;i<3;i++) {
+                    Require(double.TryParse(fields[i+1],NumberStyles.Float,CultureInfo.InvariantCulture,out xyz[i]) &&
+                        Finite(xyz[i]),"Invalid archived assembly mesh node coordinate.");
+                    xyz[i]/=1000;
+                }
+                positions.Add(id,xyz);
+            }
+        }
+        Require(positions.Count==expectedCount,"Archived assembly node count differs from the solved mesh.");
+        return positions;
+    }
+
+    static double[] CheckAssemblyBoltImprint(Dictionary<string,object> bearing, AssemblyBoltEnd end, double diameter,
+            double shank, double[] outward, Dictionary<int,double[]> positions, HashSet<int> imprintNodes,
+            Dictionary<string,object> sourceSeat) {
+        var center=AssemblyVector(Field(bearing,"center_m"),"bearing center");
+        var normal=AssemblyVector(Field(bearing,"normal"),"bearing normal");
+        double radius=Number(Field(bearing,"bearing_radius_m"),"bolt bearing radius");
+        double hole=Number(Field(bearing,"hole_radius_m"),"bolt hole radius");
+        DecodeCadId(TextField(bearing,"bearing_face_id"));
+        DecodeCadId(TextField(bearing,"resolved_edge_id"));
+        Require(TextField(bearing,"instance")==end.instance && TextField(bearing,"approved_edge_id")==end.id &&
+            Close(radius,diameter/2000) && hole>=shank/2000 && radius>hole+1e-8 &&
+            Close(Norm(normal),1) && BoltDot(normal,outward)>.999999,
+            "Native bolt bearing geometry differs from approval: "+end.instance);
+        if (sourceSeat!=null)
+            Require(TextField(sourceSeat,"instance")==end.instance && TextField(sourceSeat,"approved_edge_id")==end.id &&
+                Norm(AssemblyVector(Field(sourceSeat,"center_m"),"approved seat center").Zip(center,(a,b)=>a-b).ToArray())
+                    <=AssemblyBoltImprintToleranceM &&
+                AssemblyVectorsMatch(Field(sourceSeat,"normal"),normal,"approved seat normal") &&
+                Close(Number(Field(sourceSeat,"hole_radius_m"),"approved hole radius"),hole) &&
+                Close(Number(Field(sourceSeat,"bearing_radius_m"),"approved bearing radius"),radius),
+                "Reopened bolt seat differs from the approved CAD geometry: "+end.instance);
+        var ids=Field(bearing,"node_ids") as IList;
+        Require(ids!=null && ids.Count>=6,"A bearing imprint needs at least six distinct mesh nodes.");
+        var offsets=new List<double[]>();
+        foreach (var value in ids) {
+            double id=Number(value,"bearing node ID");
+            double[] position=null;
+            Require(id>0 && id<=int.MaxValue && id==Math.Truncate(id) && positions.TryGetValue((int)id,out position),
+                "A bearing imprint node is absent from the archived mesh: "+id);
+            Require(imprintNodes.Add((int)id),"A bearing imprint node is reused: "+id);
+            var offset=position.Zip(center,(a,b)=>a-b).ToArray();
+            Require(Math.Abs(BoltDot(offset,normal))<=AssemblyBoltImprintToleranceM &&
+                Math.Abs(Norm(offset)-radius)<=AssemblyBoltImprintToleranceM,
+                "A mesh node lies outside the approved bolt imprint circle: "+id);
+            offsets.Add(offset);
+        }
+        double gap=BoltAngularGap(offsets.ToArray(),normal);
+        Require(gap<Math.PI && Math.Abs(gap-Number(Field(bearing,"max_angular_gap_rad"),"bearing angular gap"))<=1e-7,
+            "Archived bearing nodes do not cover the reported bolt imprint.");
+        return center;
+    }
+
     static void CheckAssemblyBoltEvidence(Dictionary<string,object> bolt, AssemblyBoltInput approved,
-            Dictionary<string,object> boundary, string cwrHash, bool workingLoad, HashSet<double> imprintNodes) {
+            Dictionary<string,object> boundary, VerifiedAssemblyStatic job, Dictionary<int,double[]> positions,
+            HashSet<int> imprintNodes, Dictionary<string,object> sourceSeats) {
+        var input=job.input;
         var parameters=ObjectAt(Field(boundary,"parameters"),"native bolt parameters");
-        Require(TextField(bolt,"name")==TextField(boundary,"name") && SameDigest(TextField(bolt,"cwr_sha256"),cwrHash) &&
+        var axis=AssemblyVector(Field(parameters,"native_axis_nut_to_head"),"saved bolt axis");
+        string name=TextField(bolt,"name");
+        Require(name==TextField(boundary,"name") && SameDigest(TextField(bolt,"cwr_sha256"),job.cwr_hash) &&
             Number(Field(bolt,"code"),"bolt force return code")==0 && Number(Field(bolt,"step"),"bolt step")==1 &&
             Number(Field(bolt,"native_step_count"),"published static steps")==1 &&
-            TextField(bolt,"case_kind")== (workingLoad ? "working_load" : "preload_only") &&
-            AssemblyVectorsMatch(Field(bolt,"axis_nut_to_head"),
-                AssemblyVector(Field(parameters,"native_axis_nut_to_head"),"saved bolt axis"),"result bolt axis"),
+            TextField(bolt,"case_kind")== (input.creation.HasExternalLoad ? "working_load" : "preload_only") &&
+            TextField(bolt,"unit_system")=="SI" && TextField(bolt,"frame")=="assembly_global" && Close(Norm(axis),1) &&
+            AssemblyVectorsMatch(Field(bolt,"axis_nut_to_head"),axis,"result bolt axis"),
             "Native bolt force evidence differs from the solved case or named connector.");
-        foreach (var pair in new[]{new {name="head",end=approved.head,diameter=approved.head_mm},
-                                  new {name="nut",end=approved.nut,diameter=approved.nut_mm}}) {
-            var bearing=ObjectAt(Field(bolt,pair.name),pair.name);
-            var nodes=((IList)Field(bearing,"node_ids")).Cast<object>().Select(value=>Number(value,"bearing node ID")).ToArray();
-            Require(TextField(bearing,"instance")==pair.end.instance && TextField(bearing,"approved_edge_id")==pair.end.id &&
-                Close(Number(Field(bearing,"bearing_radius_m"),"bolt bearing radius"),pair.diameter/2000) &&
-                nodes.Length>=6 && nodes.All(id=>id>0 && id==Math.Truncate(id) && imprintNodes.Add(id)),
-                "Native bolt bearing evidence differs from approval or reuses an imprint node: "+pair.name);
+
+        var data=Field(bolt,"data_raw");
+        NumberArray(data,"native bolt force array",16);
+        var raw=((IList)data).Cast<object>().Select(v=>Number(v,"native bolt force array")).ToArray();
+        double signedAxial=CheckAssemblyBoltForce(raw,axis,input,approved,name);
+        Require(Close(Number(Field(bolt,"axial_signed_N"),"reported signed axial force"),signedAxial) &&
+            Close(Number(Field(bolt,"shear_resultant_N"),"reported shear resultant"),raw[3]) &&
+            AssemblyVectorsMatch(Field(bolt,"axial_N"),raw.Skip(4).Take(3).ToArray(),"reported axial force") &&
+            AssemblyVectorsMatch(Field(bolt,"shear_N"),raw.Take(3).ToArray(),"reported shear force"),
+            "Reported bolt axial or shear force disagrees with the native force array: "+name);
+
+        var centers=new double[2][];
+        var ends=new[]{new {name="head",end=approved.head,diameter=approved.head_mm,sign=1},
+                       new {name="nut",end=approved.nut,diameter=approved.nut_mm,sign=-1}};
+        for (int i=0;i<ends.Length;i++) {
+            var end=ends[i];
+            centers[i]=CheckAssemblyBoltImprint(ObjectAt(Field(bolt,end.name),end.name),end.end,end.diameter,approved.shank_mm,
+                axis.Select(v=>end.sign*v).ToArray(),positions,imprintNodes,
+                sourceSeats==null ? null : ObjectAt(Field(sourceSeats,end.name),end.name));
         }
+        var span=centers[0].Zip(centers[1],(head,nut)=>head-nut).ToArray();
+        double spanLength=Norm(span);
+        Require(spanLength>1e-8 && Norm(span.Zip(axis,(offset,component)=>offset-spanLength*component).ToArray())<=1e-8,
+            "Archived bearing centers do not follow the approved nut-to-head axis: "+name);
+    }
+
+    static void CheckAssemblyContactEvidence(Dictionary<string,object> contact, VerifiedAssemblyStatic job,
+            Dictionary<string,object> reopened) {
+        var input=job.input;
+        var solved=job.work_definition;
+        var approved=input.creation.contact;
+        Require(Number(Field(contact,"step"),"contact result step")==1 && TextField(contact,"frame")=="assembly_global" &&
+            TextField(contact,"source_instance")==approved.source.instance && TextField(contact,"target_instance")==approved.target.instance &&
+            Close(Number(Field(contact,"friction_coefficient"),"contact friction coefficient"),approved.coefficient),
+            "Native contact result differs from the approved instances, step or friction.");
+        Require(!job.require_contact_binding || contact.ContainsKey("binding"),
+            "Missing approved face and CWR binding in the native contact result.");
+        if (contact.ContainsKey("binding")) {
+            var binding=ObjectAt(Field(contact,"binding"),"contact result binding");
+            Require(SameDigest(TextField(binding,"cwr_sha256"),job.cwr_hash) &&
+                TextField(binding,"source_face_id")==approved.source.id &&
+                TextField(binding,"target_face_id")==approved.target.id,
+                "Native contact result does not bind the approved face selections and CWR.");
+        }
+        var interactions=ObjectAt(Field(ObjectAt(Field(solved,"definition"),"solved definition"),"contacts"),"study interactions");
+        var sets=AssemblyEvidenceRows(Field(interactions,"sets"),"local interactions");
+        int index=Array.FindIndex(sets,row=>Number(Field(row,"ContactSetType"),"contact type")==LocalAssemblyNoPenetration);
+        Require(index>=0,"The approved no-penetration contact is absent from the saved definition.");
+        var solvedIds=ObjectAt(Field(solved,"selection_ids"),"solved selection IDs");
+        var reopenedIds=ObjectAt(Field(reopened,"selection_ids"),"reopened selection IDs");
+        foreach (string side in new[]{"source","target"}) {
+            string key="contacts/"+index+"/"+side+"/0";
+            Require(Number(Field(AssemblyEvidenceRows(Field(sets[index],side),"contact side").Single(),"selection_code"),
+                "contact selection code")==0 && TextField(solvedIds,key)==TextField(reopenedIds,key),
+                "Native contact face selection differs on reopen: "+side);
+        }
+        var observations=AssemblyEvidenceRows(Field(contact,"observations"),"contact force observations");
+        var types=approved.coefficient>0 ? new[]{"normal","friction"} : new[]{"normal"};
+        Require(observations.Select(row=>TextField(row,"type")).SequenceEqual(types),
+            "Required normal or friction contact force observations are missing.");
+        string activation="below_force_tolerance";
+        foreach (var row in observations) {
+            string type=TextField(row,"type");
+            Require(Number(Field(row,"source_code"),"source contact result code")==0 &&
+                Number(Field(row,"target_code"),"target contact result code")==0,
+                "Native contact result query failed: "+type);
+            var source=AssemblyVector(Field(row,"source_N"),"source contact force");
+            var target=AssemblyVector(Field(row,"target_N"),"target contact force");
+            var residual=source.Zip(target,(a,b)=>a+b).ToArray();
+            Require(AssemblyVectorsMatch(Field(row,"residual_N"),residual,"contact residual") &&
+                Norm(residual)<=input.force_tolerance,"Contact action–reaction exceeds the approved tolerance: "+type);
+            if (type=="normal" && Math.Max(Norm(source),Norm(target))>input.force_tolerance) activation="active";
+        }
+        Require(TextField(contact,"activation")==activation,"Reported contact activation differs from the normal forces.");
     }
 
     static VerifiedAssemblyStatic VerifyAssemblyStaticManifest(Dictionary<string,object> manifest, Bundle bundle,
@@ -294,7 +475,8 @@ public partial class StaticRunner {
         var mesh=verified.mesh;
         Func<string,Dictionary<string,object>> record=name=>ReadPinned(bundle.Local(name),bundle.files[name].sha256);
         string phaseDefinition=legacy ? "definition-reopened.json" : "reopened/definition-reopened.json";
-        Require(SameJson(verified.work_definition["definition"],record(phaseDefinition)["definition"]),
+        var reopenDefinition=record(phaseDefinition);
+        Require(SameJson(verified.work_definition["definition"],reopenDefinition["definition"]),
             "Saved study definition differs on reopen.");
         if (!legacy) {
             string receiptHash=bundle.files[AssemblySolveReceipt].sha256;
@@ -326,6 +508,14 @@ public partial class StaticRunner {
                 Require(SameDigest(table.Value as string,bundle.files[phase+"/"+table.Key].sha256),
                     "Result table differs: "+phase+"/"+table.Key);
         CheckAssemblyBalance(reopened,input);
+        if (input.creation!=null && input.creation.contact!=null) {
+            const string contactPath="reopened/contact-result.json";
+            Require(reopened.ContainsKey("local_contact") && bundle.files.ContainsKey(contactPath),
+                "Missing native contact result for the approved no-penetration pair.");
+            var contact=record(contactPath);
+            Require(SameJson(Field(reopened,"local_contact"),contact),"Native contact result records differ.");
+            CheckAssemblyContactEvidence(contact,verified,reopenDefinition);
+        }
         if (input.creation!=null && input.creation.bolts.Length>0) {
             bool multiple=input.creation.bolts.Length>1;
             object stored=multiple ? Field(record("reopened/bolt-results.json"),"bolts") : record("reopened/bolt-result.json");
@@ -335,13 +525,14 @@ public partial class StaticRunner {
             var definition=ObjectAt(Field(verified.work_definition,"definition"),"solved definition");
             var nativeBolts=AssemblyEvidenceRows(Field(definition,"boundaries"),"solved boundaries")
                 .Where(row=>Number(Field(row,"type"),"boundary type")==AssemblyBoltType).ToArray();
-            var imprintNodes=new HashSet<double>();
+            var positions=ReadAssemblyEvidenceNodes(bundle.Local("reopened/nodes.csv"),Number(mesh["nodes"],"mesh node count"));
+            var imprintNodes=new HashSet<int>();
             for (int i=0;i<bolts.Length;i++) {
                 var boundary=multiple ? nativeBolts.Single(row=>Number(
                     Field(ObjectAt(Field(row,"parameters"),"bolt parameters"),"request_index"),"bolt request index")==i)
                     : nativeBolts.Single();
-                CheckAssemblyBoltEvidence(bolts[i],input.creation.bolts[i],boundary,verified.cwr_hash,
-                    input.creation.HasExternalLoad,imprintNodes);
+                CheckAssemblyBoltEvidence(bolts[i],input.creation.bolts[i],boundary,verified,positions,imprintNodes,
+                    verified.source_bolt_seats.Length==0 ? null : verified.source_bolt_seats[i]);
             }
         }
         verified.reopened=reopened;

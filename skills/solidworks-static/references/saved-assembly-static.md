@@ -50,6 +50,8 @@ pwsh -NoProfile -File $tool -Action rerun-assembly-static -InputFile $approved -
 
 `assembly-static-manifest.json` 的新版本为 `saved-assembly-static/2`，验封及重开兼容版本 1。保留调用输出中的清单 SHA-256，独立传给普通 `verify` 入口。验封检查批准请求、持久化引用、成功网格及求解阶段、求解前后 CWR 摘要、另一原生进程取得的重开字段和力矩平衡。已封存的重开定义在 `reopened/definition-reopened.json`，进程和回执绑定在 `reopened/verification.json`。
 
+螺栓验封从原生 16 项数组按保存的螺母到头部轴重算带符号轴力和剪力合量。每端用归档网格坐标查验节点平面、半径及环向覆盖。新运行在求解前留存批准 CAD 承压面的中心、法向及半径。批准工况有无穿透接触时，验封比对结果汇总和独立接触记录，核查两侧实例及保存选区、静力结果步、法向和适用时的摩擦返回码，以及两侧力的矢量和。新接触记录同时绑定批准面 ID 和 CWR 摘要。
+
 ```powershell
 pwsh -NoProfile -File $tool -Action verify -InputFile "$run/assembly-static-manifest.json" -RunDirectory $run -InputsFile $approved -ExpectedSha256 $manifestSha
 ```

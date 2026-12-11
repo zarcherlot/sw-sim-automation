@@ -13,10 +13,6 @@ public partial class StaticRunner {
         public double hole_radius_m, bearing_radius_m;
     }
 
-    static double BoltDot(double[] a, double[] b) {
-        return a.Zip(b,(left,right)=>left*right).Sum();
-    }
-
     static object AssemblyCircularEdge(IModelDoc2 doc, IEdge edge, IComponent2 owner) {
         var circle=Numbers(edge.IGetCurve().CircleParams);
         Require(circle.Length==7 && circle.All(Finite) && circle[6]>0,"Invalid assembly circular edge.");
@@ -65,6 +61,16 @@ public partial class StaticRunner {
             BoltDot(head.normal,axis)>.999999 && BoltDot(nut.normal,axis)<-.999999,
             "The bolt requires coaxial hole rims on oppositely facing outer bearing seats.");
         return axis;
+    }
+
+    static object ReadApprovedBoltSeats(IModelDoc2 doc, AssemblyBoltInput request) {
+        var head=ReadBoltBearing(doc,request.head,request.head_mm,request.shank_mm);
+        var nut=ReadBoltBearing(doc,request.nut,request.nut_mm,request.shank_mm);
+        AssemblyBoltAxis(head,nut);
+        Func<BoltBearing,AssemblyBoltEnd,object> seat=(bearing,end)=>new {
+            instance=end.instance,approved_edge_id=end.id,bearing.center_m,bearing.normal,
+            bearing.hole_radius_m,bearing.bearing_radius_m};
+        return new {head=seat(head,request.head),nut=seat(nut,request.nut)};
     }
 
     static void AddAssemblyBolts(IModelDoc2 doc, ICWStudy study, NewAssemblyStaticInputs input, string directory) {
@@ -176,18 +182,14 @@ public partial class StaticRunner {
 
     static object BoltImprint(IModelDoc2 doc, ICWMesh mesh, BoltBearing bearing, AssemblyBoltEnd approved,
             Dictionary<int,double[]> positions) {
-        const double tolerance_m=2e-8;
         var nodes=Nodes(mesh,bearing.face);
         var ring=nodes.Select(node=>new {id=node.Key,offset=node.Value.Zip(bearing.center_m,(a,b)=>a-b).ToArray()})
-            .Where(node=>Math.Abs(BoltDot(node.offset,bearing.normal))<=tolerance_m &&
-                Math.Abs(Norm(node.offset)-bearing.bearing_radius_m)<=tolerance_m).OrderBy(node=>node.id).ToArray();
+            .Where(node=>Math.Abs(BoltDot(node.offset,bearing.normal))<=AssemblyBoltImprintToleranceM &&
+                Math.Abs(Norm(node.offset)-bearing.bearing_radius_m)<=AssemblyBoltImprintToleranceM).OrderBy(node=>node.id).ToArray();
         Require(ring.Length>=6 && ring.All(node=>positions.ContainsKey(node.id) &&
             nodes[node.id].Zip(positions[node.id],Close).All(equal=>equal)),
             "The reopened CWR does not show a complete bearing imprint on "+approved.instance);
-        var start=ring[0].offset;
-        var angles=ring.Select(node=>Math.Atan2(BoltDot(bearing.normal,BendingCross(start,node.offset)),BoltDot(start,node.offset)))
-            .OrderBy(value=>value).ToArray();
-        var gap=angles.Skip(1).Concat(new[]{angles[0]+2*Math.PI}).Zip(angles,(next,current)=>next-current).Max();
+        var gap=BoltAngularGap(ring.Select(node=>node.offset).ToArray(),bearing.normal);
         Require(gap<Math.PI,"The saved bearing nodes do not surround the approved bolt axis: "+approved.instance);
         return new {instance=approved.instance,approved_edge_id=approved.id,
             resolved_edge_id=Convert.ToBase64String((byte[])doc.Extension.GetPersistReference3(bearing.edge)),
@@ -208,18 +210,10 @@ public partial class StaticRunner {
         Require(count==1,"Expected one published static connector result step.");
         var data=Numbers(results.GetConnectorForces2(1,name,(int)swsUnit_e.swsUnitSI,out code));
         Check(code,"Read native bolt forces: "+name);
-        Require(data.Length==16 && data.All(Finite),"Unexpected native bolt force and moment array.");
+        double signedAxial=CheckAssemblyBoltForce(data,axis,input,request,name);
         var axial=data.Skip(4).Take(3).ToArray();
         var shear=data.Take(3).ToArray();
-        double signedAxial=BoltDot(axial,axis);
-        double axialRoundoff=2e-7*Math.Max(1,data[7]),shearRoundoff=2e-7*Math.Max(1,data[3]);
-        Require(signedAxial>0 && Math.Abs(signedAxial-data[7])<=axialRoundoff &&
-            Math.Abs(Norm(shear)-data[3])<=shearRoundoff && Math.Abs(BoltDot(shear,axis))<=shearRoundoff,
-            "Reopened connector forces differ from the approved bolt axis and reported resultants: "+name);
         bool preloadOnly=!input.creation.HasExternalLoad;
-        bool shearAccepted=input.creation.bolts.Length>1 || data[3]<=input.force_tolerance;
-        Require(!preloadOnly || (Math.Abs(signedAxial-request.preload_N)<=input.force_tolerance && shearAccepted),
-            "Preload-only bolt force differs from the approved axial preload or exceeds the single-bolt shear tolerance: "+name);
         return new {name,step=1,native_step_count=count,code,unit_system="SI",frame="assembly_global",
             cwr_sha256=digest,case_kind=preloadOnly ? "preload_only" : "working_load",
             anchor_basis="native bearing imprints on resolved CAD seats",head=headImprint,nut=nutImprint,
