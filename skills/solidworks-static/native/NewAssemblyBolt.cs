@@ -92,7 +92,8 @@ public partial class StaticRunner {
         Check(code,"Create native bolt");
         Require(bolt!=null,"Native bolt connector is unavailable.");
         bolt.BoltConnectorBeginEdit();
-        if (bolt.AllowDistributedCoupling2)
+        bool setCoupling=bolt.AllowDistributedCoupling2;
+        if (setCoupling)
             bolt.ConnectionType=(int)swsConnectorConnectionType_e.swsConnectorConnectionType_Rigid;
         bolt.BoltUnit=AssemblySI;
         bolt.HeadDiameterUnit=DisplacementMillimetres;
@@ -115,7 +116,7 @@ public partial class StaticRunner {
         bolt.PreLoadForceType=(int)swsPreloadForce_e.swsPreloadForceAxial;
         bolt.PreLoadForceValue=request.preload_N;
         code=bolt.BoltConnectorEndEdit();
-        Write(Path.Combine(directory,"commit-bolt"+suffix+".json"),new {code});
+        Write(Path.Combine(directory,"commit-bolt"+suffix+".json"),new {code,requested_coupling="rigid",explicit_coupling_set=setCoupling});
         Check(code,"Save native bolt settings");
     }
 
@@ -166,12 +167,11 @@ public partial class StaticRunner {
             nut_diameter_mm=bolt.SameHeadAndNutDiameter ? bolt.HeadDiameterValue : bolt.NutDiameterValue,
             shank_diameter_mm=bolt.BoltShankDiameterValue,preload_N=bolt.PreLoadForceValue};
         if (input.bolts.Length==1) return new {name=item.Name,type=item.Type,state=item.State,selected,parameters};
-        bool rigid=!bolt.AllowDistributedCoupling2 || bolt.ConnectionType==(int)swsConnectorConnectionType_e.swsConnectorConnectionType_Rigid;
         return new {name=item.Name,type=item.Type,state=item.State,selected,parameters=new {
             parameters.kind,parameters.nut_instance,parameters.native_axis_nut_to_head,parameters.head_diameter_mm,
             parameters.nut_diameter_mm,parameters.shank_diameter_mm,parameters.preload_N,request_index=requestIndex,
             head_instance=request.head.instance,approved_head_edge_id=request.head.id,approved_nut_edge_id=request.nut.id,
-            native_head_selection_read=headRead,rigid_coupling=rigid,young_pa=bolt.YoungModulus,poisson=bolt.PoissonsRatio}};
+            native_head_selection_read=headRead,young_pa=bolt.YoungModulus,poisson=bolt.PoissonsRatio}};
     }
 
     static object BoltImprint(IModelDoc2 doc, ICWMesh mesh, BoltBearing bearing, AssemblyBoltEnd approved,

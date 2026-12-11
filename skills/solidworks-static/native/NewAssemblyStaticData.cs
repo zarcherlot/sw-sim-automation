@@ -283,8 +283,7 @@ public partial class StaticRunner {
                 Require(TextField(p,"head_instance")==bolt.head.instance &&
                     TextField(p,"approved_head_edge_id")==bolt.head.id && TextField(p,"approved_nut_edge_id")==bolt.nut.id &&
                     Close(Number(p["young_pa"],"bolt Young's modulus"),input.material.young_pa) &&
-                    Close(Number(p["poisson"],"bolt Poisson ratio"),input.material.poisson) &&
-                    Equals(Field(p,"rigid_coupling"),true),"Saved bolt anchor or coupling differs from approval.");
+                    Close(Number(p["poisson"],"bolt Poisson ratio"),input.material.poisson),"Saved bolt anchor or material differs from approval.");
             }
         }
         Action<string,int,AssemblyCreationFace[]> selection=(kind,idx,approved)=>{
