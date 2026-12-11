@@ -60,15 +60,38 @@ python -B $thermalTransfer $nativeArchive $temperatureCsv $thermalReport $reques
 
 ## 装配热接触
 
-`read-assembly-thermal-contact` 独立重开采用单个面面分布热阻和恒定定温边界的保存稳态研究。分布热阻以 m²·K/W 录入。请求给出绝对路径 `model` 和 `cwr`、对应的 `model_sha256`、`cwr_sha256` 以及 `study`、`configuration`、`component_sha256` 和 `component_instances`。组件与实例格式沿用[装配静力](saved-assembly-static.md#准备请求并运行)。
+`read-assembly-thermal-contact` 独立重开采用面面分布热阻和恒定定温边界的保存稳态研究。分布热阻以 m²·K/W 录入。请求给出绝对路径 `model` 和 `cwr`、对应的 `model_sha256`、`cwr_sha256` 以及 `study`、`configuration`、`component_sha256` 和 `component_instances`。组件与实例格式沿用[装配静力](saved-assembly-static.md#准备请求并运行)。
+
+多界面请求增加 `interfaces` 数组。每条指定唯一 `name`、`source`、`target` 和 `resistance_m2_K_W`，两侧分别以 `component` 和 `face_id` 指定实例及批准持久面 ID。使用全局自由交互，各界面采用各自的面选区。执行器逐对核对原生选区、方向及热阻。旧单对请求可省略该数组。
+
+```json
+{
+  "interfaces": [
+    {
+      "name": "upstream",
+      "source": {"component": "Bar-1", "face_id": "<批准面 ID>"},
+      "target": {"component": "Bar-2", "face_id": "<批准面 ID>"},
+      "resistance_m2_K_W": 0.001
+    }
+  ]
+}
+```
 
 ```powershell
 pwsh -NoProfile -File $native -Action read-assembly-thermal-contact -InputFile $approved -OutputDirectory $newRun -NativeWaitSeconds 120
 ```
 
-用 `assembly-thermal-contact.json` 核对两侧持久选区、实际实例、面面积、全局坐标和法向、各自的网格节点编号、热物性及定温边界。用 `nodes.csv` 和 `tet10.csv` 复核网格，节点坐标以 mm 记录。求解许可与温度场可用性由求解回执、求解前后 CWR 摘要和实际场覆盖另行确认。
+用 `assembly-thermal-contact.json` 核对两侧持久选区、实际实例、面面积、全局坐标和法向、各自的网格节点编号、热物性及定温边界。用 `nodes.csv` 和 `tet10.csv` 复核网格，节点坐标以 mm 记录。求解许可与温度场可用性由求解回执、求解前后 CWR 摘要和实际场覆盖另行确认。授权码为 22 时，核对网格 CWR 与求解后 CWR 摘要相同，并核查保存研究重开的结果对象状态。
 
-对于共轴等截面两段实体、整端定温且侧壁绝热的工况，可用串联热阻校核。总热阻为两段的 \(L/(kA)\) 与界面 \(R''/A\) 之和。检查热端、冷端和界面的功率平衡，以及界面温度跳变 \(Q R''/A\)。变化的截面、铺展热流和其他换热条件需用适用的空间模型。
+适用的独立复算使用同一网格、一实例一实体、常数各向同性导热率、绝热外表面及批准定温边界。两侧分别网格化，平面界面完整重合且法向相对。独立程序在相交的 Tri6 子区间上积分温差除以面热阻，并核对每一侧的面积和单元归属。
+
+```powershell
+python -X utf8 -B $thermalTool "$newRun/assembly-thermal-contact.json" $independentRun --archive-sha256 $verifiedArchiveSha
+```
+
+将 `$thermalTool` 指向 [assembly_thermal_contact.py](../scripts/assembly_thermal_contact.py)。结果归档同一原生 CAD、CWR 及网格摘要和独立温度场。界面功率按各自一侧流向对侧取正，定温功率以流入模型取正。复验每体和整个装配的热量收支，同时记录两档或多档网格差异。
+
+对于共轴等截面、整端定温且侧壁绝热的串联控制，总热阻为各段的 \(L/(kA)\) 与各界面 \(R''/A\) 之和。共用热端和冷端定温条件的分流控制分别计算各支路功率及总和。每个界面检查温降 \(Q R''/A\)。变化的截面、铺展热流和其他换热条件需用适用的空间模型。
 
 ## 尖端取值与发布比对
 
