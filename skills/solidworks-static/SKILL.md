@@ -27,6 +27,7 @@ description: 在本机 SOLIDWORKS Simulation 中检查零件与装配体、建�
 | 从单实体新建静力研究 | 固定选区和均匀重力用 `plan / solve`。优先从批准模型的 `inspect` 记录选择 CAD 面 ID，可选多个面和任意全局单位投影方向。坐标极值面选择器可沿用。固定与均布面总力用 `prepare-face-force / rerun`，按 CAD 面 ID 或受支持的修剪面几何绑定。[静力入口](references/runtime.md) · [有符号面力](references/face-force.md) |
 | 从单片等厚中面新建静力研究 | `shell-gravity` 支持批准的自由边集合和重力向量。旧端带方案用于横向自重。 `shell-bending` 用批准自由边或端带约束支承，在一条直自由边施加均布总力。等截面开放曲面因误缝合需要重建时，再检查拉伸轴与截线条件。[壳自重](references/shell-gravity.md) · [壳边载](references/shell-bending.md) |
 | 静力专项取证 | `read-solid-fields` 可读实体场、支承反力和符合条件的面力、环面弯矩或惯性释放工况。单个无摩擦接触对用 `read-contact-pair`。装配实体用 `read-assembly-static` 核对实例树和已存 CWR，研究选区可按保存条目和槽位绑定。按明确几何测区复核截面、圆柱坐标和带符号分量。[面力与截面](references/face-force.md) · [装配与圆柱位移](references/cylindrical-displacement.md) · [接触](references/solid-contact.md) · [自由体](references/free-body-static.md) |
+| CalculiX 静力源档 | 对单步、小位移、各向同性四面体及显式节点力，可从同网格末步 FRD 读回带符号支承反力，并核对自由自由度、合力和力矩。[CalculiX 读回与平衡](references/face-force.md#calculix-静力源档) |
 | 屈曲 | 按预载、单元类型、载荷缩放与振型选择实体、梁柱或壳专项解。核对几何域、支承和参考载荷。含弹塑性预载时先验证材料切线及历史。[实体](references/solid-buckling.md) · [梁柱](references/beam-buckling.md) · [壳及层合壳](references/shell-buckling.md) |
 | 模态及线性响应 | 导出重开的原生网格，并核实材料、连接、夹具参考系与预载来源。原生装配入口归档实例与网格。独立移交使用有明确处理方式的相互作用。阶跃、曲线、扫频及 PSD 核对模态基、输入相关性、时间或频带和测点。[保存模态](references/saved-modal.md) · [梁与轴向桁架](references/saved-beam-static.md) |
 | 非线性与断裂 | 授权失败由 `verify-nonlinear-block` 核对网格和过程证据。按已接受状态、几何对称、载荷类型和材料模型选择独立复算或历程取证。裂纹按物理前缘、唇面和带符号取值匹配。[非线性历程](references/nonlinear-solid-history.md) · [梁端载](references/nonlinear-beam-tip.md) · [平板](references/nonlinear-flat-plate.md) · [浅圆柱壳](references/nonlinear-cylindrical-pressure.md) · [圆板](references/axisymmetric-circular-plate.md) · [面内薄壳](references/nonlinear-inplane-shell.md) · [裂唇](references/mixed-mode-crack-opening.md) · [椭圆前缘](references/elliptical-front-j.md) · [轴对称热裂纹](references/axisymmetric-thermoelastic-j.md) |
@@ -41,7 +42,7 @@ description: 在本机 SOLIDWORKS Simulation 中检查零件与装配体、建�
 
 有实时时钟的探针曲线按几何点、带符号分量和各自时间窗配对局部极值。保留已接受步、报告采样步和插值读数，发布图注明确测点和适用容差后再判定。[探针时程配对](references/transient-probe-comparison.md)
 
-先绑定 CAD 版本、选区和输入摘要，再在独立输出目录操作工作副本。对求解结果核对实际工况、适用的力或热量平衡、网格差与控制位置。分别记录原生求解、原生网格移交和独立计算的来源。存在超出当前适配器的条件时，在进入该分支前指出缺失的证据或求解能力。[规则和停止条件](references/gates.md)
+先绑定 CAD 版本、选区和输入摘要，再在独立输出目录操作工作副本。对求解结果核对实际工况、非空几何边界、适用的通量或反力平衡、网格差与控制位置。预期传力的接触工况还需验证有效压缩荷载。分别记录原生求解、原生网格移交和独立计算的来源。存在超出当前适配器的条件时，在进入该分支前指出缺失的证据或求解能力。[规则和停止条件](references/gates.md)
 
 交付单位、符号、坐标系、工况、档位和工件摘要。按实际使用的静力入口核验。
 

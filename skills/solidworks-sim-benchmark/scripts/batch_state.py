@@ -1,16 +1,21 @@
 """Advance a SOLIDWORKS benchmark ledger and verify its file handoffs."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
-from hashlib import file_digest, sha256 as hash_bytes
 import json
 import math
 import os
 from pathlib import Path
+import stat
 import sys
 from tempfile import NamedTemporaryFile
+import time
 
+from answer_checkpoint import CLOCK_NAME, latest_checkpoint, load_clock, read_checkpoint
+from benchmark_files import (
+    atomic_write, checked_file, file_lock, json_bytes, plain_node, portable_path, read_record, sha256,
+)
 from comparison_evidence import is_digest, require, validate_comparison
 
 
@@ -20,20 +25,6 @@ def timestamp():
 
 def read_json(path):
     return read_record(path)[0]
-
-
-def read_record(path, expected=None):
-    contents = path.read_bytes()
-    digest = hash_bytes(contents).hexdigest()
-    require(expected is None or digest == expected.lower(), f"SHA-256 mismatch: {path}")
-    value = json.loads(contents.decode("utf-8-sig"))
-    require(isinstance(value, dict), f"Expected a JSON object in {path}")
-    return value, digest
-
-
-def sha256(path):
-    with path.open("rb") as stream:
-        return file_digest(stream, "sha256").hexdigest()
 
 
 def local_path(root, path):
@@ -48,40 +39,11 @@ def pinned_json(root, path, expected):
 
 
 @contextmanager
-def file_lock(path):
-    with path.open("a+b") as lock:
-        if os.name == "nt":
-            import msvcrt
-
-            lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        yield
-
-
-@contextmanager
 def edit_ledger(path):
     with file_lock(path.with_name(".batch.lock")):
         ledger = read_json(path)
         yield ledger
-        temp = None
-        try:
-            with NamedTemporaryFile(
-                mode="w", encoding="utf-8", newline="\n", dir=path.parent,
-                prefix=".batch-", suffix=".tmp", delete=False,
-            ) as stream:
-                temp = Path(stream.name)
-                json.dump(ledger, stream, ensure_ascii=False, indent=2, allow_nan=False)
-                stream.write("\n")
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temp, path)
-        finally:
-            if temp is not None:
-                temp.unlink(missing_ok=True)
+        atomic_write(path, json_bytes(ledger))
 
 
 NEXT = {
@@ -112,7 +74,7 @@ def next_action(ledger):
         action = "await_session" if stage == "dispatching" and case.get("client_thread_id") else NEXT[stage]
         response = {"action": action, "task_id": case["task_id"], "stage": stage}
         for key in ("attempt", "title", "thread_id", "host_id", "client_thread_id",
-                    "attempt_directory", "retry_adapter", "blind_turn_id", "review"):
+                    "attempt_directory", "retry_adapter", "blind_turn_id", "review", "answer_clock_sha256"):
             if key in case:
                 response[key] = case[key]
         return response
@@ -137,15 +99,124 @@ def walk_file_references(value):
                 yield from walk_file_references(item)
 
 
+def plain_directory(root, name):
+    # Keep each component visible to lstat, including junctions within the ledger root.
+    directory = root
+    for part in Path(os.path.abspath(root / name)).relative_to(root).parts:
+        directory /= part
+        plain_node(directory, stat.S_ISDIR)
+    return directory
+
+
+def check_input_inventory(inputs, files, allowed):
+    require(isinstance(allowed, list) and allowed, "List the approved input paths in the ledger")
+    names = [portable_path(name).as_posix() for name in allowed]
+    expected = set(names)
+    require(len({name.casefold() for name in names}) == len(names)
+            and "input-manifest.json" not in {name.casefold() for name in names},
+            "Duplicate approved path or reserved input manifest name")
+    manifest_paths = [portable_path(item["path"]).as_posix() for item in files]
+    require(len(manifest_paths) == len(expected) and set(manifest_paths) == expected,
+            "Input manifest differs from the approved path list")
+    expected.add("input-manifest.json")
+    directories = {parent.as_posix() for name in expected for parent in portable_path(name).parents if parent.parts}
+    pending = [inputs]
+    seen = set()
+    while pending:
+        for path in pending.pop().iterdir():
+            name = path.relative_to(inputs).as_posix()
+            if name in directories:
+                plain_node(path, stat.S_ISDIR)
+                pending.append(path)
+            else:
+                require(name in expected, f"Unapproved path in input snapshot: {name}")
+                plain_node(path, stat.S_ISREG)
+                seen.add(name)
+    require(seen == expected, f"Missing approved input paths: {sorted(expected - seen)}")
+
+
 def check_inputs(root, case):
-    inputs = local_path(root, case["input_directory"])
-    _, manifest = pinned_json(inputs, "input-manifest.json", case["input_manifest_sha256"])
-    require(manifest["task_id"] == case["task_id"] and manifest["files"], "Invalid input manifest")
+    strict = "allowed_input_paths" in case
+    directory = plain_directory if strict else local_path
+    file_path = checked_file if strict else local_path
+    inputs = directory(root, case["input_directory"])
+    manifest, _ = read_record(file_path(inputs, "input-manifest.json"), case["input_manifest_sha256"])
+    require(manifest["task_id"] == case["task_id"] and isinstance(manifest["files"], list)
+            and manifest["files"], "Invalid input manifest")
+    if strict:
+        require(is_digest(case["input_manifest_sha256"]), "Expected a pinned input manifest digest")
+        require(all(isinstance(item, dict) and type(item.get("bytes")) is int
+                    and item["bytes"] >= 0 and is_digest(item.get("sha256")) for item in manifest["files"]),
+                "Approved input entries need a byte length and SHA-256")
+        check_input_inventory(inputs, manifest["files"], case["allowed_input_paths"])
     for item in manifest["files"]:
-        path = local_path(inputs, item["path"])
+        path = file_path(inputs, item["path"])
         require(path.stat().st_size == item["bytes"] and sha256(path) == item["sha256"].lower(),
                 f"Approved input differs: {path}")
     return manifest["files"]
+
+
+def answer_clock_policy(case):
+    seconds = case["answer_timeout_s"]
+    require(type(seconds) in (int, float) and math.isfinite(seconds) and seconds >= 1e-9,
+            "Answer timeout must be a positive number of seconds")
+    require(is_digest(case["input_manifest_sha256"]), "Expected a pinned input manifest digest")
+    timeout = int(seconds * 1_000_000_000)
+    units = case.get("answer_units")
+    if units is not None:
+        require(isinstance(units, dict) and units and all(key.strip() for key in units),
+                "Expected a map of answer quantity names to units")
+    policy = {"task_id": case["task_id"], "attempt": case["attempt"],
+              "input_manifest_sha256": case["input_manifest_sha256"], "quantity_keys": sorted(units) if units else None}
+    return policy, timeout
+
+
+def checked_answer_clock(attempt, case, expected):
+    policy, timeout = answer_clock_policy(case)
+    clock, digest = load_clock(attempt, expected)
+    require(all(clock[key] == value for key, value in policy.items())
+            and clock["deadline_monotonic_ns"] - clock["started_monotonic_ns"] == timeout,
+            "Answer clock belongs to a different attempt or policy")
+    return clock, digest
+
+
+def start_answer_clock(args, ledger, case, root):
+    require(case["stage"] == "running" and "answer_timeout_s" in case,
+            "Start the answer clock for the current dispatched timed case")
+    check_inputs(root, case)
+    attempt = plain_directory(root, case["attempt_directory"])
+    path = attempt / CLOCK_NAME
+    expected = case.get("answer_clock_sha256")
+    if expected is None and not path.exists():
+        policy, timeout = answer_clock_policy(case)
+        start = time.monotonic_ns()
+        clock = policy | {"schema_version": 1, "started_utc": timestamp(), "started_monotonic_ns": start,
+                          "deadline_monotonic_ns": start + timeout}
+        atomic_write(path, json_bytes(clock), replace=False)
+    _, digest = checked_answer_clock(attempt, case, expected)
+    case["answer_clock_sha256"] = digest
+
+
+def timed_answer_references(attempt, case, terminal_name, checkpoint_name=None):
+    expected = case.get("answer_clock_sha256")
+    require(is_digest(expected), "Start the answer clock before sealing a timed run")
+    clock, digest = checked_answer_clock(attempt, case, expected)
+    terminal_path = checked_file(attempt, terminal_name)
+    terminal, terminal_sha256 = read_record(terminal_path)
+    turn = terminal.get("blind_turn_id")
+    require(terminal.get("schema_version") == 1 and terminal.get("task_id") == case["task_id"]
+            and terminal.get("attempt") == case["attempt"] and terminal.get("case_thread_id") == case["thread_id"]
+            and terminal.get("clock_sha256") == digest and terminal.get("process_tree_stopped") is True
+            and terminal.get("status") in ("complete", "timed_out", "blocked")
+            and isinstance(turn, str) and turn.strip(),
+            "The coordinator must confirm the terminal blind turn and stopped process tree")
+    if checkpoint_name is None:
+        references = latest_checkpoint(attempt, clock, digest)
+    else:
+        _, references = read_checkpoint(attempt, checkpoint_name, clock, digest)
+    references.update(clock={"path": CLOCK_NAME, "sha256": digest},
+                      terminal={"path": terminal_name, "sha256": terminal_sha256})
+    return references, turn
 
 
 def check_reference(base, item):
@@ -197,12 +268,20 @@ def check_toolchain(root, versions, toolchain):
 
 def check_handoff(root, ledger, case, result_path, expected_sha256):
     input_files = check_inputs(root, case)
-    attempt = local_path(root, case["attempt_directory"])
+    directory = plain_directory if "answer_timeout_s" in case else local_path
+    attempt = directory(root, case["attempt_directory"])
     result, handoff = pinned_json(attempt, result_path, expected_sha256)
     require(handoff.get("schema_version", 1) == 1, "Unsupported case-result.json schema version")
     require(handoff["task_id"] == case["task_id"] and handoff["status"] == "sealed"
             and handoff["input_manifest_sha256"].lower() == case["input_manifest_sha256"].lower(),
             "Handoff does not bind the approved input or a sealed result")
+    timed_turn = None
+    if "answer_timeout_s" in case:
+        timed = handoff.get("timed_answer")
+        require(isinstance(timed, dict), "Timed handoff needs the selected writer checkpoint")
+        references, timed_turn = timed_answer_references(attempt, case, timed["terminal"]["path"],
+                                                         timed["checkpoint"]["path"])
+        require(timed == references, "Timed handoff differs from the selected checkpoint")
     input_lists = ("input_files", "approved_input_files", "input_snapshot_files")
     for key in input_lists:
         if key in handoff:
@@ -254,8 +333,11 @@ def check_handoff(root, ledger, case, result_path, expected_sha256):
             check_reference(attempt, item)
             verified_attempt += 1
     require(verified_attempt, "Sealed handoff has no fingerprinted artifacts")
-    return {"path": result.as_posix(), "sha256": expected_sha256.lower(),
-            "verified_files": len(refs) + verified_tools + verified_input_manifest}
+    receipt = {"path": result.as_posix(), "sha256": expected_sha256.lower(),
+               "verified_files": len(refs) + verified_tools + verified_input_manifest}
+    if timed_turn is not None:
+        receipt["blind_turn_id"] = timed_turn
+    return receipt
 
 
 def artifact_record(base, name):
@@ -264,20 +346,34 @@ def artifact_record(base, name):
     return {"path": path.relative_to(base).as_posix(), "bytes": path.stat().st_size, "sha256": sha256(path)}
 
 
-def seal_handoff(root, ledger, case, draft_path, *, retry_directory=None):
-    attempt = local_path(root, case["attempt_directory"])
+def seal_handoff(root, ledger, case, draft_path, *, retry_directory=None, terminal_receipt=None):
+    timed = "answer_timeout_s" in case
+    require(timed == (terminal_receipt is not None), "Provide --terminal-receipt for a timed case")
+    require(not timed or (case["stage"] == "running" and retry_directory is None),
+            "Seal the current timed blind attempt after shutdown")
+    attempt = (plain_directory if timed else local_path)(root, case["attempt_directory"])
     if retry_directory is not None:
         retry = local_path(attempt, retry_directory)
         require(retry.is_dir() and retry != attempt, "Choose a fresh subdirectory of the current attempt for the retry")
         attempt = retry
         case = case | {"attempt_directory": attempt.as_posix()}
+    with file_lock(attempt / ".answer.lock") if timed else nullcontext():
+        return seal_attempt(root, ledger, case, attempt, draft_path, terminal_receipt)
+
+
+def seal_attempt(root, ledger, case, attempt, draft_path, terminal_receipt):
     result = attempt / "case-result.json"
     require(not result.exists(), f"Handoff already exists: {result}")
     draft = read_json(local_path(attempt, draft_path))
     require(set(draft) <= {"scope", "primary_results", "artifacts", "frozen_skill", "approved_dependencies"},
             "Use artifact paths, frozen skill paths and approved dependency paths in the seal draft")
-    require(isinstance(draft.get("artifacts"), list) and draft["artifacts"], "List at least one attempt artifact")
-    artifacts = [artifact_record(attempt, name) for name in draft["artifacts"]]
+    timed_answer = None
+    if terminal_receipt is not None:
+        timed_answer, _ = timed_answer_references(attempt, case, terminal_receipt)
+        require("primary_results" not in draft, "Timed primary results come from the writer checkpoint")
+    names = draft.get("artifacts", [])
+    require(isinstance(names, list) and (names or timed_answer), "List at least one attempt artifact")
+    artifacts = [artifact_record(attempt, checked_file(attempt, name) if timed_answer else name) for name in names]
     require(len({item["path"] for item in artifacts}) == len(artifacts), "Duplicate attempt artifact")
     inputs = local_path(root, case["input_directory"])
     input_manifest = artifact_record(inputs, "input-manifest.json") | {"root": "approved_input"}
@@ -311,6 +407,8 @@ def seal_handoff(root, ledger, case, draft_path, *, retry_directory=None):
     handoff.update(schema_version=1, task_id=case["task_id"], status="sealed", sealed_utc=timestamp(),
                    input_manifest_sha256=input_manifest["sha256"], input_manifest=input_manifest,
                    input_files=input_files, toolchain=toolchain, artifacts=artifacts)
+    if timed_answer:
+        handoff["timed_answer"] = timed_answer
 
     pending = None
     try:
@@ -372,7 +470,7 @@ def retry_blind(args, ledger, case, root):
         path = local_path(root, args.adapter)
         recovery = {"path": path.as_posix(), "sha256": sha256(path)}
     fields = ("attempt", "title", "thread_id", "host_id", "client_thread_id", "attempt_directory",
-              "dispatch_recorded_utc", "launched_utc", "retry_adapter", "retry_results")
+              "dispatch_recorded_utc", "launched_utc", "retry_adapter", "retry_results", "answer_clock_sha256")
     archived = {field: case.pop(field) for field in fields if field in case}
     history.append(archived | {"attempt_directory": previous.as_posix(), "terminal_turn_id": args.turn_id,
                                "reason": args.reason, "recorded_utc": timestamp()})
@@ -383,6 +481,7 @@ def retry_blind(args, ledger, case, root):
 
 
 def record_retry_result(args, ledger, case, root):
+    require("answer_timeout_s" not in case, "Timed checkpoints stay in the active attempt directory")
     require(case["stage"] == "running", "A retry result requires a dispatched blind run")
     require(args.thread_id == case["thread_id"] and args.reason.strip(),
             "Record the retry in the case's session with an observed reason")
@@ -408,6 +507,8 @@ def record_verification(args, ledger, case, root):
     case.update(stage="verified", verified_utc=timestamp(), case_result=handoff["path"],
                 case_result_sha256=handoff["sha256"], verification=receipt_path.as_posix(),
                 verification_sha256=digest)
+    if "blind_turn_id" in handoff:
+        case["blind_turn_id"] = handoff["blind_turn_id"]
 
 
 def begin_review(args, ledger, case, root):
@@ -660,6 +761,7 @@ def main():
     operations = {
         "begin-dispatch": begin_dispatch,
         "record-thread": record_thread,
+        "start-answer-clock": start_answer_clock,
         "retry-blind": retry_blind,
         "record-retry-result": record_retry_result,
         "record-verification": record_verification,
@@ -673,7 +775,7 @@ def main():
         "record-consolidation": record_consolidation,
     }
     parsers = {}
-    readonly_ledger_actions = ("check-handoff", "seal-handoff")
+    readonly_ledger_actions = ("check-inputs", "check-handoff", "seal-handoff")
     for action in (*operations, *readonly_ledger_actions):
         parsers[action] = commands.add_parser(action)
         parsers[action].add_argument("task_id")
@@ -704,6 +806,7 @@ def main():
     parsers["seal-handoff"].add_argument("draft", type=Path)
     parsers["seal-handoff"].add_argument("--retry-directory", type=Path,
                                          help="Seal in this subdirectory of the current attempt; resolve draft and artifacts there")
+    parsers["seal-handoff"].add_argument("--terminal-receipt", help="Coordinator's terminal receipt relative to the timed attempt")
     parsers["record-verification"].add_argument("receipt", type=Path)
     parsers["record-score"].add_argument("comparison", type=Path)
     parsers["record-review-results"].add_argument("comparison", type=Path)
@@ -718,10 +821,16 @@ def main():
     elif args.command in readonly_ledger_actions:
         ledger = read_json(path)
         case = find_case(ledger, args.task_id)
-        if args.command == "check-handoff":
+        if args.command == "check-inputs":
+            files = check_inputs(path.parent, case)
+            output = {"task_id": case["task_id"], "inputs_verified": True, "file_count": len(files),
+                      "input_manifest_sha256": case["input_manifest_sha256"],
+                      "exact_allowlist": "allowed_input_paths" in case}
+        elif args.command == "check-handoff":
             output = check_handoff(path.parent, ledger, case, args.result, args.sha256)
         else:
-            output = seal_handoff(path.parent, ledger, case, args.draft, retry_directory=args.retry_directory)
+            output = seal_handoff(path.parent, ledger, case, args.draft, retry_directory=args.retry_directory,
+                                  terminal_receipt=args.terminal_receipt)
     else:
         with edit_ledger(path) as ledger:
             require(next_action(ledger).get("task_id") == args.task_id,
@@ -742,6 +851,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (KeyError, OSError, TypeError, ValueError) as exc:
+    except (KeyError, OSError, TypeError, ValueError, OverflowError) as exc:
         print(f"Batch state error: {exc}", file=sys.stderr)
         sys.exit(2)

@@ -1,10 +1,14 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
+
+from answer_checkpoint import publish_checkpoint
 
 
 TOOL = Path(__file__).with_name("batch_state.py")
@@ -476,6 +480,143 @@ class BatchStateTests(unittest.TestCase):
         (Path(self.first["input_directory"]) / "part.step").write_bytes(b"changed candidate")
         self.assertIn("Approved input differs", self.run_cli("begin-dispatch", "fixture-1", code=2))
         self.assertEqual(self.run_cli("next")["action"], "dispatch")
+
+    def test_strict_input_allowlist_checks_inventory_and_digest(self):
+        inputs = Path(self.first["input_directory"])
+        nested = inputs / "assets" / "material.txt"
+        nested.parent.mkdir()
+        nested.write_bytes(b"parameters")
+        manifest_path = inputs / "input-manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["files"].append({"path": "assets/material.txt", "bytes": 10, "sha256": digest(nested)})
+        write(manifest_path, manifest)
+        self.first.update(allowed_input_paths=["part.step", "assets/material.txt"],
+                          input_manifest_sha256=digest(manifest_path))
+        self.setup_ledger(self.first)
+        task = self.first["task_id"]
+        accepted = self.run_cli("check-inputs", task)
+        self.assertTrue(accepted["exact_allowlist"])
+        self.assertEqual(accepted["file_count"], 2)
+
+        for name in ("extra.txt", "scoring"):
+            path = inputs / name
+            if name == "scoring":
+                path.mkdir()
+            else:
+                path.write_text("staged accidentally", encoding="utf-8")
+            with self.subTest(name=name):
+                self.assertIn("Unapproved path", self.run_cli("begin-dispatch", task, code=2))
+            if path.is_dir():
+                path.rmdir()
+            else:
+                path.unlink()
+        nested.write_bytes(b"wrong data")
+        self.assertIn("Approved input differs", self.run_cli("check-inputs", task, code=2))
+
+        self.first["allowed_input_paths"].remove("assets/material.txt")
+        self.setup_ledger(self.first)
+        self.assertIn("manifest differs from the approved path list", self.run_cli("check-inputs", task, code=2))
+
+    def test_strict_input_rejects_an_alias_even_when_bytes_match(self):
+        inputs = Path(self.first["input_directory"])
+        source = inputs / "part.step"
+        other = inputs.parent / "data"
+        other.mkdir()
+        source.rename(other / source.name)
+        alias = inputs / "geometry"
+        if os.name == "nt":
+            from _winapi import CreateJunction
+
+            CreateJunction(str(other), str(alias))
+        else:
+            alias.symlink_to(other, target_is_directory=True)
+        name = f"geometry/{source.name}"
+        manifest = write(inputs / "input-manifest.json", {
+            "task_id": self.first["task_id"],
+            "files": [{"path": name, "bytes": (other / source.name).stat().st_size,
+                       "sha256": digest(other / source.name)}],
+        })
+        self.first.update(allowed_input_paths=[name], input_manifest_sha256=digest(manifest))
+        self.setup_ledger(self.first)
+        self.assertIn("linked path", self.run_cli("check-inputs", self.first["task_id"], code=2))
+
+    def test_timed_handoff_uses_the_last_complete_predeadline_pair(self):
+        task = self.first["task_id"]
+        attempt = Path(self.first["attempt_directory"])
+        (attempt / "case-result.json").unlink()
+        self.first.update(allowed_input_paths=["part.step"], answer_timeout_s=60, answer_units={"x": "mm"})
+        self.setup_ledger(self.first)
+        self.run_cli("begin-dispatch", task)
+        self.run_cli("record-thread", task, "--thread-id", "fixture-thread", "--host-id", "host")
+        started = self.run_cli("start-answer-clock", task)
+        clock_path = attempt / "answer-clock.json"
+        clock_hash = digest(clock_path)
+        self.assertEqual(started["answer_clock_sha256"], clock_hash)
+        self.assertEqual(self.run_cli("start-answer-clock", task)["answer_clock_sha256"], clock_hash)
+
+        report = attempt / "report-draft.md"
+        publish = [sys.executable, "-X", "utf8", "-B", str(TOOL.with_name("answer_checkpoint.py")), str(attempt)]
+        for index in (1, 2, 3):
+            with self.subTest(revision=index):
+                values = {"x": index} if index < 3 else {"unapproved_key": index}
+                draft = write(attempt / "answer-draft.json", {"task": task, "software": "fixture", "quantities": values})
+                report.write_text(f"revision {index}", encoding="utf-8")
+                process = subprocess.run([*publish, "--answer", str(draft), "--report", str(report)],
+                                         capture_output=True, encoding="utf-8", timeout=20)
+                self.assertEqual(process.returncode, 0 if index < 3 else 2, process.stderr)
+
+        clock = json.loads(clock_path.read_text(encoding="utf-8"))
+        deadline = clock["deadline_monotonic_ns"]
+        late_answer = json.dumps({"task": task, "software": "fixture", "quantities": {"x": 4}}).encode("utf-8")
+        # Replacing output at the boundary can leave live files without a completed checkpoint.
+        with patch("answer_checkpoint.time.monotonic_ns", side_effect=[deadline - 1, deadline]):
+            with self.assertRaises(TimeoutError):
+                publish_checkpoint(attempt, late_answer, b"late revision")
+        self.assertEqual((attempt / "answer.json").read_bytes(), late_answer)
+
+        draft_name = write(attempt / "handoff-draft.json", {"artifacts": []}).name
+        self.run_cli("seal-handoff", task, draft_name, code=2)
+        self.run_cli("begin-review", task, "--thread-id", "fixture-thread", "--blind-turn-id", "terminal", code=2)
+        terminal = {"schema_version": 1, "task_id": task, "attempt": 1, "case_thread_id": "fixture-thread",
+                    "blind_turn_id": "terminal", "clock_sha256": clock_hash, "status": "timed_out",
+                    "process_tree_stopped": False}
+        path = write(attempt / "terminal.json", terminal)
+        seal = ["seal-handoff", task, draft_name, "--terminal-receipt", path.name]
+        self.assertIn("stopped process tree", self.run_cli(*seal, code=2))
+        write(path, terminal | {"process_tree_stopped": True})
+        receipt = self.run_cli(*seal)
+        sealed = json.loads(Path(receipt["path"]).read_text(encoding="utf-8"))["timed_answer"]
+        answer, paired_report = (attempt / sealed[role]["path"] for role in ("answer", "report"))
+        self.assertEqual(json.loads(answer.read_bytes())["quantities"], {"x": 2})
+        self.assertEqual(paired_report.read_text(encoding="utf-8"), "revision 2")
+        check = ["check-handoff", task, receipt["path"], receipt["sha256"]]
+        self.assertEqual(self.run_cli(*check)["blind_turn_id"], "terminal")
+        self.run_cli("record-verification", task, self.proof(self.first))
+        review = ["begin-review", task, "--thread-id", "fixture-thread", "--blind-turn-id"]
+        self.run_cli(*review, "another-turn", code=2)
+        self.assertEqual(self.run_cli(*review, "terminal")["stage"], "review_dispatching")
+        with self.assertRaisesRegex(ValueError, "sealed"):
+            publish_checkpoint(attempt, late_answer)
+        paired_report.write_text("damaged after seal", encoding="utf-8")
+        self.assertIn("Checkpoint report differs", self.run_cli(*check, code=2))
+
+    @unittest.skipUnless(os.name == "nt", "Windows file sharing semantics")
+    def test_answer_writer_retries_a_windows_report_sharing_violation(self):
+        attempt = Path(self.first["attempt_directory"])
+        (attempt / "case-result.json").unlink()
+        self.first.update(stage="running", answer_timeout_s=60, thread_id="fixture-thread")
+        self.setup_ledger(self.first)
+        self.run_cli("start-answer-clock", self.first["task_id"])
+        report = attempt / "report.md"
+        report.write_bytes(b"previous preview")
+        answer = json.dumps({"task": self.first["task_id"], "software": "fixture", "quantities": {"x": 1}}).encode()
+        with report.open("rb") as reader:
+            with patch("benchmark_files.time.sleep", side_effect=lambda _: reader.close()) as retry:
+                published = publish_checkpoint(attempt, answer, b"completed report")
+        retry.assert_called_once()
+        snapshot_report = (attempt / published["path"]).with_name("report.md")
+        self.assertEqual(snapshot_report.read_bytes(), b"completed report")
+        self.assertEqual(report.read_bytes(), b"completed report")
 
     def test_decisive_scores_require_positive_physical_evidence(self):
         case = self.scored_case()

@@ -1,4 +1,4 @@
-"""Audit a single-step CalculiX tetrahedral deck and its nodal displacement field."""
+"""Audit a single-step CalculiX tetrahedral deck and its saved nodal evidence."""
 
 import argparse
 from collections import Counter, defaultdict
@@ -7,7 +7,7 @@ from decimal import Decimal
 from hashlib import file_digest
 from itertools import combinations
 import json
-from math import dist, fsum, hypot, isfinite, ulp
+from math import dist, fsum, hypot, isclose, isfinite, ulp
 from pathlib import Path
 from statistics import median
 from struct import pack, unpack
@@ -16,6 +16,7 @@ from struct import pack, unpack
 LENGTH_TO_MM = {"mm": 1.0, "m": 1000.0, "in": 25.4}
 FORCE_TO_N = {"N": 1.0, "kN": 1000.0, "lbf": 4.4482216152605}
 TET_NODES = {"C3D4": 4, "C3D10": 10}
+FRD_TET_TYPES = {"C3D4": "3", "C3D10": "6"}
 C3D10_FACES = ((0, 1, 2, 4, 5, 6), (0, 1, 3, 4, 8, 7),
                (0, 2, 3, 6, 9, 7), (1, 2, 3, 5, 9, 8))
 
@@ -78,9 +79,10 @@ class StaticDeck:
     load_groups: dict
     young: float
     poisson: float
+    step_end: float | None = None
 
 
-def read_deck(path):
+def read_deck(path, *, check_equilibrium=False):
     """Read explicit, global translational loads and homogeneous Dirichlet supports."""
     with path.open(encoding="utf-8-sig") as stream:
         blocks = list(keyword_blocks(stream))
@@ -93,6 +95,16 @@ def read_deck(path):
                "CLOAD", "NODE FILE", "EL FILE", "NODE PRINT", "EL PRINT", "OUTPUT", "END STEP"}
     unknown = sorted({name for name, _, _ in blocks} - allowed)
     require(not unknown, f"Unsupported keywords for the load audit: {', '.join(unknown)}")
+    step_end = None
+    if check_equilibrium:
+        static_options, static_rows = next((opts, rows) for name, opts, rows in blocks if name == "STATIC")
+        static_data = [cells(line) for line in static_rows if not line.startswith("**")]
+        require(set(steps[0]) <= {"NLGEOM", "INC"} and set(static_options) <= {"DIRECT", "SOLVER"}
+                and len(static_data) <= 1 and all(len(row) <= 4 for row in static_data),
+                "Expected an ordinary small-displacement static step for equilibrium")
+        period = static_data[0][1:2] if static_data else []
+        step_end = number(period[0]) if period and period[0] else 1.0
+        require(step_end > 0, "Static step period must be positive")
 
     nodes, elements, sets = {}, {}, {}
     boundaries, elastic = [], []
@@ -173,7 +185,7 @@ def read_deck(path):
         for node in members:
             fixed.setdefault(node, set()).update(range(lo, hi + 1))
     require(fixed and loads and all(node in nodes for node, _ in loads), "Missing support or load nodes")
-    return StaticDeck(nodes, elements, fixed, loads, groups, young, poisson)
+    return StaticDeck(nodes, elements, fixed, loads, groups, young, poisson, step_end)
 
 
 def frd_vectors(stream, width=3):
@@ -229,6 +241,92 @@ def read_displacement(path, expected_nodes=None):
     return field
 
 
+def check_frd_connectivity(path, elements):
+    """Bind the long ASCII element block to the executed tetrahedron IDs and connectivity."""
+    checked = set()
+    with path.open(encoding="ascii") as stream:
+        for line in stream:
+            if not line.startswith("    3C"):
+                continue
+            for header in stream:
+                if header.startswith(" -3"):
+                    require(checked == elements.keys(), "Missing FRD element records")
+                    return
+                fields = header.split()
+                require(len(fields) == 5 and fields[0] == "-1", "Expected a long ASCII FRD element header")
+                identifier = int(fields[1])
+                require(identifier in elements and identifier not in checked, f"Invalid FRD element {identifier}")
+                kind, expected = elements[identifier]
+                entry = next(stream, "")
+                end = 3 + 10 * len(expected)
+                require(fields[2] == FRD_TET_TYPES[kind] and entry.startswith(" -2") and len(entry.rstrip()) == end,
+                        f"Expected a long ASCII FRD {kind} connectivity record")
+                # Adjacent node IDs can fill all ten characters of their fields.
+                connectivity = tuple(int(entry[i:i+10]) for i in range(3, end, 10))
+                require(expected == connectivity, f"FRD element {identifier} differs from the executed deck")
+                checked.add(identifier)
+    raise ValueError("Missing or truncated FRD element block")
+
+
+def frd_timed_vectors(path, expected_nodes, requested):
+    """Yield each requested long ASCII field with its verified geometry and time."""
+    labels_by_field = {
+        "DISP": ["D1", "D2", "D3"], "FORC": ["F1", "F2", "F3"],
+        "NDTEMP": ["T"], "STRESS": ["SXX", "SYY", "SZZ", "SXY", "SYZ", "SZX"],
+    }
+    require(set(requested) <= labels_by_field.keys(), "Unsupported timed FRD field")
+    coords_checked = False
+    identity = time = None
+    with path.open(encoding="ascii") as stream:
+        for line in stream:
+            if line.startswith("    2C"):
+                require(not coords_checked, "Expected one FRD reference geometry block")
+                coordinates, _ = frd_vectors(stream)
+                check_coordinates(coordinates, expected_nodes)
+                coords_checked = True
+            elif line.startswith("    1PSTEP"):
+                fields = line.split()
+                require(len(fields) == 4, "Expected an FRD step and increment identifier")
+                _, _, increment, step = fields
+                identity = int(step), int(increment)
+                time = None
+            elif line.startswith("  100CL"):
+                # At full width the fixed-column case and time fields touch.
+                if line[7:12].strip().isdecimal() and line[24:36].strip().isdecimal():
+                    time = number(line[12:24])
+                else:
+                    fields = line.split()
+                    require(len(fields) >= 3, "Missing FRD time")
+                    time = number(fields[2])
+            elif line.startswith(" -4"):
+                heading = line.split()
+                require(len(heading) >= 2, "Missing FRD field name")
+                field = heading[1]
+                if field in requested:
+                    require(coords_checked and identity is not None and time is not None,
+                            "FRD nodal field has no verified geometry, step or time")
+                    expected = labels_by_field[field]
+                    values, labels = frd_vectors(stream, len(expected))
+                    require(labels[:len(expected)] == expected and values.keys() == expected_nodes.keys(),
+                            f"FRD {field} does not cover the original XYZ mesh")
+                    yield identity, time, field, {node: tuple(map(number, vector)) for node, vector in values.items()}
+
+
+def read_static_end_fields(path, deck):
+    """Read one DISP/FORC pair from the completed static step on the executed mesh."""
+    check_frd_connectivity(path, deck.elements)
+    fields = {}
+    for (step, increment), time, field, values in frd_timed_vectors(path, deck.nodes, {"DISP", "FORC"}):
+        require(step == 1 and increment > 0, "Expected a saved result in static step 1")
+        if isclose(time, deck.step_end, rel_tol=6e-6):
+            require(field not in fields, f"Expected one {field} field at the end of the static step")
+            fields[field] = (increment, time, values)
+    require(fields.keys() == {"DISP", "FORC"} and fields["DISP"][:2] == fields["FORC"][:2],
+            "Expected DISP and FORC at the same final static increment and time")
+    increment, time, displacement = fields["DISP"]
+    return increment, time, displacement, fields["FORC"][2]
+
+
 def resultant(nodes, entries, origin=(0.0, 0.0, 0.0)):
     """Compute the force and moment about origin in consistent model units."""
     def terms(axis):
@@ -240,6 +338,54 @@ def resultant(nodes, entries, origin=(0.0, 0.0, 0.0)):
                 yield -(nodes[node][j] - origin[j]) * value
     return ([fsum(v for (_, dof), v in entries.items() if dof == d) for d in (1, 2, 3)],
             [fsum(terms(axis)) for axis in range(3)])
+
+
+def audit_equilibrium(deck, forces, length_unit, force_unit, force_tol_n, moment_tol_nm):
+    """Compute support reaction by subtracting applied loads from CalculiX FORC."""
+    require(all(isfinite(value) and value >= 0 for value in (force_tol_n, moment_tol_nm)),
+            "Expected finite, nonnegative force and moment tolerances")
+    require(forces.keys() == deck.nodes.keys(), "FORC must cover the executed mesh")
+    require(any(value != 0 for value in deck.loads.values()), "Equilibrium audit needs a nonzero nodal load")
+    mesh_nodes = {node for _, connection in deck.elements.values() for node in connection}
+    require(deck.fixed_dofs.keys() <= mesh_nodes and all(node in mesh_nodes for node, _ in deck.loads),
+            "Support or load node is outside the solid mesh")
+
+    length = LENGTH_TO_MM[length_unit] / 1000
+    force = FORCE_TO_N[force_unit]
+    points_m = {node: tuple(value * length for value in xyz) for node, xyz in deck.nodes.items()}
+    applied_n = {key: value * force for key, value in deck.loads.items()}
+    reactions_n = {}
+    free_residuals = []
+    for node, vector in forces.items():
+        fixed = deck.fixed_dofs.get(node, ())
+        free = []
+        for dof, value in enumerate(vector, 1):
+            key = node, dof
+            residual = value * force - applied_n.get(key, 0.0)
+            if dof in fixed:
+                reactions_n[key] = residual
+            else:
+                free.append(residual)
+        free_residuals.append(hypot(*free))
+
+    applied, applied_moment = resultant(points_m, applied_n)
+    support, support_moment = resultant(points_m, reactions_n)
+    force_residual = [a + r for a, r in zip(applied, support, strict=True)]
+    moment_residual = [a + r for a, r in zip(applied_moment, support_moment, strict=True)]
+    force_error, moment_error = hypot(*force_residual), hypot(*moment_residual)
+    free_error = max(free_residuals)
+    return {
+        "method": "frd_forc_minus_cload_at_restrained_dofs",
+        "support_nodes": len(deck.fixed_dofs), "support_dofs": len(reactions_n),
+        "applied_force_N": applied, "support_force_N": support, "force_residual_N": force_residual,
+        "applied_moment_about_model_origin_Nm": applied_moment,
+        "support_moment_about_model_origin_Nm": support_moment,
+        "moment_residual_about_model_origin_Nm": moment_residual,
+        "force_residual_norm_N": force_error, "moment_residual_norm_Nm": moment_error,
+        "max_free_nodal_force_residual_N": free_error,
+        "force_tolerance_N": force_tol_n, "moment_tolerance_Nm": moment_tol_nm,
+        "passed": max(force_error, free_error) <= force_tol_n and moment_error <= moment_tol_nm,
+    }
 
 
 def audit(deck, field, length_unit, force_unit):
@@ -510,6 +656,8 @@ def main():
     parser.add_argument("--length-unit", required=True, choices=LENGTH_TO_MM)
     parser.add_argument("--force-unit", required=True, choices=FORCE_TO_N)
     parser.add_argument("--output", type=Path, help="Write the report to a new file")
+    parser.add_argument("--check-equilibrium", nargs=2, type=number, metavar=("FORCE_TOL_N", "MOMENT_TOL_NM"),
+                        help="Check the final FRD DISP/FORC and signed equilibrium with absolute tolerances")
     parser.add_argument("--sample-point-mm", action="append", type=parse_sample_point, default=[],
                         metavar="X,Y,Z", help="Read a displacement at a global model point (repeatable)")
     parser.add_argument("--sample-tolerance-mm", type=number,
@@ -525,6 +673,9 @@ def main():
     parser.add_argument("--face-tolerance-mm", type=number,
                         help="Face geometry tolerance (default: 0.003 mm)")
     args = parser.parse_args()
+    equilibrium = args.check_equilibrium is not None
+    if equilibrium and (args.frd is None or min(args.check_equilibrium) < 0):
+        parser.error("--check-equilibrium requires --frd and nonnegative absolute tolerances")
     if args.sample_point_mm:
         if args.frd is None or args.sample_tolerance_mm is None or args.sample_tolerance_mm < 0:
             parser.error("--sample-point-mm requires --frd and a nonnegative --sample-tolerance-mm")
@@ -543,9 +694,16 @@ def main():
         if args.loaded_plane in args.fixed_plane or len(args.fixed_plane) != len(set(args.fixed_plane)):
             parser.error("Planar traction audit requires distinct face indices")
     try:
-        deck = read_deck(args.inp)
-        field = read_displacement(args.frd, deck.nodes) if args.frd else None
+        deck = read_deck(args.inp, check_equilibrium=equilibrium)
+        if equilibrium:
+            increment, time, field, forces = read_static_end_fields(args.frd, deck)
+        else:
+            field = read_displacement(args.frd, deck.nodes) if args.frd else None
         result = audit(deck, field, args.length_unit, args.force_unit)
+        if equilibrium:
+            result["equilibrium"] = audit_equilibrium(deck, forces, args.length_unit, args.force_unit,
+                                                       *args.check_equilibrium)
+            result["equilibrium"].update(increment=increment, step_time=time)
         if args.sample_point_mm:
             result["displacement"]["point_samples"] = sample_displacements(
                 deck, field, args.sample_point_mm, args.sample_tolerance_mm, args.length_unit,
@@ -571,6 +729,11 @@ def main():
                 stream.write(text)
         else:
             print(text, end="")
+        if equilibrium and (not result["equilibrium"]["passed"] or any(
+            key in result and not result[key]["matched"]
+            for key in ("planar_traction_pairing", "grouped_traction_pairing")
+        )):
+            parser.exit(2, "CalculiX equilibrium or requested face pairing failed\n")
     except (ValueError, KeyError, OSError, OverflowError) as exc:
         parser.exit(2, f"{exc}\n")
 

@@ -1,11 +1,13 @@
 ---
 name: solidworks-sim-benchmark
-description: 编排 SOLIDWORKS Simulation 算例盲测与 Codex 会话接续。按数据集清单筛选、派发和验封，记录独立评分与跨件回归证据，恢复批次并刷新已配置的实验工作簿。
+description: 编排 SOLIDWORKS Simulation 与外部求解器算例盲测。按许可清单派发输入，验封原生结果或限时答卷，接续独立评分与回归。
 ---
 
-# SOLIDWORKS 算例会话编排
+# 仿真算例盲测编排
 
 主 session 负责准备输入、逐件新建仿真 session、等待交付、验封和汇总。每件在独立的本机 session 中先使用 `solidworks-static` 盲算，再在主 session 下发指令后做该件的参考比对、差异分析和共性沉淀。一次只运行一个算例。
+
+外部求解器的限时答卷沿用本台账的输入快照与封存入口。按冻结清单验收允许路径，安排写入方在发布后建立截止前快照，确认盲算进程树退出后再由协调侧收件和移交评测。[许可输入与限时答卷](references/batch-records.md#许可输入与限时答卷)
 
 ## 启动和接续
 

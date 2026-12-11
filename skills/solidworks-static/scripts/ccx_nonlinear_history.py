@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 
 from ccx_static_evidence import (
-    FORCE_TO_N, LENGTH_TO_MM, cells, check_coordinates, digest, frd_vectors, keyword_blocks, number, require, resultant,
+    FORCE_TO_N, LENGTH_TO_MM, cells, digest, frd_timed_vectors, keyword_blocks, number, require, resultant,
 )
 
 
@@ -428,45 +428,7 @@ def bind_weighted_probes(deck, path, length_to_mm, tolerance_mm, probes):
 
 
 def frd_nonlinear_vectors(path, deck, requested):
-    labels_by_field = {
-        "DISP": ["D1", "D2", "D3"], "FORC": ["F1", "F2", "F3"],
-        "NDTEMP": ["T"], "STRESS": ["SXX", "SYY", "SZZ", "SXY", "SYZ", "SZX"],
-    }
-    require(set(requested) <= labels_by_field.keys(), "Unsupported nonlinear FRD field")
-    coords_checked = False
-    identity = time = None
-    with path.open(encoding="ascii") as stream:
-        for line in stream:
-            if line.startswith("    2C"):
-                require(not coords_checked, "Expected one FRD reference geometry block")
-                coordinates, _ = frd_vectors(stream)
-                check_coordinates(coordinates, deck.nodes)
-                coords_checked = True
-            elif line.startswith("    1PSTEP"):
-                fields = line.split()
-                require(len(fields) == 4, "Expected an FRD step and increment identifier")
-                _, _, increment, step = fields
-                identity = int(step), int(increment)
-                time = None
-            elif line.startswith("  100CL"):
-                # Full ASCII records have a 5-column case and a 12-column abscissa.
-                # At a full-width time those fields touch without a separator.
-                if line[7:12].strip().isdecimal() and line[24:36].strip().isdecimal():
-                    time = number(line[12:24])
-                else:
-                    fields = line.split()
-                    require(len(fields) >= 3, "Missing FRD time")
-                    time = number(fields[2])
-            elif line.startswith(" -4"):
-                field = line.split()[1]
-                if field in requested:
-                    require(coords_checked and identity is not None and time is not None,
-                            "FRD nodal field has no verified geometry, step or time")
-                    expected = labels_by_field[field]
-                    values, labels = frd_vectors(stream, len(expected))
-                    require(labels[:len(expected)] == expected and values.keys() == deck.nodes.keys(),
-                            f"FRD {field} does not cover the original XYZ mesh")
-                    yield identity, time, field, {node: tuple(map(number, vector)) for node, vector in values.items()}
+    return frd_timed_vectors(path, deck.nodes, requested)
 
 
 def check_frd_probes(path, deck, history, probes, length_to_mm):

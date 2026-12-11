@@ -8,7 +8,7 @@
 
 - **原生静力分析**。导入 STEP 并检查零件配置、几何和研究定义。复算已有实体静力研究，或为符合条件的模型建立固定面重力、实体均布面力、等厚薄壳自重或边总力研究。[原生执行器手册](skills/solidworks-static/references/runtime.md) · [薄壳边总力](skills/solidworks-static/references/shell-bending.md)
 - **结果复核与验封**。从重开的模型和 CWR 结果文件读取位移、应力和反力，核对网格变化和载荷平衡，并以 SHA-256 将求解工件与批准输入绑定。对符合条件的 Tet10 实体网格，还可独立复算线弹性屈曲因子。[数值核验与参考配对](skills/solidworks-static/references/gates.md) · [实体弹性屈曲复算](skills/solidworks-static/references/solid-buckling.md)
-- **算例盲测**。逐件派发仿真、验封交付、对照独立参考评分，并从批次台账恢复进度。配置台账后可随批次状态更新 Excel 实验记录。[批次台账与交接](skills/solidworks-sim-benchmark/references/batch-records.md)
+- **算例盲测**。逐件派发仿真、验封交付、对照独立参考评分，并从批次台账恢复进度。配置台账后可随批次状态更新 Excel 实验记录。限时外部求解支持许可输入清单和由写入方提交的截止前答卷快照。[批次台账与交接](skills/solidworks-sim-benchmark/references/batch-records.md) · [限时答卷](skills/solidworks-sim-benchmark/references/batch-records.md#许可输入与限时答卷)
 
 ## 运行环境
 
@@ -71,6 +71,8 @@ Copy-Item -LiteralPath 'skills/solidworks-static','skills/solidworks-sim-benchma
 | [`evaluation/`](evaluation/) | 评测入口、示例算例、回归用例与参考判据。[评分协议](evaluation/grading.md) · [验证记录](evaluation/verification.md) |
 
 ## 评测与回归
+
+[GeoFEM-Bench 0.2.1 全量基线](evaluation/baselines/geofem-bench-0.2.1-20261211/README.md) 记录了 Windows 全量运行的官方评分表与复评摘要。
 
 盲测时只向被测会话提供本件批准的几何与工况。评测方先核验工件和摘要，再依据同一工况、测区、分量、单位和容差对照独立参考。仓库附带一个从 STEP 导入、分档求解到封存和评分的薄壳算例。[端到端复现脚本](evaluation/cases/shell-bending/replay.ps1) · [评分输入与调用](evaluation/grading.md)
 

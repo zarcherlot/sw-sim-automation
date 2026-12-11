@@ -184,6 +184,15 @@ python "$skill/scripts/unv_mesh_inventory.py" $projectArchive --member $meshMemb
 python "$skill/scripts/ccx_static_evidence.py" $inp --frd $frd --length-unit $lengthUnit --force-unit $forceUnit --output $newAudit
 ```
 
+若要核对平衡，在 `*NODE FILE` 请求 `U,RF`，使用长格式 ASCII FRD。给 `--check-equilibrium` 两个按工况约定的绝对容差，依次为 N 和 N·m。工具核对执行 INP 与 FRD 的节点、四面体连接及步末同一增量的 `DISP` 和 `FORC`。在受约束自由度从 `FORC` 扣除同处的 `CLOAD` 得到带符号反力。在自由自由度核对 `FORC` 与施加的节点力一致。报告包含总力、关于模型原点的总力矩及二者的平衡残差。退出码 2 表示证据缺失、不一致，或请求的平衡或选面门槛失败。能形成数值残差时仍保存报告。
+
+```powershell
+python -B "$skill/scripts/ccx_static_evidence.py" $inp --frd $frd `
+    --length-unit $lengthUnit --force-unit $forceUnit --check-equilibrium 0.01 0.0002 --output $newAudit
+```
+
+此入口覆盖 C3D4 和 C3D10 的静力节点力工况。体力、非零位移边界、接触传力、材料非线性及岩土耦合需使用适用的物理模型和独立取证入口。[边界、平衡与接触门槛](gates.md#怎样判定数值可信)
+
 相邻受力面可能在同一节点、同一自由度各写一条 `*CLOAD`。单步全局节点力按条目叠加，总账按节点和自由度汇总，逐面账保留各组原始贡献。源档的组名是归属线索，几何与外表面连接用于确认归属。[CalculiX `*CLOAD` 手册](https://web.mit.edu/calculix_v2.7/CalculiX/ccx_2.7/doc/ccx/node172.html)
 
 对 C3D10 单平面均布牵引，角点的等效节点力可能为零，源档也可能省略这些零值。遇到仅凭非零角点判定载荷区不匹配时，核对外边界六节点面片的完整连接、全部受力边中点和固定面节点。以下选项用候选 `faces.json` 的平面和范围定位面片，并以每个二次面片四个线性子三角形的总面积重算三处边中点的权重。

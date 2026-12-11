@@ -7,7 +7,7 @@ from math import isclose
 from pathlib import Path
 
 from ccx_nonlinear_history import accepted_increments, frd_nonlinear_vectors, interpolate
-from ccx_static_evidence import cells, digest, keyword_blocks, number, require
+from ccx_static_evidence import cells, check_frd_connectivity, digest, keyword_blocks, number, require
 
 
 PASSIVE_CARDS = {
@@ -105,28 +105,7 @@ def thermal_ramp(deck):
 
 def check_frd_elements(path, elements):
     """Require the FRD long ASCII element block to match ordered C3D10 connectivity."""
-    checked = set()
-    with path.open(encoding="ascii") as stream:
-        for line in stream:
-            if not line.startswith("    3C"):
-                continue
-            for header in stream:
-                if header.startswith(" -3"):
-                    require(checked == elements.keys(), "Missing FRD element records")
-                    return
-                fields = header.split()
-                require(len(fields) == 5 and fields[0] == "-1" and fields[2] == "6",
-                        "Expected a long ASCII FRD C3D10 element header")
-                identifier = int(fields[1])
-                entry = next(stream, "")
-                require(entry.startswith(" -2") and len(entry.rstrip()) == 103,
-                        "Expected a ten-node FRD element record")
-                # The FRD node labels use adjacent ten-column integer fields.
-                connectivity = tuple(int(entry[i:i+10]) for i in range(3, 103, 10))
-                require(identifier not in checked and elements.get(identifier) == connectivity,
-                        f"FRD element {identifier} differs from the executed deck")
-                checked.add(identifier)
-    raise ValueError("Missing or truncated FRD element block")
+    check_frd_connectivity(path, {identifier: ("C3D10", conn) for identifier, conn in elements.items()})
 
 
 def audit(deck, sta, frd, *, temperature_unit, stress_unit):

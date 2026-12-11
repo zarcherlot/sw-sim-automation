@@ -1,3 +1,5 @@
+import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -230,6 +232,9 @@ class CalculixEvidenceTest(unittest.TestCase):
                 self.assertEqual(report["load"]["force_N"], [-9, 0, 0])
                 self.assertEqual(report["load"]["extra_active_nodes"], extra_nodes)
                 self.assertGreater(report["load"]["nodal_force_l1_relative_difference"], .2)
+        absent_face = LOADED_PLANE | {"centroid_mm": [0.5, 0.5, 4], "bbox_mm": [0, 0, 4, 2, 2, 4]}
+        with self.assertRaisesRegex(ValueError, "No exterior C3D10 facets match"):
+            audit_c3d10_planar_traction(read_deck(self.inp), [FIXED_PLANE], absent_face, "mm", "N")
 
     def test_quadratic_planar_pairing_requires_complete_fixed_face_dofs(self):
         self.inp.write_text(QUADRATIC_DECK.replace("Support,1,3,0", "Support,1,2,0"), encoding="ascii")
@@ -273,6 +278,90 @@ class CalculixEvidenceTest(unittest.TestCase):
         result = audit_c3d10_grouped_traction(deck, [END_PLANE], [POSITIVE_ARC, overlapping], "mm", "N")
         self.assertFalse(result["matched"])
         self.assertEqual(result["facets_shared_between_regions"], 1)
+
+
+class SignedEquilibriumTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.deck = self.root / "signed.inp"
+        self.frd = self.root / "signed.frd"
+        self.nodes = {1: (0, 0, 0), 2: (5, 0, 0), 3: (0, 4, 0), 4: (0, 0, 3)}
+        self.forces = {1: (-10, 0, 9), 2: (0, 0, 6), 3: (0, 0, 0), 4: (10, 0, -15)}
+        self.deck.write_text("""*NODE
+1,0,0,0
+2,5,0,0
+3,0,4,0
+4,0,0,3
+*ELEMENT,TYPE=C3D4
+1,1,2,3,4
+*ELASTIC
+30000,0.26
+*BOUNDARY
+1,1,3
+2,1,3
+3,1,3
+*STEP
+*STATIC
+0.25,2.5
+*CLOAD
+4,1,10
+4,3,-15
+2,3,-2
+*NODE FILE
+U,RF
+*END STEP
+""", encoding="ascii")
+
+    def write_frd(self, *, force_time=2.5, fourth_node=4):
+        def frame(field, label, time, values):
+            return (f"    1PSTEP 1 1 1\n  100CL  101 {time}\n -4  {field}\n"
+                    + "".join(f" -5  {label}{n}\n" for n in (1, 2, 3)) + vectors(values))
+
+        displacements = dict.fromkeys(self.nodes, (0, 0, 0)) | {4: (0.001, 0, -0.002)}
+        connectivity = " -2" + "".join(f"{n:10d}" for n in (1, 2, 3, fourth_node))
+        self.frd.write_text("    2C\n" + vectors(self.nodes) + f"    3C\n -1  1 3 0 1\n{connectivity}\n -3\n"
+                            + frame("DISP", "D", 2.5, displacements)
+                            + frame("FORC", "F", force_time, self.forces) + " 9999\n", encoding="ascii")
+
+    def run_cli(self, code):
+        script = Path(__file__).resolve().parents[1] / "skills/solidworks-static/scripts/ccx_static_evidence.py"
+        result = subprocess.run([sys.executable, "-B", str(script), str(self.deck), "--frd", str(self.frd),
+                                 "--length-unit", "mm", "--force-unit", "N", "--check-equilibrium", "1e-4", "1e-6"],
+                                capture_output=True, encoding="utf-8", timeout=20)
+        self.assertEqual(code, result.returncode, result.stderr)
+        return json.loads(result.stdout)["equilibrium"] if result.stdout else result.stderr
+
+    def test_signed_support_reaction_subtracts_load_at_fixed_dof(self):
+        self.write_frd()
+        report = self.run_cli(0)
+        self.assertEqual(report["step_time"], 2.5)
+        self.assertEqual(report["applied_force_N"], [10, 0, -17])
+        self.assertEqual(report["support_force_N"], [-10, 0, 17])
+        self.assertEqual(report["applied_moment_about_model_origin_Nm"], [0, 0.04, 0])
+        self.assertEqual(report["support_moment_about_model_origin_Nm"], [0, -0.04, 0])
+        self.assertTrue(report["passed"])
+
+    def test_static_audit_rejects_zero_transfer_and_a_free_dof_discrepancy(self):
+        forces = self.forces.copy()
+        self.forces[4] = (11, 0, -15)
+        self.write_frd()
+        report = self.run_cli(2)
+        self.assertEqual(report["max_free_nodal_force_residual_N"], 1)
+        self.assertEqual(report["force_residual_norm_N"], 0)
+        self.forces = forces | {1: (0, 0, 0), 2: (0, 0, -2)}
+        self.write_frd()
+        report = self.run_cli(2)
+        self.assertEqual(report["support_force_N"], [0, 0, 0])
+        self.assertGreater(report["force_residual_norm_N"], 10)
+        self.assertFalse(report["passed"])
+
+    def test_static_audit_rejects_different_final_increment_or_connectivity(self):
+        self.write_frd(force_time=2.4)
+        self.assertIn("same final static increment", self.run_cli(2))
+        self.write_frd(fourth_node=3)
+        self.assertIn("differs from the executed deck", self.run_cli(2))
 
 
 if __name__ == "__main__":
