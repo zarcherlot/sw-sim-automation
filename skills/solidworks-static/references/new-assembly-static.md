@@ -77,7 +77,7 @@ pwsh -NoProfile -File $tool -Action create-assembly-static -InputFile $approved 
 
 用 `assembly-cad.json` 中相应面的 `circular_edges` 核对实例、圆心、轴与半径。保存后复查实际螺母选区和原生由螺母指向螺栓头的方向。即使原生选择接口只返回一个端点，独立重开的 CWR 仍须在两个批准孔缘各自相邻的承压面上给出完整网格压印。证据保存两个实际圆环的位置、半径和节点号，且压印位于原 CAD 的内外圆边之间。验封绑定同一 CWR 的两端压印和连接件力。
 
-用相同几何、螺栓参数和支承分别建立仅预紧和工作载荷工况。仅预紧工况保留预紧力并将外部载荷置空。工作载荷工况按批准请求施加外部载荷。静力 CWR 公开一个连接件结果步。用 `reopened/bolt-result.json` 读取对应工况的轴力和剪力，用原生支承并集复核整体力和力矩。在无摩擦平面界面和单一横向外载的控制件上，可用横向合力与受载件的轴向自由体平衡复核连接件结果。双栓结果在 `reopened/bolt-results.json` 中按批准请求的顺序列出。每项按原生选到的螺母孔缘找到连接定义，再绑定原生名称、方向和同一 CWR 的两端压印。把力向量换算到同一受载件后做带符号求和，并核对对称或偏心载荷下的分担。创建回执记录请求的刚性耦合。SOLIDWORKS 2026 的连接类型属性只支持写入，独立重开可复核材料、杆径、预紧力及承压压印。用各档的界面法向接触力、位移和求解器接触记录核对接触状态。[原生预紧](https://help.solidworks.com/2020/english/SolidWorks/cworks/r_Bolt_Connector_PreLoad.htm) · [连接件结果 API](https://help.solidworks.com/2023/english/api/swsimulationapi/SolidWorks.Interop.cosworks~SolidWorks.Interop.cosworks.ICWResults~GetConnectorForces2.html)
+用相同几何、螺栓参数和支承分别建立仅预紧和工作载荷工况。仅预紧工况保留预紧力并将外部载荷置空。工作载荷工况按批准请求施加外部载荷。静力 CWR 公开一个连接件结果步。用 `reopened/bolt-result.json` 读取对应工况的轴力和剪力，用原生支承并集复核整体力和力矩。在无摩擦平面界面和单一横向外载的控制件上，可用横向合力与受载件的轴向自由体平衡复核连接件结果。双栓结果在 `reopened/bolt-results.json` 中按批准请求的顺序列出。每项按原生选到的螺母孔缘找到连接定义，再绑定原生名称、方向和同一 CWR 的两端压印。仅预紧时两栓也可能出现相互平衡的剪力。把力向量换算到同一受载件后做带符号求和，并核对对称或偏心载荷下的分担。创建回执记录请求的刚性耦合。SOLIDWORKS 2026 的连接类型属性只支持写入，独立重开可复核材料、杆径、预紧力及承压压印。用各档的界面法向接触力、位移和求解器接触记录核对接触状态。[原生预紧](https://help.solidworks.com/2020/english/SolidWorks/cworks/r_Bolt_Connector_PreLoad.htm) · [连接件结果 API](https://help.solidworks.com/2023/english/api/swsimulationapi/SolidWorks.Interop.cosworks~SolidWorks.Interop.cosworks.ICWResults~GetConnectorForces2.html)
 
 ## 根据重开记录判定
 

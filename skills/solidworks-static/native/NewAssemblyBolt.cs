@@ -217,8 +217,9 @@ public partial class StaticRunner {
             Math.Abs(Norm(shear)-data[3])<=shearRoundoff && Math.Abs(BoltDot(shear,axis))<=shearRoundoff,
             "Reopened connector forces differ from the approved bolt axis and reported resultants: "+name);
         bool preloadOnly=!input.creation.HasExternalLoad;
-        Require(!preloadOnly || (Math.Abs(signedAxial-request.preload_N)<=input.force_tolerance && data[3]<=input.force_tolerance),
-            "Preload-only bolt force differs from the approved axial preload or exceeds the shear tolerance: "+name);
+        bool shearAccepted=input.creation.bolts.Length>1 || data[3]<=input.force_tolerance;
+        Require(!preloadOnly || (Math.Abs(signedAxial-request.preload_N)<=input.force_tolerance && shearAccepted),
+            "Preload-only bolt force differs from the approved axial preload or exceeds the single-bolt shear tolerance: "+name);
         return new {name,step=1,native_step_count=count,code,unit_system="SI",frame="assembly_global",
             cwr_sha256=digest,case_kind=preloadOnly ? "preload_only" : "working_load",
             anchor_basis="native bearing imprints on resolved CAD seats",head=headImprint,nut=nutImprint,
