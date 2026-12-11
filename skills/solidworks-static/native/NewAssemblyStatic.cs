@@ -148,7 +148,7 @@ public partial class StaticRunner {
             Write(Path.Combine(directory,"commit-contact.json"),new {code=edit});
             Check(edit,"Commit local surface contact");
         }
-        AddAssemblyBolt(doc,study,create,directory);
+        AddAssemblyBolts(doc,study,create,directory);
         SaveAssemblyStaticCopy(doc,Path.Combine(directory,"save-created.json"));
     }
 }

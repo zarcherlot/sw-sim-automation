@@ -6,8 +6,6 @@ using SolidWorks.Interop.cosworks;
 using SolidWorks.Interop.sldworks;
 
 public partial class StaticRunner {
-    const int AssemblyBoltType = 36; // ICWBoltConnector in the native boundary manager.
-
     sealed class BoltBearing {
         public IEdge edge;
         public IFace2 face;
@@ -69,16 +67,28 @@ public partial class StaticRunner {
         return axis;
     }
 
-    static void AddAssemblyBolt(IModelDoc2 doc, ICWStudy study, NewAssemblyStaticInputs input, string directory) {
-        var request=input.bolt;
-        if (request==null) return;
-        var head=ReadBoltBearing(doc,request.head,request.head_mm,request.shank_mm);
-        var nut=ReadBoltBearing(doc,request.nut,request.nut_mm,request.shank_mm);
-        AssemblyBoltAxis(head,nut);
+    static void AddAssemblyBolts(IModelDoc2 doc, ICWStudy study, NewAssemblyStaticInputs input, string directory) {
+        var anchors=input.bolts.Select(request=>{
+            var head=ReadBoltBearing(doc,request.head,request.head_mm,request.shank_mm);
+            var nut=ReadBoltBearing(doc,request.nut,request.nut_mm,request.shank_mm);
+            AssemblyBoltAxis(head,nut);
+            return new[]{head,nut};
+        }).ToArray();
+        if (anchors.Length>1)
+            Require(!anchors[0].Any(first=>anchors[1].Any(second=>
+                AssemblyEntityInstance(first.edge)==AssemblyEntityInstance(second.edge) && sw.IsSame(first.edge,second.edge)==1)),
+                "Two native bolts cannot share a hole rim.");
+        for (int i=0;i<anchors.Length;i++)
+            AddAssemblyBolt(study,input.material,input.bolts[i],anchors[i][0],anchors[i][1],directory,
+                anchors.Length==1 ? "" : "-"+(i+1));
+    }
+
+    static void AddAssemblyBolt(ICWStudy study, MaterialInput material, AssemblyBoltInput request,
+            BoltBearing head, BoltBearing nut, string directory, string suffix) {
         int code=0;
         var bolt=study.LoadsAndRestraintsManager.AddBoltConnector((int)swsBoltType_e.swsBoltTypeStandardOrCounterboreNut,
             new object[]{head.edge},new object[]{nut.edge},ref code);
-        Write(Path.Combine(directory,"add-bolt.json"),new {code});
+        Write(Path.Combine(directory,"add-bolt"+suffix+".json"),new {code});
         Check(code,"Create native bolt");
         Require(bolt!=null,"Native bolt connector is unavailable.");
         bolt.BoltConnectorBeginEdit();
@@ -95,8 +105,8 @@ public partial class StaticRunner {
         bolt.MaterialType=(int)swsBoltMaterialType_e.swsBoltMaterialTypeCustom;
         bolt.MaterialSource=(int)swsBoltMaterialSource_e.swsBoltMaterialSourceCustomDefined;
         bolt.MaterialUnit=AssemblySI;
-        bolt.YoungModulus=input.material.young_pa;
-        bolt.PoissonsRatio=input.material.poisson;
+        bolt.YoungModulus=material.young_pa;
+        bolt.PoissonsRatio=material.poisson;
         bolt.IncludeMass=false;
         bolt.IncludeTightFit=false;
         bolt.IncludeBoltSeries=false;
@@ -105,14 +115,13 @@ public partial class StaticRunner {
         bolt.PreLoadForceType=(int)swsPreloadForce_e.swsPreloadForceAxial;
         bolt.PreLoadForceValue=request.preload_N;
         code=bolt.BoltConnectorEndEdit();
-        Write(Path.Combine(directory,"commit-bolt.json"),new {code});
+        Write(Path.Combine(directory,"commit-bolt"+suffix+".json"),new {code});
         Check(code,"Save native bolt settings");
     }
 
     static object ReadAssemblyBoltDefinition(IModelDoc2 doc, ICWLoadsAndRestraints item, NewAssemblyStaticInputs input,
             AssemblyStaticDefinition readback, Dictionary<string,object> approvedIds, string prefix) {
         var bolt=(ICWBoltConnector)item;
-        var request=input.bolt;
         Require(bolt.BoltType==(int)swsBoltType_e.swsBoltTypeStandardOrCounterboreNut &&
             bolt.PreLoadForceType==(int)swsPreloadForce_e.swsPreloadForceAxial && bolt.BoltUnit==AssemblySI &&
             bolt.MaterialType==(int)swsBoltMaterialType_e.swsBoltMaterialTypeCustom && bolt.MaterialUnit==AssemblySI &&
@@ -121,33 +130,48 @@ public partial class StaticRunner {
             Close(bolt.PoissonsRatio,input.material.poisson) &&
             !bolt.IncludeMass && !bolt.IncludeTightFit && !bolt.IncludeBoltSeries && !bolt.IncludeSymmetricalBolt &&
             !bolt.IncludeStrengthData && item.EntityCount==2,"Unexpected saved bolt type, units, material or coupling.");
-        var nut=ResolveAssemblyBoltEnd(doc,request.nut);
-        var head=ResolveAssemblyBoltEnd(doc,request.head);
-        var selected=new List<object>();
-        bool nutRead=false;
-        for (int i=0;i<item.EntityCount;i++) {
+        var selections=Enumerable.Range(0,item.EntityCount).Select(slot=>{
             int code;
-            var edge=item.GetEntityAt(i,out code) as IEdge;
-            if (edge==null) continue;
-            bool isNut=sw.IsSame(edge,nut)==1 && AssemblyEntityInstance(edge)==request.nut.instance;
-            Require(isNut || (sw.IsSame(edge,head)==1 && AssemblyEntityInstance(edge)==request.head.instance),
+            var edge=item.GetEntityAt(slot,out code) as IEdge;
+            return new {slot,code,edge};
+        }).Where(selection=>selection.edge!=null).ToArray();
+        var matches=Enumerable.Range(0,input.bolts.Length).Where(index=>{
+            var approved=input.bolts[index].nut;
+            var rim=ResolveAssemblyBoltEnd(doc,approved);
+            return selections.Any(selection=>AssemblyEntityInstance(selection.edge)==approved.instance && sw.IsSame(selection.edge,rim)==1);
+        }).ToArray();
+        Require(matches.Length==1,"Native bolt nut rim does not identify a unique approved connector: "+item.Name);
+        int requestIndex=matches[0];
+        var request=input.bolts[requestIndex];
+        var head=ReadBoltBearing(doc,request.head,request.head_mm,request.shank_mm);
+        var nut=ReadBoltBearing(doc,request.nut,request.nut_mm,request.shank_mm);
+        var axis=AssemblyBoltAxis(head,nut);
+        bool headRead=false;
+        var selected=selections.Select(selection=>{
+            var instance=AssemblyEntityInstance(selection.edge);
+            bool isHead=instance==request.head.instance && sw.IsSame(selection.edge,head.edge)==1;
+            Require(isHead || (instance==request.nut.instance && sw.IsSame(selection.edge,nut.edge)==1),
                 "Native bolt selection differs from the approved rims.");
-            nutRead|=isNut;
-            selected.Add(AssemblyDefinitionSelection(doc,edge,code,prefix+"/"+i,readback.record,approvedIds));
-        }
-        Require(nutRead,"The saved nut rim is unavailable through the native selection API.");
-        var axis=AssemblyBoltAxis(ReadBoltBearing(doc,request.head,request.head_mm,request.shank_mm),
-            ReadBoltBearing(doc,request.nut,request.nut_mm,request.shank_mm));
+            headRead|=isHead;
+            return AssemblyDefinitionSelection(doc,selection.edge,selection.code,prefix+"/"+selection.slot,readback.record,approvedIds);
+        }).ToArray();
         var nativeAxis=Numbers(item.GetDirection());
         Require(nativeAxis.Length==3 && nativeAxis.All(Finite) && nativeAxis.Zip(axis,Close).All(same=>same),
             "The saved bolt direction differs from the approved nut-to-head axis.");
-        Require(readback.bolt_name==null,"Only a single native bolt is supported.");
-        readback.bolt_name=item.Name;
+        Require(readback.bolt_names[requestIndex]==null && !readback.bolt_names.Contains(item.Name,StringComparer.Ordinal),
+            "Two native definitions identify the same approved bolt or connector name.");
+        readback.bolt_names[requestIndex]=item.Name;
         var parameters=new {kind="bolt",nut_instance=request.nut.instance,native_axis_nut_to_head=nativeAxis,
             head_diameter_mm=bolt.HeadDiameterValue,
             nut_diameter_mm=bolt.SameHeadAndNutDiameter ? bolt.HeadDiameterValue : bolt.NutDiameterValue,
             shank_diameter_mm=bolt.BoltShankDiameterValue,preload_N=bolt.PreLoadForceValue};
-        return new {name=item.Name,type=item.Type,state=item.State,selected=selected.ToArray(),parameters};
+        if (input.bolts.Length==1) return new {name=item.Name,type=item.Type,state=item.State,selected,parameters};
+        bool rigid=!bolt.AllowDistributedCoupling2 || bolt.ConnectionType==(int)swsConnectorConnectionType_e.swsConnectorConnectionType_Rigid;
+        return new {name=item.Name,type=item.Type,state=item.State,selected,parameters=new {
+            parameters.kind,parameters.nut_instance,parameters.native_axis_nut_to_head,parameters.head_diameter_mm,
+            parameters.nut_diameter_mm,parameters.shank_diameter_mm,parameters.preload_N,request_index=requestIndex,
+            head_instance=request.head.instance,approved_head_edge_id=request.head.id,approved_nut_edge_id=request.nut.id,
+            native_head_selection_read=headRead,rigid_coupling=rigid,young_pa=bolt.YoungModulus,poisson=bolt.PoissonsRatio}};
     }
 
     static object BoltImprint(IModelDoc2 doc, ICWMesh mesh, BoltBearing bearing, AssemblyBoltEnd approved,
@@ -171,9 +195,8 @@ public partial class StaticRunner {
             bearing.bearing_radius_m,max_angular_gap_rad=gap,node_ids=ring.Select(node=>node.id).ToArray()};
     }
 
-    static object ReadAssemblyBoltResults(IModelDoc2 doc, ICWStudy study, AssemblyStaticInputs input, string name,
-            Dictionary<int,double[]> positions, string digest) {
-        var request=input.creation.bolt;
+    static object ReadAssemblyBoltResults(IModelDoc2 doc, ICWStudy study, AssemblyStaticInputs input, AssemblyBoltInput request,
+            string name, Dictionary<int,double[]> positions, string digest) {
         var head=ReadBoltBearing(doc,request.head,request.head_mm,request.shank_mm);
         var nut=ReadBoltBearing(doc,request.nut,request.nut_mm,request.shank_mm);
         var axis=AssemblyBoltAxis(head,nut);
@@ -184,7 +207,7 @@ public partial class StaticRunner {
         int count=results.GetMaximumAvailableSteps(), code;
         Require(count==1,"Expected one published static connector result step.");
         var data=Numbers(results.GetConnectorForces2(1,name,(int)swsUnit_e.swsUnitSI,out code));
-        Check(code,"Read native bolt forces");
+        Check(code,"Read native bolt forces: "+name);
         Require(data.Length==16 && data.All(Finite),"Unexpected native bolt force and moment array.");
         var axial=data.Skip(4).Take(3).ToArray();
         var shear=data.Take(3).ToArray();
@@ -192,10 +215,10 @@ public partial class StaticRunner {
         double axialRoundoff=2e-7*Math.Max(1,data[7]),shearRoundoff=2e-7*Math.Max(1,data[3]);
         Require(signedAxial>0 && Math.Abs(signedAxial-data[7])<=axialRoundoff &&
             Math.Abs(Norm(shear)-data[3])<=shearRoundoff && Math.Abs(BoltDot(shear,axis))<=shearRoundoff,
-            "Reopened connector forces differ from the approved bolt axis and reported resultants.");
+            "Reopened connector forces differ from the approved bolt axis and reported resultants: "+name);
         bool preloadOnly=!input.creation.HasExternalLoad;
         Require(!preloadOnly || (Math.Abs(signedAxial-request.preload_N)<=input.force_tolerance && data[3]<=input.force_tolerance),
-            "Preload-only bolt force differs from the approved axial preload or exceeds the shear tolerance.");
+            "Preload-only bolt force differs from the approved axial preload or exceeds the shear tolerance: "+name);
         return new {name,step=1,native_step_count=count,code,unit_system="SI",frame="assembly_global",
             cwr_sha256=digest,case_kind=preloadOnly ? "preload_only" : "working_load",
             anchor_basis="native bearing imprints on resolved CAD seats",head=headImprint,nut=nutImprint,

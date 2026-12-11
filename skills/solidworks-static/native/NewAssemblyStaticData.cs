@@ -4,6 +4,8 @@ using System.Collections.Generic;
 using System.Linq;
 
 public partial class StaticRunner {
+    const int AssemblyBoltType = 36; // ICWBoltConnector in the native boundary manager.
+
     // Local static contact sets and global component interactions use different enums.
     const int LocalAssemblyNoPenetration = 0, LocalAssemblyBonded = 1, LocalAssemblyFree = 3, GlobalAssemblyFree = 1;
 
@@ -51,7 +53,7 @@ public partial class StaticRunner {
         public AssemblyRemoteWrench[] remote;
         public double[] gravity;
         public AssemblyNoPenetrationPair contact;
-        public AssemblyBoltInput bolt;
+        public AssemblyBoltInput[] bolts;
 
         public bool HasExternalLoad {
             get {
@@ -155,11 +157,10 @@ public partial class StaticRunner {
             Require(result.contact.source.instance!=result.contact.target.instance && result.contact.coefficient>=0 &&
                 result.contact.coefficient<=1,"No-penetration contact requires distinct instances and a coefficient from 0 to 1.");
         }
+        result.bolts=new AssemblyBoltInput[0];
         if (request.ContainsKey("bolts")) {
             var bolts=AssemblyEvidenceRows(request["bolts"],"bolts");
-            Require(bolts.Length==1,"Provide one bolt per preload study.");
-            var row=bolts[0];
-            Keys(row,"head nut head_diameter_mm nut_diameter_mm shank_diameter_mm preload_N");
+            Require(bolts.Length>=1 && bolts.Length<=2,"Provide one or two bolts per preload study.");
             Func<object,AssemblyBoltEnd> end=value=>{
                 var selected=ObjectAt(value,"bolt end");
                 Keys(selected,"component edge_id");
@@ -168,18 +169,25 @@ public partial class StaticRunner {
                 DecodeCadId(id);
                 return new AssemblyBoltEnd {instance=instance,id=id};
             };
-            result.bolt=new AssemblyBoltInput {
-                head=end(row["head"]),nut=end(row["nut"]),
-                head_mm=Number(row["head_diameter_mm"],"head diameter"),
-                nut_mm=Number(row["nut_diameter_mm"],"nut diameter"),
-                shank_mm=Number(row["shank_diameter_mm"],"shank diameter"),preload_N=Number(row["preload_N"],"preload")
-            };
-            Require(result.bolt.head.instance!=result.bolt.nut.instance && result.bolt.preload_N>0 &&
-                result.bolt.shank_mm>0 && result.bolt.head_mm>result.bolt.shank_mm && result.bolt.nut_mm>result.bolt.shank_mm,
-                "A bolt requires two distinct approved instances, positive preload and bearing diameters wider than the shank.");
+            result.bolts=bolts.Select(row=>{
+                Keys(row,"head nut head_diameter_mm nut_diameter_mm shank_diameter_mm preload_N");
+                var bolt=new AssemblyBoltInput {
+                    head=end(row["head"]),nut=end(row["nut"]),
+                    head_mm=Number(row["head_diameter_mm"],"head diameter"),
+                    nut_mm=Number(row["nut_diameter_mm"],"nut diameter"),
+                    shank_mm=Number(row["shank_diameter_mm"],"shank diameter"),preload_N=Number(row["preload_N"],"preload")
+                };
+                Require(bolt.head.instance!=bolt.nut.instance && bolt.preload_N>0 &&
+                    bolt.shank_mm>0 && bolt.head_mm>bolt.shank_mm && bolt.nut_mm>bolt.shank_mm,
+                    "A bolt requires two distinct approved instances, positive preload and bearing diameters wider than the shank.");
+                return bolt;
+            }).ToArray();
+            Require(result.bolts.SelectMany(bolt=>new[]{bolt.head,bolt.nut})
+                .Select(anchor=>Tuple.Create(anchor.instance,anchor.id)).Distinct().Count()==2*bolts.Length,
+                "Each bolt requires its own two approved hole rims.");
         }
         Require(result.fixed_faces.Length+result.elastic.Length+result.prescribed.Length>0,"Provide a supported external restraint.");
-        Require(result.HasExternalLoad || result.bolt!=null,"Provide an applied load, nonzero prescribed movement or bolt preload.");
+        Require(result.HasExternalLoad || result.bolts.Length>0,"Provide an applied load, nonzero prescribed movement or bolt preload.");
         foreach (var group in AssemblyEvidenceRows(input.face_groups,"face_groups"))
             Require(TextField(group,"selection_source")=="cad_face","New study result groups must use approved CAD faces.");
         return result;
@@ -253,19 +261,31 @@ public partial class StaticRunner {
             {"prescribed_displacement",input.prescribed.Length},{"elastic_support",input.elastic.Length},
             {"force",input.face_forces.Length},{"pressure",input.pressures.Length},
             {"body_gravity",input.gravity==null ? 0 : 1},{"remote_force",input.remote.Length},
-            {"bolt",input.bolt==null ? 0 : 1}};
+            {"bolt",input.bolts.Length}};
         var groups=entries.ToLookup(item=>TextField(item.parameters,"kind"),StringComparer.Ordinal);
         Require(groups.All(group=>expected.ContainsKey(group.Key)) &&
             expected.All(pair=>groups[pair.Key].Count()==pair.Value),"Unexpected boundary inventory in the new study.");
-        if (input.bolt!=null) {
-            var p=groups["bolt"].Single().parameters;
+        for (int i=0;i<input.bolts.Length;i++) {
+            var bolt=input.bolts[i];
+            var entry=input.bolts.Length==1 ? groups["bolt"].Single() : groups["bolt"].SingleOrDefault(item=>
+                Number(Field(item.parameters,"request_index"),"bolt request index")==i);
+            Require(entry!=null && Number(entry.row["type"],"bolt type")==AssemblyBoltType,
+                "A saved native bolt is missing at the approved request index.");
+            var p=entry.parameters;
             double head=Number(p["head_diameter_mm"],"head diameter"), nut=Number(p["nut_diameter_mm"],"nut diameter");
             // Some native versions return zero outside the connector editor. The CWR imprint must still match each diameter.
-            Require(TextField(p,"nut_instance")==input.bolt.nut.instance &&
-                (head==0 || Close(head,input.bolt.head_mm)) && (nut==0 || Close(nut,input.bolt.nut_mm)) &&
-                Close(Number(p["shank_diameter_mm"],"shank diameter"),input.bolt.shank_mm) &&
-                Close(Number(p["preload_N"],"axial preload"),input.bolt.preload_N),
-                "Saved single-bolt parameters differ from approval.");
+            Require(TextField(p,"nut_instance")==bolt.nut.instance &&
+                (head==0 || Close(head,bolt.head_mm)) && (nut==0 || Close(nut,bolt.nut_mm)) &&
+                Close(Number(p["shank_diameter_mm"],"shank diameter"),bolt.shank_mm) &&
+                Close(Number(p["preload_N"],"axial preload"),bolt.preload_N),
+                "Saved bolt parameters differ from approval.");
+            if (input.bolts.Length>1) {
+                Require(TextField(p,"head_instance")==bolt.head.instance &&
+                    TextField(p,"approved_head_edge_id")==bolt.head.id && TextField(p,"approved_nut_edge_id")==bolt.nut.id &&
+                    Close(Number(p["young_pa"],"bolt Young's modulus"),input.material.young_pa) &&
+                    Close(Number(p["poisson"],"bolt Poisson ratio"),input.material.poisson) &&
+                    Equals(Field(p,"rigid_coupling"),true),"Saved bolt anchor or coupling differs from approval.");
+            }
         }
         Action<string,int,AssemblyCreationFace[]> selection=(kind,idx,approved)=>{
             var entry=groups[kind].ElementAt(idx);

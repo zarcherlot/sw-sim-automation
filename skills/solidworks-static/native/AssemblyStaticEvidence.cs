@@ -260,6 +260,27 @@ public partial class StaticRunner {
         return result;
     }
 
+    static void CheckAssemblyBoltEvidence(Dictionary<string,object> bolt, AssemblyBoltInput approved,
+            Dictionary<string,object> boundary, string cwrHash, bool workingLoad, HashSet<double> imprintNodes) {
+        var parameters=ObjectAt(Field(boundary,"parameters"),"native bolt parameters");
+        Require(TextField(bolt,"name")==TextField(boundary,"name") && SameDigest(TextField(bolt,"cwr_sha256"),cwrHash) &&
+            Number(Field(bolt,"code"),"bolt force return code")==0 && Number(Field(bolt,"step"),"bolt step")==1 &&
+            Number(Field(bolt,"native_step_count"),"published static steps")==1 &&
+            TextField(bolt,"case_kind")== (workingLoad ? "working_load" : "preload_only") &&
+            AssemblyVectorsMatch(Field(bolt,"axis_nut_to_head"),
+                AssemblyVector(Field(parameters,"native_axis_nut_to_head"),"saved bolt axis"),"result bolt axis"),
+            "Native bolt force evidence differs from the solved case or named connector.");
+        foreach (var pair in new[]{new {name="head",end=approved.head,diameter=approved.head_mm},
+                                  new {name="nut",end=approved.nut,diameter=approved.nut_mm}}) {
+            var bearing=ObjectAt(Field(bolt,pair.name),pair.name);
+            var nodes=((IList)Field(bearing,"node_ids")).Cast<object>().Select(value=>Number(value,"bearing node ID")).ToArray();
+            Require(TextField(bearing,"instance")==pair.end.instance && TextField(bearing,"approved_edge_id")==pair.end.id &&
+                Close(Number(Field(bearing,"bearing_radius_m"),"bolt bearing radius"),pair.diameter/2000) &&
+                nodes.Length>=6 && nodes.All(id=>id>0 && id==Math.Truncate(id) && imprintNodes.Add(id)),
+                "Native bolt bearing evidence differs from approval or reuses an imprint node: "+pair.name);
+        }
+    }
+
     static VerifiedAssemblyStatic VerifyAssemblyStaticManifest(Dictionary<string,object> manifest, Bundle bundle,
                                                                 string approvedRequest) {
         Keys(manifest,"schema files");
@@ -305,23 +326,22 @@ public partial class StaticRunner {
                 Require(SameDigest(table.Value as string,bundle.files[phase+"/"+table.Key].sha256),
                     "Result table differs: "+phase+"/"+table.Key);
         CheckAssemblyBalance(reopened,input);
-        if (input.creation!=null && input.creation.bolt!=null) {
-            var bolt=record("reopened/bolt-result.json");
-            Require(SameJson(Field(reopened,"bolt"),bolt) &&
-                SameDigest(TextField(bolt,"cwr_sha256"),verified.cwr_hash) &&
-                Number(Field(bolt,"code"),"bolt force return code")==0 &&
-                Number(Field(bolt,"native_step_count"),"published static steps")==1 &&
-                TextField(bolt,"case_kind")== (input.creation.HasExternalLoad ? "working_load" : "preload_only"),
-                "Native bolt force evidence differs from the solved case.");
-            var approvedBolt=input.creation.bolt;
-            foreach (var pair in new[]{new {name="head",end=approvedBolt.head,diameter=approvedBolt.head_mm},
-                                      new {name="nut",end=approvedBolt.nut,diameter=approvedBolt.nut_mm}}) {
-                var bearing=ObjectAt(Field(bolt,pair.name),pair.name);
-                Require(TextField(bearing,"instance")==pair.end.instance &&
-                    TextField(bearing,"approved_edge_id")==pair.end.id &&
-                    Close(Number(Field(bearing,"bearing_radius_m"),"bolt bearing radius"),pair.diameter/2000) &&
-                    ((IList)Field(bearing,"node_ids")).Count>=6,
-                    "Native bolt bearing evidence differs from approval: "+pair.name);
+        if (input.creation!=null && input.creation.bolts.Length>0) {
+            bool multiple=input.creation.bolts.Length>1;
+            object stored=multiple ? Field(record("reopened/bolt-results.json"),"bolts") : record("reopened/bolt-result.json");
+            Require(SameJson(Field(reopened,multiple ? "bolts" : "bolt"),stored),"Native bolt result records differ.");
+            var bolts=multiple ? AssemblyEvidenceRows(stored,"bolt results") : new[]{ObjectAt(stored,"bolt result")};
+            Require(bolts.Length==input.creation.bolts.Length,"Saved bolt result count differs from approval.");
+            var definition=ObjectAt(Field(verified.work_definition,"definition"),"solved definition");
+            var nativeBolts=AssemblyEvidenceRows(Field(definition,"boundaries"),"solved boundaries")
+                .Where(row=>Number(Field(row,"type"),"boundary type")==AssemblyBoltType).ToArray();
+            var imprintNodes=new HashSet<double>();
+            for (int i=0;i<bolts.Length;i++) {
+                var boundary=multiple ? nativeBolts.Single(row=>Number(
+                    Field(ObjectAt(Field(row,"parameters"),"bolt parameters"),"request_index"),"bolt request index")==i)
+                    : nativeBolts.Single();
+                CheckAssemblyBoltEvidence(bolts[i],input.creation.bolts[i],boundary,verified.cwr_hash,
+                    input.creation.HasExternalLoad,imprintNodes);
             }
         }
         verified.reopened=reopened;

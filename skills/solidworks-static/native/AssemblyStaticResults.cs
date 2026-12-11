@@ -151,14 +151,21 @@ public partial class StaticRunner {
                 force_tolerance_N=input.force_tolerance,moment_tolerance_Nm=input.moment_tolerance}};
         var path=Path.Combine(directory,"result.json");
         var contactResult=ReadAssemblyContactResult(doc,study,directory,input);
-        if (contactResult==null && definition.bolt_name==null) Write(path,result);
+        if (contactResult==null && definition.bolt_names.Length==0) Write(path,result);
         else {
             var report=ObjectAt(Json.DeserializeObject(Json.Serialize(result)),"assembly result");
             if (contactResult!=null) report.Add("local_contact",contactResult);
-            if (definition.bolt_name!=null) {
-                var bolt=ReadAssemblyBoltResults(doc,study,input,definition.bolt_name,positions,digest);
-                Write(Path.Combine(directory,"bolt-result.json"),bolt);
-                report.Add("bolt",bolt);
+            if (definition.bolt_names.Length>0) {
+                Require(definition.bolt_names.All(name=>!string.IsNullOrWhiteSpace(name)),"A saved native bolt is missing.");
+                var bolts=definition.bolt_names.Select((name,index)=>
+                    ReadAssemblyBoltResults(doc,study,input,input.creation.bolts[index],name,positions,digest)).ToArray();
+                if (bolts.Length==1) {
+                    Write(Path.Combine(directory,"bolt-result.json"),bolts[0]);
+                    report.Add("bolt",bolts[0]);
+                } else {
+                    Write(Path.Combine(directory,"bolt-results.json"),new {bolts});
+                    report.Add("bolts",bolts);
+                }
             }
             Write(path,report);
         }

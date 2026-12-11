@@ -23,7 +23,7 @@ public partial class StaticRunner {
         public SolidNodalWrench applied = new SolidNodalWrench();
         public Dictionary<string,ModalInstance> instances;
         public Dictionary<string,string[]> pins = new Dictionary<string,string[]>(StringComparer.Ordinal);
-        public string bolt_name;
+        public string[] bolt_names;
     }
 
     static double[] AssemblyGlobalVector(double[] value, IComponent2 component, bool point) {
@@ -277,7 +277,8 @@ public partial class StaticRunner {
         var density=new Dictionary<string,double>(StringComparer.Ordinal);
         var materials=AssemblyMaterials(study,bodies,density);
         var record=new AssemblyDefinitionReadback();
-        var readback=new AssemblyStaticDefinition {record=record,instances=instances};
+        var readback=new AssemblyStaticDefinition {record=record,instances=instances,
+            bolt_names=new string[input.creation==null ? 0 : input.creation.bolts.Length]};
         var ids=approved==null ? null : ObjectAt(approved["selection_ids"],"source selection IDs");
         var contacts=AssemblyContactDefinition(doc,study,record,ids,localContact);
         var boundaries=AssemblyStaticBoundaries(study);
@@ -286,7 +287,7 @@ public partial class StaticRunner {
             int type=item.Type, state=item.State;
             if (state!=0) return (object)new {name,type,state};
             string prefix="boundary/"+index;
-            if (type==AssemblyBoltType && input.creation!=null && input.creation.bolt!=null)
+            if (type==AssemblyBoltType && readback.bolt_names.Length>0)
                 return ReadAssemblyBoltDefinition(doc,item,input.creation,readback,ids,prefix);
             bool supported=type==AssemblyFixtureType || type==AssemblyForceType || type==AssemblyGravityType || type==AssemblyPinType ||
                 input.creation!=null && (type==AssemblyPressureType || type==AssemblyElasticType || type==AssemblyRemoteType);
