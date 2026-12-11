@@ -29,6 +29,7 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-test*.txt
       - name: Install dependencies and check the offline toolchain
+        id: offline_toolchain
         run: |
           $compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
           if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) { throw "Missing .NET Framework compiler at $compiler" }
@@ -38,6 +39,8 @@ jobs:
       - name: Evaluation tests
         run: python -B -m unittest discover -s evaluation -p 'test_*.py'
       - name: SOLIDWORKS static tests
+        if: ${{ !cancelled() && steps.offline_toolchain.outcome == 'success' }}
         run: python -B -m unittest discover -s skills/solidworks-static/tests -p 'test_*.py'
       - name: Benchmark batch and workbook tests
+        if: ${{ !cancelled() && steps.offline_toolchain.outcome == 'success' }}
         run: python -B -m unittest discover -s skills/solidworks-sim-benchmark/scripts -p 'test_*.py'

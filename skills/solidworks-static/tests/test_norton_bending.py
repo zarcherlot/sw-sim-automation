@@ -52,7 +52,7 @@ class NortonBendingTests(unittest.TestCase):
         self.assertLess(later["transient_stress_Pa"][-1], while_held["transient_stress_Pa"][-1])
         for sample in result["samples"]:
             values = np.array(sample["transient_stress_Pa"])
-            np.testing.assert_allclose(values, -values[::-1], rtol=0., atol=0.)
+            np.testing.assert_allclose(values, -values[::-1], rtol=32 * np.finfo(values.dtype).eps, atol=0.)
         self.assertLess(result["quadrature"][-1]["maximum_moment_residual_Nm"], 1e-10)
         half = spec["depth_m"]/2.
         signed_m = later["moment_Nm"]

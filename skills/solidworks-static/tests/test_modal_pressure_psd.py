@@ -75,10 +75,15 @@ class PressurePSDTest(unittest.TestCase):
         c["retained_modes"] = 2
         c["damping"] = {"mass_per_s":.21,"stiffness_s":.001}
         grid, psd, report = reconstruct_sweep(c, random_pressure=True)
-        np.testing.assert_array_equal(psd[:,0], 0.)
-        self.assertEqual(report["band_statistics"]["u"]["RMS"], 0.)
         z = (.21/(6*math.pi)+.001*6*math.pi)/2
-        np.testing.assert_allclose(psd[:,1],16/((1-(grid/3)**2)**2+(2*z*grid/3)**2))
+        denominator = (1 - (grid / 3)**2)**2 + (2 * z * grid / 3)**2
+        # Cancellation is limited by roundoff in the modal transfer before it is squared.
+        roundoff = 32 * np.finfo(psd.dtype).eps
+        uncancelled_u_psd = 36 / denominator
+        np.testing.assert_allclose(psd[:, 0] / uncancelled_u_psd, 0., rtol=0., atol=roundoff**2)
+        uncancelled_u_rms = 1.5 * report["band_statistics"]["v"]["RMS"]
+        self.assertAlmostEqual(report["band_statistics"]["u"]["RMS"], 0., delta=roundoff * uncancelled_u_rms)
+        np.testing.assert_allclose(psd[:, 1], 16 / denominator)
         self.assertEqual(report["band_statistics"]["v"]["PSD_unit"], "(m/s)²/Hz")
 
     def test_band_edge_zero_input_and_undamped_pole(self):
