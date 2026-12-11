@@ -446,7 +446,7 @@ public partial class StaticRunner {
     static partial void RunAssemblyStaticAction(string action, string path, string directory, ref bool handled) {
         if (action!="rerun-assembly-static" && action!="reopen-assembly-static" &&
             action!="create-assembly-static" && action!="inspect-assembly-cad" && action!="read-mixed-assembly-static" &&
-            action!="rerun-mixed-assembly-static" && action!="read-edge-weld-static") return;
+            action!="rerun-mixed-assembly-static" && action!="read-edge-weld-static" && action!="create-edge-weld-static") return;
         handled=true;
         string stage="read approved request";
         try {
@@ -456,6 +456,7 @@ public partial class StaticRunner {
                 ReadMixedAssemblyStatic(path,directory);
             }
             else if (action=="rerun-mixed-assembly-static") RerunMixedAssemblyStatic(path,directory,ref stage);
+            else if (action=="create-edge-weld-static") CreateAssemblyEdgeWeld(path,directory,ref stage);
             else if (action=="read-edge-weld-static") {
                 stage="reopen saved weld faces, edges and force results";
                 ReadEdgeWeldStatic(path,directory);

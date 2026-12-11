@@ -11,7 +11,10 @@ public partial class StaticRunner {
         string archived=Path.Combine(directory,"request.json");
         File.Copy(requestPath,archived);
         var request=ReadObject(archived);
-        Keys(request,"model model_sha256 configuration component_sha256");
+        Keys(request,"model model_sha256 configuration component_sha256","include_weld_geometry");
+        bool weldGeometry=request.ContainsKey("include_weld_geometry") && Equals(request["include_weld_geometry"],true);
+        Require(!request.ContainsKey("include_weld_geometry") || request["include_weld_geometry"] is bool,
+            "include_weld_geometry must be a Boolean.");
         string model=TextField(request,"model");
         Require(Path.IsPathRooted(model) && AssemblyFileType(model,".sldasm"),"Expected absolute SLDASM source.");
         var input=new AssemblyStaticInputs {model=Path.GetFullPath(model),model_hash=TextField(request,"model_sha256"),
@@ -34,8 +37,13 @@ public partial class StaticRunner {
             var faces=components.Where(part=>AssemblyFileType(part.GetPathName(),".sldprt")).Select(part=>{
                 object info;
                 var bodies=part.GetBodies3((int)swBodyType_e.swSolidBody,out info) as Array;
-                var boundary=(bodies==null ? new IBody2[0] : bodies.Cast<IBody2>().ToArray()).SelectMany(Faces)
-                    .Select(face=>{
+                var sheets=weldGeometry ? part.GetBodies3((int)swBodyType_e.swSheetBody,out info) as Array : null;
+                var solidFaces=(bodies==null ? new IBody2[0] : bodies.Cast<IBody2>()).SelectMany(Faces)
+                    .Select(face=>new {face,body_type="solid"});
+                var sheetFaces=(sheets==null ? new IBody2[0] : sheets.Cast<IBody2>()).SelectMany(Faces)
+                    .Select(face=>new {face,body_type="sheet"});
+                var boundary=solidFaces.Concat(sheetFaces).Select(entry=>{
+                        var face=entry.face;
                         string faceId=AssemblyFaceId(doc,face);
                         Require(faceId!=null && AssemblyEntityInstance(face)==part.Name2,"Cannot bind an assembly CAD face.");
                         bool planar=face.IGetSurface().IsPlane();
@@ -43,9 +51,15 @@ public partial class StaticRunner {
                         var edges=planar ? face.GetEdges() as Array : null;
                         var circles=edges==null ? new object[0] : edges.Cast<IEdge>().Where(edge=>edge.IGetCurve().IsCircle())
                             .Select(edge=>AssemblyCircularEdge(doc,edge,part)).ToArray();
-                        return new {face_id=faceId,planar,area_m2=face.GetArea(),
+                        var report=new {face_id=faceId,planar,area_m2=face.GetArea(),
                             centroid_m=center==null ? null : AssemblyGlobalVector(center,part,true),
                             normal=planar ? AssemblyGlobalVector(Numbers(face.Normal),part,false) : null,circular_edges=circles};
+                        if (!weldGeometry) return (object)report;
+                        var geometry=ObjectAt(Json.DeserializeObject(Json.Serialize(report)),"assembly face geometry");
+                        geometry.Add("body_type",entry.body_type);
+                        geometry.Add("straight_edges",edges==null ? new object[0] : edges.Cast<IEdge>()
+                            .Where(edge=>edge.IGetCurve().IsLine()).Select(edge=>SavedWeldEdge(doc,edge)).ToArray());
+                        return geometry;
                     }).ToArray();
                 return new {component=part.Name2,faces=boundary};
             }).ToArray();

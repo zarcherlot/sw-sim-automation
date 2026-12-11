@@ -61,17 +61,23 @@ public partial class StaticRunner {
         Require(expected.Count==actual.Length,"The saved weld selection count differs for "+group+".");
         var unmatched=new List<object>(actual);
         foreach (var value in expected) {
-            var selection=ObjectAt(value,group);
-            Keys(selection,"instance "+idField);
-            string instance=TextField(selection,"instance");
-            int status;
-            var entity=doc.Extension.GetObjectByPersistReference3(DecodeCadId(TextField(selection,idField)),out status);
-            Require(status==0 && entity!=null && AssemblyEntityInstance(entity)==instance,
-                "The approved weld selection did not resolve to "+instance+" in "+group+" (status "+status+").");
+            var entity=ResolveApprovedWeldEntity(doc,value,group,idField);
+            string instance=AssemblyEntityInstance(entity);
             int index=unmatched.FindIndex(candidate=>AssemblyEntityInstance(candidate)==instance && sw.IsSame(entity,candidate)==1);
             Require(index>=0,"The saved weld selection differs on "+instance+" in "+group+".");
             unmatched.RemoveAt(index);
         }
+    }
+
+    static object ResolveApprovedWeldEntity(IModelDoc2 doc,object value,string group,string idField) {
+        var selection=ObjectAt(value,group);
+        Keys(selection,"instance "+idField);
+        string instance=TextField(selection,"instance");
+        int status;
+        var entity=doc.Extension.GetObjectByPersistReference3(DecodeCadId(TextField(selection,idField)),out status);
+        Require(status==0 && entity!=null && AssemblyEntityInstance(entity)==instance,
+            "The approved weld selection did not resolve to "+instance+" in "+group+" (status "+status+").");
+        return entity;
     }
 
     static void CheckApprovedWeldNames(IEnumerable<ICWLoadsAndRestraints> boundaries,

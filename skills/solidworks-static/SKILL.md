@@ -23,6 +23,7 @@ description: 在本机 SOLIDWORKS Simulation 中检查零件与装配体、建�
 | 螺栓轴向预紧 | 用 `inspect-assembly-cad` 绑定每根螺栓的两个环形承压面孔缘，再用 `create-assembly-static` 运行同几何的仅预紧和工作载荷工况。独立重开核对原生方向、两端压印、各栓受力、面面接触及外部平衡。[螺栓轴向预紧](references/new-assembly-static.md#螺栓轴向预紧) |
 | 保存的梁—实体或壳—实体静力研究 | 用 `rerun-mixed-assembly-static` 在副本上划网和求解。用 `read-mixed-assembly-static` 独立重开批准配置和 CWR，核对混合单元连接、梁设置、壳厚及偏置、界面输入、节点结果和反力矩。[混合静力](references/mixed-assembly-static.md) |
 | 保存的壳焊缝静力结果 | 用 `read-edge-weld-static` 重开批准零件或混合装配，核对两组面的所属实例和相交边。提交已绑定的 CWR 可读回带符号的焊缝力与弯矩。[焊缝取证](references/mixed-assembly-static.md#焊缝取证) |
+| 创建壳—实体双面角焊缝 | 用 `inspect-assembly-cad` 取得批准面和壳侧参考边，从无焊缝的混合静力研究用 `create-edge-weld-static` 创建、保存及独立重开。复算后核对带符号焊缝力与弯矩、支承平衡和压力比例。[创建焊缝](references/mixed-assembly-static.md#创建壳实体焊缝) |
 | 从单实体新建静力研究 | 固定选区和均匀重力用 `plan / solve`。优先从批准模型的 `inspect` 记录选择 CAD 面 ID，可选多个面和任意全局单位投影方向。坐标极值面选择器可沿用。固定与均布面总力用 `prepare-face-force / rerun`，按 CAD 面 ID 或受支持的修剪面几何绑定。[静力入口](references/runtime.md) · [有符号面力](references/face-force.md) |
 | 从单片等厚中面新建静力研究 | `shell-gravity` 支持批准的自由边集合和重力向量。旧端带方案用于横向自重。 `shell-bending` 用批准自由边或端带约束支承，在一条直自由边施加均布总力。等截面开放曲面因误缝合需要重建时，再检查拉伸轴与截线条件。[壳自重](references/shell-gravity.md) · [壳边载](references/shell-bending.md) |
 | 静力专项取证 | `read-solid-fields` 可读实体场、支承反力和符合条件的面力、环面弯矩或惯性释放工况。单个无摩擦接触对用 `read-contact-pair`。装配实体用 `read-assembly-static` 核对实例树和已存 CWR，研究选区可按保存条目和槽位绑定。按明确几何测区复核截面、圆柱坐标和带符号分量。[面力与截面](references/face-force.md) · [装配与圆柱位移](references/cylindrical-displacement.md) · [接触](references/solid-contact.md) · [自由体](references/free-body-static.md) |

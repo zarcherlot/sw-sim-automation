@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('inspect','solve','rerun','rerun-shell','prepare-face-force','read-solid-fields','read-contact-pair','export-solid-mesh','import-step','read-level','verify-nonlinear-block','probe-advanced','inventory-advanced','export-modal-mesh','modal-assembly','read-assembly-static','read-mixed-assembly-static','rerun-mixed-assembly-static','read-edge-weld-static','inspect-assembly-cad','create-assembly-static','rerun-assembly-static','reopen-assembly-static','shell-gravity','shell-bending','shell-ends','rebuild-prism','plan','check','seal','verify','export-shell-buckling-mesh','reopen-shell-buckling-mesh','read-thermal-shell','read-thermal','read-assembly-thermal-contact','read-drop-study','rerun-drop','read-plate-boundaries','evaluate')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('inspect','solve','rerun','rerun-shell','prepare-face-force','read-solid-fields','read-contact-pair','export-solid-mesh','import-step','read-level','verify-nonlinear-block','probe-advanced','inventory-advanced','export-modal-mesh','modal-assembly','read-assembly-static','read-mixed-assembly-static','rerun-mixed-assembly-static','read-edge-weld-static','create-edge-weld-static','inspect-assembly-cad','create-assembly-static','rerun-assembly-static','reopen-assembly-static','shell-gravity','shell-bending','shell-ends','rebuild-prism','plan','check','seal','verify','export-shell-buckling-mesh','reopen-shell-buckling-mesh','read-thermal-shell','read-thermal','read-assembly-thermal-contact','read-drop-study','rerun-drop','read-plate-boundaries','evaluate')][string]$Action,
     [Parameter(Mandatory)][string]$InputFile,
     [string]$OutputDirectory,
     [string]$OutputFile,
@@ -44,7 +44,7 @@ if ($Action -eq 'evaluate') {
     exit $LASTEXITCODE
 }
 $outputPath = '-'
-if ($Action -in 'inspect','solve','rerun','rerun-shell','prepare-face-force','read-solid-fields','read-contact-pair','export-solid-mesh','import-step','read-level','verify-nonlinear-block','probe-advanced','inventory-advanced','export-modal-mesh','modal-assembly','read-assembly-static','read-mixed-assembly-static','rerun-mixed-assembly-static','read-edge-weld-static','inspect-assembly-cad','create-assembly-static','rerun-assembly-static','reopen-assembly-static','shell-gravity','shell-bending','shell-ends','rebuild-prism','plan','export-shell-buckling-mesh','reopen-shell-buckling-mesh','read-thermal-shell','read-thermal','read-assembly-thermal-contact','read-drop-study','rerun-drop','read-plate-boundaries') {
+if ($Action -in 'inspect','solve','rerun','rerun-shell','prepare-face-force','read-solid-fields','read-contact-pair','export-solid-mesh','import-step','read-level','verify-nonlinear-block','probe-advanced','inventory-advanced','export-modal-mesh','modal-assembly','read-assembly-static','read-mixed-assembly-static','rerun-mixed-assembly-static','read-edge-weld-static','create-edge-weld-static','inspect-assembly-cad','create-assembly-static','rerun-assembly-static','reopen-assembly-static','shell-gravity','shell-bending','shell-ends','rebuild-prism','plan','export-shell-buckling-mesh','reopen-shell-buckling-mesh','read-thermal-shell','read-thermal','read-assembly-thermal-contact','read-drop-study','rerun-drop','read-plate-boundaries') {
     if (!$OutputDirectory) { throw "$Action requires -OutputDirectory" }
     $outputPath = FullPath $OutputDirectory
 } elseif ($Action -eq 'seal') {
@@ -52,7 +52,7 @@ if ($Action -in 'inspect','solve','rerun','rerun-shell','prepare-face-force','re
     $outputPath = FullPath $OutputFile
 }
 if ($outputPath -ne '-' -and (Test-Path -LiteralPath $outputPath)) { throw "Choose a new output path: $outputPath" }
-$online = $Action -in 'inspect','solve','rerun','rerun-shell','prepare-face-force','read-solid-fields','read-contact-pair','export-solid-mesh','import-step','read-level','verify-nonlinear-block','probe-advanced','inventory-advanced','export-modal-mesh','modal-assembly','read-assembly-static','read-mixed-assembly-static','rerun-mixed-assembly-static','read-edge-weld-static','inspect-assembly-cad','create-assembly-static','rerun-assembly-static','reopen-assembly-static','shell-gravity','shell-bending','shell-ends','rebuild-prism','export-shell-buckling-mesh','reopen-shell-buckling-mesh','read-thermal-shell','read-thermal','read-assembly-thermal-contact','read-drop-study','rerun-drop','read-plate-boundaries'
+$online = $Action -in 'inspect','solve','rerun','rerun-shell','prepare-face-force','read-solid-fields','read-contact-pair','export-solid-mesh','import-step','read-level','verify-nonlinear-block','probe-advanced','inventory-advanced','export-modal-mesh','modal-assembly','read-assembly-static','read-mixed-assembly-static','rerun-mixed-assembly-static','read-edge-weld-static','create-edge-weld-static','inspect-assembly-cad','create-assembly-static','rerun-assembly-static','reopen-assembly-static','shell-gravity','shell-bending','shell-ends','rebuild-prism','export-shell-buckling-mesh','reopen-shell-buckling-mesh','read-thermal-shell','read-thermal','read-assembly-thermal-contact','read-drop-study','rerun-drop','read-plate-boundaries'
 if ($Action -in 'verify','seal' -and !$InputsFile) { throw "$Action requires -InputsFile with the approved inputs" }
 if ($Action -eq 'verify' -and (!$RunDirectory -or !$ExpectedSha256)) { throw 'verify requires -RunDirectory and -ExpectedSha256' }
 if ($Action -eq 'plan' -and !$InspectionFile) { throw 'plan requires -InspectionFile' }
@@ -109,6 +109,8 @@ try {
         $sources += Join-Path $native 'NewAssemblyStaticLoads.cs'
         $sources += Join-Path $native 'MixedAssemblyStatic.cs'
         $sources += Join-Path $native 'SavedEdgeWeld.cs'
+        $sources += Join-Path $native 'NewAssemblyWeld.cs'
+        $sources += Join-Path $native 'WeldPropertyManager.cs'
         $sources += Join-Path $native 'AssemblyStaticDefinition.cs'
         $sources += Join-Path $native 'AssemblyStaticResults.cs'
         $sources += Join-Path $native 'FaceForce.cs'
@@ -144,6 +146,31 @@ try {
                 & $exe 'reopen-assembly-static' $reopenRequest $reopenDirectory $NativeWaitSeconds
             }
             if ($LASTEXITCODE -ne 0) { $solveOutput }
+        } elseif ($Action -eq 'create-edge-weld-static') {
+            $createdOutput = & $exe @nativeArgs
+            if ($LASTEXITCODE -eq 0) {
+                $created = $createdOutput | Select-Object -Last 1 | ConvertFrom-Json
+                if ((Get-FileHash -LiteralPath $created.reopen_request).Hash -ne $created.reopen_request_sha256 -or
+                    (Get-FileHash -LiteralPath $created.approved_solve).Hash -ne $created.approved_solve_sha256) {
+                    throw 'The saved weld handoff fingerprint differs.'
+                }
+                $reopenDirectory = Join-Path $outputPath 'definition-reopened'
+                & $exe 'read-edge-weld-static' $created.reopen_request $reopenDirectory $NativeWaitSeconds
+                if ($LASTEXITCODE -eq 0) {
+                    $readback = Join-Path $reopenDirectory 'edge-weld-static.json'
+                    $reopened = Get-Content -LiteralPath $readback -Raw -Encoding utf8 | ConvertFrom-Json
+                    if ($reopened.native_adapter_process_id -eq $created.native_adapter_process_id -or
+                        $reopened.native_solver_invoked -ne $false) {
+                        throw 'The created weld was not read independently.'
+                    }
+                    $created | Add-Member -NotePropertyName readback -NotePropertyValue $readback
+                    $created | Add-Member -NotePropertyName readback_sha256 -NotePropertyValue (Get-FileHash -LiteralPath $readback).Hash.ToLowerInvariant()
+                    $report = $created | ConvertTo-Json -Compress
+                    $report | Set-Content -LiteralPath (Join-Path $outputPath 'weld-creation-verification.json') -Encoding utf8NoBOM
+                    $report
+                }
+            }
+            if ($LASTEXITCODE -ne 0) { $createdOutput }
         } elseif ($mixedSolve -and !$SolveOnly) {
             $solveOutput = & $exe @nativeArgs
             if ($LASTEXITCODE -eq 0) {

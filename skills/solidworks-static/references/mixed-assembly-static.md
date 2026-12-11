@@ -51,6 +51,26 @@ pwsh -NoProfile -File $tool -Action read-edge-weld-static -InputFile $approved -
 
 `rerun-mixed-assembly-static` 接受相同的 `expected_welds`，在划网前对照来源与工作副本，并将工作副本的读回记录为 `welds-work.json`。随后用独立进程重开 CWR，`read-mixed-assembly-static` 的活动焊缝条目保留相同口径的字段。按焊边长度、全局支反力和焊缝局部轴的带符号力矩做独立对照。沿焊线的原生最小值、最大值与均值可用于比例核验。做自由体对照时以共同参考点核对合力及合力矩。
 
-在 SOLIDWORKS 2026 SP5.2 的双面角焊 T 形试件上，`AddEdgeWeldConnector` 对实际重合的选区返回 5。可在工作副本的 Simulation 连接树中打开原生边焊缝属性管理器，依次选择终止壳面及横跨焊线的完整实体面，确认自动生成的壳侧参考边后保存。实测原生列表中两个面使用标记 1 与 8，自动交边使用标记 16，类型为 `swSelREFEDGES`。用定义重开验证保存的结果，再提交新的原生求解。将实体面在焊线处分割后只选择一侧的试件曾在属性管理器中被拒绝。直接替换已有焊缝选区有原生退出记录。保留原生创建码、保存状态及独立重开结果。
+## 创建壳—实体焊缝
 
-在同一 20 mm 回归件上，原生 API 预选的 1、8、16 标记和实际面、参考边全部匹配，创建仍返回 5。工作站可按经验证的窗口布局自动回放属性管理器。回放从没有接头的研究开始，在提交前核对三个标记及各自的实例和持久选区，保存后用 `read-edge-weld-static` 独立核对。布局变化时先确认连接菜单、面组选框和保存按钮的位置。回放记录应与两个压力工况独立生成的 CWR 一起保存。[边焊缝属性管理器](https://help.solidworks.com/2026/English/SolidWorks/cworks/HIDD_EDGE_WELD_CONNECTOR.htm)
+`create-edge-weld-static` 从没有边焊缝的已批准混合静力装配研究创建一条双面角焊缝。面组 1 是一片平面壳，面组 2 是另一实例上横跨焊线的完整平面实体面，参考边为壳侧直边。沿用混合静力请求的模型、配置、研究、组件、实例和 `mesh_scale`。用 `inspect-assembly-cad` 加 `"include_weld_geometry": true` 取得壳面、实体面及直边的持久 ID 和全局端点。
+
+```json
+{
+  "weld": {
+    "weld_type": 0,
+    "face_1": [{"instance": "Fin-1", "face_id": "<批准壳面 ID>"}],
+    "face_2": [{"instance": "Base-1", "face_id": "<批准实体面 ID>"}],
+    "edges": [{"instance": "Fin-1", "edge_id": "<批准焊缝参考边 ID>"}]
+  }
+}
+```
+
+```powershell
+pwsh -NoProfile -File $tool -Action create-edge-weld-static -InputFile $approved -OutputDirectory $creation -NativeWaitSeconds 120
+pwsh -NoProfile -File $tool -Action rerun-mixed-assembly-static -InputFile "$creation/approved-solve.json" -OutputDirectory $run -NativeWaitSeconds 120
+```
+
+工具在互斥锁内复制批准装配并尝试原生创建。SOLIDWORKS 2026 SP5.2 对实测 T 形试件返回 5 时，执行器在交互式桌面识别 Simulation 连接树、边焊缝菜单及属性管理器控件。通过持久引用填入面组并检查标记 1、8 和 16。提交前确认原生参考边与批准边一致。20 mm 原试件和 16 mm 内收试件均使用该入口实测。20 mm 试件在 1022 × 726 与 1250 × 835 两种窗口布局均完成创建和独立重开。[边焊缝属性管理器](https://help.solidworks.com/2026/English/SolidWorks/cworks/HIDD_EDGE_WELD_CONNECTOR.htm)
+
+`weld-api.json` 保存原生创建码，`weld-creation.json` 保存实际选区、保存回执和窗口读回。`definition-reopened/edge-weld-static.json` 来自独立适配器进程，其摘要与求解输入摘要一起写入 `weld-creation-verification.json`。复算产生新 CWR 后，用求解交接请求再次执行 `read-edge-weld-static`。以实际受压面积、焊线端点和共同原点核对带符号剪力、弯矩、整体力与力矩。双倍压力控制要保留各自的原生网格、求解回执和 CWR，并核对同一统计口径的比例。
