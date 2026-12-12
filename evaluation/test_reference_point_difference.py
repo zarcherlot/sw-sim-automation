@@ -115,7 +115,8 @@ class ReferencePointDifference(unittest.TestCase):
                              source="Geometric contact measured on the archived solver clock")
             aligned = dict(solver_clock, time_s=.025, time_alignment=alignment)
             timed_modal = dict(analysis_type="ModalTimeHistory", time_s=.020, time_origin="load_onset")
-            frequency = dict(analysis_type="LinearDynamic", analysis_subtype="HarmonicResponse")
+            frequency = dict(analysis_type="LinearDynamic", analysis_subtype="HarmonicResponse",
+                             frequency_Hz=10., response_convention="complex")
             cases = (
                 ("camel-no-time", {"analysis_type": "ModalTimeHistory"}, {"analysis_type": "ModalTimeHistory"},
                  "load_case.time_s"),

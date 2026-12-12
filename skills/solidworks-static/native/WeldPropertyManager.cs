@@ -46,7 +46,7 @@ public partial class StaticRunner {
         [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
         [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr hwnd, int index);
         [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags);
-        [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr hwnd, ref Point point);
+        [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd,uint message,IntPtr wp,IntPtr lp);
         [DllImport("user32.dll")] static extern bool GetCursorPos(out Point point);
         [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
         [DllImport("user32.dll")] static extern void mouse_event(uint flags, uint dx, uint dy, uint data, IntPtr extra);
@@ -104,12 +104,12 @@ public partial class StaticRunner {
 
         static IntPtr WaitFor(Func<IntPtr> find,string description) {
             var timeout=Stopwatch.StartNew();
-            while (timeout.ElapsedMilliseconds<12000) {
+            while (timeout.ElapsedMilliseconds<30000) {
                 var found=find();
                 if (found!=IntPtr.Zero) return found;
                 Thread.Sleep(80);
             }
-            throw new InvalidOperationException("SOLIDWORKS did not show "+description+".");
+            throw new InvalidOperationException("SOLIDWORKS weld UI timed out after 30 s waiting for "+description+".");
         }
 
         static void Click(uint pid,int x,int y,bool right) {
@@ -148,8 +148,12 @@ public partial class StaticRunner {
                     "Cannot locate the Connections folder rectangle.");
                 var center=new Point {x=(BitConverter.ToInt32(bounds,0)+BitConverter.ToInt32(bounds,8))/2,
                     y=(BitConverter.ToInt32(bounds,4)+BitConverter.ToInt32(bounds,12))/2};
-                Require(ClientToScreen(tree,ref center),"Cannot translate the Connections folder rectangle.");
-                Click(pid,center.x,center.y,true);
+                // Post directly to the verified tree. Screen mouse events can land
+                // on a different monitor or another window while the menu opens.
+                var point=new IntPtr((center.y<<16)|(center.x&0xffff));
+                Require(Owner(tree)==pid && Owner(GetForegroundWindow())==pid &&
+                    PostMessage(tree,0x0204,new IntPtr(2),point) && PostMessage(tree,0x0205,IntPtr.Zero,point),
+                    "Cannot open the Connections folder menu in the active Simulation tree.");
             } finally {
                 if (memory!=IntPtr.Zero) VirtualFreeEx(process,memory,IntPtr.Zero,0x8000);
                 CloseHandle(process);
@@ -187,8 +191,15 @@ public partial class StaticRunner {
         }
 
         public static object Create(IModelDoc2 doc,object[] approved) {
-            var native=Process.GetProcessesByName("SLDWORKS").Single(p=>p.SessionId==Process.GetCurrentProcess().SessionId);
-            var window=native.MainWindowHandle;
+            var native=Process.GetProcessById(sw.GetProcessID());
+            Require(native.ProcessName.Equals("SLDWORKS",StringComparison.OrdinalIgnoreCase) &&
+                native.SessionId==Process.GetCurrentProcess().SessionId, "Unexpected native SOLIDWORKS session.");
+            string revision=sw.RevisionNumber();
+            Require(revision=="34.5.2" && sim.VersionNumber.ToString()=="891107",
+                "Unqualified weld UI build. Use the native API or qualify this SOLIDWORKS / Simulation version.");
+            Require(approved.Length==3 && approved[0] is IFace2 && approved[1] is IFace2 && approved[2] is IEdge,
+                "Invalid weld selection order.");
+            var window=WaitFor(()=>{native.Refresh();return native.MainWindowHandle;},"a visible interactive frame");
             uint pid=(uint)native.Id;
             IntPtr prior=GetForegroundWindow(), title=IntPtr.Zero;
             Point cursor;
@@ -209,12 +220,16 @@ public partial class StaticRunner {
                     return label.StartsWith("Edge Weld",StringComparison.OrdinalIgnoreCase) ||
                            label.StartsWith("边焊缝",StringComparison.Ordinal);
                 }),"the Edge Weld PropertyManager title");
-                // The double-sided fillet is the first item in this native weld type control.
+                string language=ControlText(title).StartsWith("边焊缝",StringComparison.Ordinal) ? "zh" : "en";
+                Require(IsWindowEnabled(style) && Send(style,0x0146,0,IntPtr.Zero).ToInt32()>0,
+                    "The qualified weld style control is unavailable.");
                 int choice=Send(style,0x0147,0,IntPtr.Zero).ToInt32();
                 if (choice!=0) {
                     Require(Send(style,0x014e,0,IntPtr.Zero)==IntPtr.Zero,"Cannot choose the double-sided fillet.");
                     Send(GetParent(style),0x0111,StyleComboId|(1<<16),style);
                 }
+                Require(Send(style,0x0147,0,IntPtr.Zero).ToInt32()==0 && sw.IActiveDoc2.GetPathName()==doc.GetPathName(),
+                    "Double-sided fillet or active document changed before selection.");
                 var selection=doc.ISelectionManager;
                 int[] marks={1,8,16};
                 for (int i=0;i<marks.Length;i++) {
@@ -232,7 +247,7 @@ public partial class StaticRunner {
                 Require(accept!=IntPtr.Zero && IsWindowEnabled(accept),"The Edge Weld PropertyManager cannot accept the approved weld.");
                 Send(accept,ButtonClick,0,IntPtr.Zero);
                 WaitFor(()=>Children(window,"ComboBox",StyleComboId).Length==0 ? window : IntPtr.Zero,"the saved weld tree");
-                return new {menu_command=command,tree_control=SimulationTreeId,weld_style_control=StyleComboId,
+                return new {revision,language,style_index=0,timeout_ms=30000,menu_command=command,tree_control=SimulationTreeId,weld_style_control=StyleComboId,
                     accept_control=AcceptId,selection_marks=marks,window_px=new[]{layout.left,layout.top,layout.right-layout.left,layout.bottom-layout.top}};
             } finally {
                 if (title!=IntPtr.Zero && IsWindowVisible(title)) {

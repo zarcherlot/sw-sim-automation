@@ -17,8 +17,8 @@ LENGTH_TO_MM = {"mm": 1.0, "m": 1000.0, "in": 25.4}
 FORCE_TO_N = {"N": 1.0, "kN": 1000.0, "lbf": 4.4482216152605}
 TET_NODES = {"C3D4": 4, "C3D10": 10}
 FRD_TET_TYPES = {"C3D4": "3", "C3D10": "6"}
-C3D10_FACES = ((0, 1, 2, 4, 5, 6), (0, 1, 3, 4, 8, 7),
-               (0, 2, 3, 6, 9, 7), (1, 2, 3, 5, 9, 8))
+C3D10_FACES = ((0, 2, 1, 6, 5, 4), (0, 1, 3, 4, 8, 7),
+               (0, 3, 2, 7, 9, 6), (1, 2, 3, 5, 9, 8))
 
 
 def require(condition, message):
@@ -425,23 +425,70 @@ def audit(deck, field, length_unit, force_unit):
 
 def c3d10_exterior_faces(deck):
     require(all(kind == "C3D10" for kind, _ in deck.elements.values()), "Traction audit requires a C3D10 mesh")
-    return c3d10_boundary_facets(connection for _, connection in deck.elements.values())
+    return c3d10_boundary_facets((connection for _, connection in deck.elements.values()), deck.nodes)
 
 
-def c3d10_boundary_facets(connectivity):
+TET_EDGES = ((0,1), (1,2), (2,0), (0,3), (1,3), (2,3))
+
+
+def check_jacobian(connection, points):
+    # Gradients of the quadratic shape functions at the four vertices. The Jacobian
+    # is affine in barycentric coordinates. Sample also the six edges and centroid.
+    xyz = [points[n] for n in connection]
+    corners = xyz[:4]
+    offsets = [[4*(m-(a+b)/2) for m,a,b in zip(mid, corners[i], corners[j])]
+               for mid,(i,j) in zip(xyz[4:], TET_EDGES)]
+    linear = [[x-y for x,y in zip(pt,corners[0])] for pt in corners[1:]]
+    scale = max(hypot(*row) for row in linear)
+    def determinant(a,b,c):
+        return (a[0]*(b[1]*c[2]-b[2]*c[1]) + a[1]*(b[2]*c[0]-b[0]*c[2])
+                + a[2]*(b[0]*c[1]-b[1]*c[0]))
+    minimum = scale**3*1e-12
+    require(determinant(*linear) > minimum, "Inverted or degenerate C3D10 corner Jacobian")
+    if max(map(lambda row: hypot(*row), offsets)) <= scale*1e-14:
+        return
+    samples = [(i,) for i in range(4)] + list(TET_EDGES) + [tuple(range(4))]
+    for sample in samples:
+        deriv = [[0.0]*3 for _ in range(4)]
+        for (i,j), offset in zip(TET_EDGES, offsets):
+            for a,b in ((i,j),(j,i)):
+                if a in sample:
+                    for k in range(3):
+                        deriv[b][k] += offset[k]/len(sample)
+        jac = [[row[k]+deriv[j+1][k]-deriv[0][k] for k in range(3)] for j,row in enumerate(linear)]
+        require(determinant(*jac) > minimum, "Nonpositive sampled C3D10 Jacobian")
+
+
+def c3d10_boundary_facets(connectivity, points=None):
     incident = defaultdict(list)
+    edges, owners, corners = {}, {}, set()
     for connection in connectivity:
+        require(len(connection) == len(set(connection)) == 10, "Invalid C3D10 connectivity")
+        corners.update(connection[:4])
+        for (i,j), mid in zip(TET_EDGES, connection[4:]):
+            edge = tuple(sorted((connection[i], connection[j])))
+            require(edges.setdefault(edge, mid) == mid and owners.setdefault(mid, edge) == edge,
+                    "Nonconforming C3D10 edge-to-midside mapping")
+        if points is not None:
+            check_jacobian(connection, points)
         for indices in C3D10_FACES:
             face = tuple(connection[index] for index in indices)
             incident[tuple(sorted(face[:3]))].append(face)
+    require(not corners.intersection(owners), "C3D10 midside node reused as corner")
     exterior = []
     for faces in incident.values():
         if len(faces) == 1:
             exterior.append(faces[0])
         else:
-            require(len(faces) == 2 and set(faces[0][3:]) == set(faces[1][3:]),
-                    "Non-manifold or nonconforming C3D10 face")
+            a,b,c = faces[0][:3]
+            require(len(faces) == 2 and faces[1][:3] in ((a,c,b), (c,b,a), (b,a,c)),
+                    "Non-manifold or equally oriented C3D10 face")
     return exterior
+
+
+def trim_signature(face):
+    a,b,c,ab,bc,ca = face
+    return tuple(sorted((min(i,j),max(i,j),m) for i,j,m in ((a,b,ab),(b,c,bc),(c,a,ca))))
 
 
 def face_facets(exterior, points, face, tolerance_mm):
@@ -477,6 +524,14 @@ def face_facets(exterior, points, face, tolerance_mm):
         v = tuple(x - y for x, y in zip(points[c], points[a], strict=True))
         return (u[1]*v[2] - u[2]*v[1], u[2]*v[0] - u[0]*v[2], u[0]*v[1] - u[1]*v[0])
 
+    # An approved CAD-to-mesh map can separate islands and inner loops on the
+    # same underlying surface. Do not infer membership from the load records.
+    expected = Counter(trim_signature(item) for item in face.get("trim_facets", ()))
+    subset = [item for item in facets if trim_signature(item) in expected]
+    if subset:
+        facets = subset
+    trim_ok = bool(expected) and Counter(map(trim_signature, facets)) == expected
+    normals_ok = True
     areas = []
     for a, b, c, ab, bc, ca in facets:
         corner = area_vector(a, b, c)
@@ -484,6 +539,7 @@ def face_facets(exterior, points, face, tolerance_mm):
                      area_vector(ca, bc, c), area_vector(ab, bc, ca))
         if planar:
             sign = fsum(x * n for x, n in zip(corner, unit, strict=True))
+            normals_ok &= sign > 0
             projected = [fsum(x * n for x, n in zip(triangle, unit, strict=True)) for triangle in triangles]
             oriented = all(area * sign > 0 for area in projected)
             area = abs(fsum(projected)) / 2
@@ -502,6 +558,11 @@ def face_facets(exterior, points, face, tolerance_mm):
                "corner_nodes": len(corners), "midside_nodes": len(mids), "mesh_area_mm2": mesh_area,
                "cad_area_mm2": cad_area, "area_relative_difference": (mesh_area - cad_area) / cad_area,
                "max_geometric_distance_mm": max(distances[node] for node in corners | mids)}
+    budget = face.get("area_relative_tolerance")
+    area_ok = (type(budget) in (int, float) and isfinite(budget) and 0 <= budget < 1
+               and abs(summary["area_relative_difference"]) <= budget)
+    summary.update(trim_matched=trim_ok, area_matched=area_ok, normal_matched=bool(normals_ok),
+                   geometry_matched=bool(trim_ok and area_ok and normals_ok), area_relative_tolerance=budget)
     return facets, areas, corners, mids, summary
 
 
@@ -510,14 +571,15 @@ def support_evidence(deck, regions):
     fixed = set(deck.fixed_dofs)
     fixed_missing, fixed_extra = expected - fixed, fixed - expected
     fixed_partial = sum(dofs != {1, 2, 3} for dofs in deck.fixed_dofs.values())
-    return {"matched": not (fixed_missing or fixed_extra or fixed_partial),
+    return {"matched": not (fixed_missing or fixed_extra or fixed_partial)
+            and all(r[4]["geometry_matched"] for r in regions),
             "regions": [region[4] for region in regions],
             "expected_nodes": len(expected), "restrained_nodes": len(fixed),
             "missing_nodes": len(fixed_missing), "extra_nodes": len(fixed_extra),
             "partial_dof_nodes": fixed_partial}
 
 
-def traction_evidence(points, region, nodal_loads, nodal_relative_tolerance):
+def traction_evidence(points, region, nodal_loads, nodal_relative_tolerance, face):
     facets, areas, corners, mids, summary = region
     # Accumulate one third of each four-subtriangle area at each edge node.
     weights = defaultdict(float)
@@ -537,7 +599,18 @@ def traction_evidence(points, region, nodal_loads, nodal_relative_tolerance):
                                   for dof, value in enumerate(total, 1))))
     relative_l1 = fsum(deviations) / scale if scale else None
     matched = not (load_missing or load_extra) and relative_l1 is not None and relative_l1 <= nodal_relative_tolerance
-    return {"matched": matched, "recorded_cload_nodes": len(recorded),
+    def paired(vector, field, tol):
+        target, limit = face.get(field), face.get(tol)
+        return (isinstance(target, (tuple,list)) and len(target) == 3 and
+                all(type(x) in (int,float) and isfinite(x) for x in target) and
+                type(limit) in (int,float) and isfinite(limit) and 0 <= limit and
+                dist(vector, target) <= limit)
+
+    force_ok = paired(total, "force_N", "force_tolerance_N")
+    moment_ok = paired([x/1000 for x in moment], "moment_about_model_origin_Nm", "moment_tolerance_Nm")
+    physical = matched and summary["geometry_matched"] and force_ok and moment_ok and not recorded - (corners | mids)
+    return {"matched": physical, "weights_matched": matched, "force_matched": force_ok,
+            "moment_matched": moment_ok, "recorded_cload_nodes": len(recorded),
             "recorded_corner_nodes": len(corners & recorded), "active_corner_nodes": len(corners & active),
             "active_nodes": len(active), "active_midside_nodes": len(mids & active),
             "missing_active_midside_nodes": len(load_missing), "extra_active_nodes": len(load_extra),
@@ -561,11 +634,12 @@ def audit_c3d10_planar_traction(deck, fixed_faces, loaded_face, length_unit, for
     support = support_evidence(deck, fixed_regions)
     region = face_facets(exterior, points, loaded_face, geometry_tolerance_mm)
     nodal_loads = {key: value * force for key, value in deck.loads.items()}
-    load = traction_evidence(points, region, nodal_loads, nodal_relative_tolerance)
+    load = traction_evidence(points, region, nodal_loads, nodal_relative_tolerance, loaded_face)
     require(hypot(*load["force_N"]) > 0, "Planar traction audit requires a nonzero resultant")
+    counts = Counter(f for r in [*fixed_regions, region] for f in r[0])
     return {
         "method": "exterior_c3d10_planar_four_subtriangle_midside_weights",
-        "matched": support["matched"] and load["matched"],
+        "matched": support["matched"] and load["matched"] and max(counts.values()) == 1,
         "geometry_tolerance_mm": geometry_tolerance_mm,
         "nodal_relative_tolerance": nodal_relative_tolerance,
         "supports": support,
@@ -593,8 +667,8 @@ def audit_c3d10_grouped_traction(deck, fixed_faces, loaded_faces, length_unit, f
               for name, entries in deck.load_groups.items()}
     loads = []
     selected_groups = []
-    for region in loaded_regions:
-        candidates = {name: traction_evidence(points, region, entries, nodal_relative_tolerance)
+    for region, face in zip(loaded_regions, loaded_faces, strict=True):
+        candidates = {name: traction_evidence(points, region, entries, nodal_relative_tolerance, face)
                       for name, entries in groups.items()}
         matches = [name for name, evidence in candidates.items()
                    if evidence["matched"] and not evidence["recorded_nodes_outside_region"]]
@@ -709,8 +783,9 @@ def main():
                 deck, field, args.sample_point_mm, args.sample_tolerance_mm, args.length_unit,
             )
         if args.face_table is not None:
-            faces = {face["face_index"]: face for face in json.loads(
-                args.face_table.read_text(encoding="utf-8-sig"))["faces"]}
+            rows = json.loads(args.face_table.read_text(encoding="utf-8-sig"))["faces"]
+            faces = {face["face_index"]: face for face in rows}
+            require(len(rows) == len(faces), "Duplicate CAD face ID")
             geometry_tolerance = 0.003 if args.face_tolerance_mm is None else args.face_tolerance_mm
             if grouped:
                 result["grouped_traction_pairing"] = audit_c3d10_grouped_traction(

@@ -25,6 +25,24 @@ public partial class StaticRunner {
         Require(a is Array, "Simulation returned no numerical array.");
         return ((Array)a).Cast<object>().Select(Convert.ToDouble).ToArray();
     }
+    static IModelDoc2 ActivateByPath(IModelDoc2 doc,string path,bool needSimulation) {
+        int code=0;
+        Func<IModelDoc2,bool> matches=item=>item!=null && !string.IsNullOrEmpty(item.GetPathName()) &&
+            string.Equals(Path.GetFullPath(item.GetPathName()),Path.GetFullPath(path),StringComparison.OrdinalIgnoreCase);
+        Require(matches(doc),"The opened document differs from the approved path.");
+        sw.ActivateDoc3(doc.GetTitle(),false,0,ref code);
+        if (!matches(sw.IActiveDoc2)) sw.ActivateDoc3(Path.GetFileName(path),false,0,ref code);
+        var wait=System.Diagnostics.Stopwatch.StartNew();
+        while (wait.ElapsedMilliseconds<15000) {
+            var current=sw.IActiveDoc2;
+            if (matches(current) && (!needSimulation || sim.ActiveDoc!=null)) return current;
+            if (current!=null && !matches(current)) break;
+            Thread.Sleep(100);
+        }
+        throw new InvalidOperationException("Cannot activate the approved native document or its Simulation study. Code "+
+            code+", actual "+(sw.IActiveDoc2==null ? "none" : sw.IActiveDoc2.GetPathName()));
+    }
+
     static IModelDoc2 OpenCadPart(string path, bool readOnly, out bool owned) {
         path = Path.GetFullPath(path);
         int errors=0, warnings=0;
@@ -37,12 +55,7 @@ public partial class StaticRunner {
         Require(!string.IsNullOrEmpty(openedPath) &&
             string.Equals(Path.GetFullPath(openedPath),path,StringComparison.OrdinalIgnoreCase),"Opened part path mismatch.");
         try {
-            var active=(IModelDoc2)sw.ActivateDoc3(doc.GetTitle(),false,0,ref errors);
-            string activePath=active==null ? null : active.GetPathName();
-            Require(!string.IsNullOrEmpty(activePath) &&
-                string.Equals(Path.GetFullPath(activePath),path,StringComparison.OrdinalIgnoreCase),
-                "Active part path mismatch.");
-            return active;
+            return ActivateByPath(doc,path,false);
         } catch {
             if (owned) sw.CloseDoc(doc.GetTitle());
             throw;
@@ -52,8 +65,7 @@ public partial class StaticRunner {
         Require(sim!=null, "SOLIDWORKS Simulation add-in unavailable.");
         var doc=OpenCadPart(path,readOnly,out owned);
         try {
-            Require(sim.ActiveDoc!=null, "Simulation document unavailable.");
-            return doc;
+            return sim.ActiveDoc!=null ? doc : ActivateByPath(doc,path,true);
         } catch {
             if (owned) sw.CloseDoc(doc.GetTitle());
             throw;

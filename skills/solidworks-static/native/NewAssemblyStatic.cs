@@ -25,6 +25,7 @@ public partial class StaticRunner {
         CheckModalFiles(input.model,input.model_hash,input.files);
         WithAssemblyPackage(input.model,input,true,(doc,warning)=>{
             Require(doc.ConfigurationManager.ActiveConfiguration.Name==input.configuration,"Assembly configuration differs.");
+            if (weldGeometry) RequireWeldBodies(doc,true);
             var components=ActiveAssemblyComponents(doc);
             var instances=ModalAssemblyInstances(doc,input.files,null,components);
             input.instances=ObjectAt(Json.DeserializeObject(Json.Serialize(instances)),"component instances");
@@ -68,6 +69,27 @@ public partial class StaticRunner {
                 stored_references=references,studies,faces,frame="assembly_global",open_warning=warning});
         });
         CheckModalFiles(input.model,input.model_hash,input.files);
+    }
+
+    // Some saved planar surface features load without a cached sheet. Only refresh
+    // empty, resolved components in memory. Require current mesh and original CWR for results.
+    static void RequireWeldBodies(IModelDoc2 doc, bool allowRefresh) {
+        foreach (var part in ActiveAssemblyComponents(doc).Where(c=>AssemblyFileType(c.GetPathName(),".sldprt"))) {
+            Func<bool> populated=()=>{
+                object info;
+                var solid=part.GetBodies3((int)swBodyType_e.swSolidBody,out info) as Array;
+                var sheet=part.GetBodies3((int)swBodyType_e.swSheetBody,out info) as Array;
+                return (solid!=null && solid.Length>0) || (sheet!=null && sheet.Length>0);
+            };
+            if (populated()) continue;
+            var source=part.GetModelDoc2() as IModelDoc2;
+            Require(allowRefresh && source!=null && SameModalPath(part.GetPathName(),source.GetPathName())
+                && source.ConfigurationManager.ActiveConfiguration.Name==part.ReferencedConfiguration,
+                "Cannot refresh empty weld component in the approved configuration: "+part.Name2);
+            Require(source.ForceRebuild3(false) && doc.ForceRebuild3(false) && populated(),
+                "No usable geometry after in-memory weld component rebuild: "+part.Name2);
+            Console.Error.WriteLine("Refreshed missing body cache in memory for "+part.Name2);
+        }
     }
 
     static IFace2 ResolveNewAssemblyFace(IModelDoc2 doc, AssemblyCreationFace approved) {

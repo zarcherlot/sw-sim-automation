@@ -36,6 +36,8 @@ public partial class StaticRunner {
             Check(code,"Read mixed study shell");
             var faces=Enumerable.Range(0,shell.EntityCount)
                 .Select(j=>ModalAssemblySelection(doc,shell.GetEntityAt(j),0)).ToArray();
+            Require(shell.State!=0 || (Finite(shell.ShellThickness) && shell.ShellThickness>0),
+                "Active shell has no positive approved thickness: "+shell.Name);
             shells.Add(new {shell.Name,shell.State,shell.Formulation,shell.ShellThickness,shell.ShellUnit,
                 shell.ShellOffsetOption,shell.ShellOffsetValue,faces,material=ModalMaterial(shell.GetShellMaterial())});
         }
@@ -49,6 +51,19 @@ public partial class StaticRunner {
         var input=new AssemblyStaticInputs {model=Path.GetFullPath(model),model_hash=TextField(request,"model_sha256"),
             study=TextField(request,"study"),configuration=TextField(request,"configuration"),files=ModalComponentFiles(request),
             instances=ObjectAt(request["component_instances"],"component instances")};
+        if (request.ContainsKey("weld") || request.ContainsKey("expected_welds")) {
+            input.weldParts=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+            IEnumerable<Dictionary<string,object>> welds=request.ContainsKey("weld") ?
+                new[]{ObjectAt(request["weld"],"weld")} : ApprovedWelds(request).Values.ToArray();
+            foreach (var weld in welds) foreach (var item in ApprovedWeldArray(Field(weld,"face_1"),"face_1")) {
+                var instance=TextField(ObjectAt(item,"shell face"),"instance");
+                Require(input.instances.ContainsKey(instance),"Unknown shell instance: "+instance);
+                var entry=ObjectAt(input.instances[instance],"shell instance");
+                var file=AssemblyRelativeFile(TextField(entry,"file"));
+                Require(input.files.ContainsKey(file) && AssemblyFileType(file,".sldprt"),"Unapproved shell part.");
+                input.weldParts[file]=TextField(entry,"configuration");
+            }
+        }
         Require(input.CwrFile.IndexOfAny(Path.GetInvalidFileNameChars())<0,"The mixed study must form a valid CWR name.");
         Require(input.files.Keys.Concat(new[]{input.ModelFile}).Select(Path.GetFileName)
             .Distinct(StringComparer.OrdinalIgnoreCase).Count()==input.files.Count+1,"Approved documents must have distinct file names.");
@@ -99,6 +114,7 @@ public partial class StaticRunner {
         var references=CheckStoredAssemblyReferences(Path.GetDirectoryName(input.model),graph,true);
         Require(SameDigest(Hash(cwr),cwrDigest),"Approved mixed study CWR fingerprint differs.");
         WithAssemblyPackage(input.model,input,true,(doc,warning)=>{
+            if (expectedWelds!=null) RequireWeldBodies(doc,true);
             var instances=ModalAssemblyInstances(doc,input.files,input.instances);
             var study=SelectMixedAssemblyStudy(doc,input);
             string currentCwr=BoundStudyCwr(study.StaticStudyOptions.ResultFolder,input.model,input.study,cwr);
@@ -179,6 +195,7 @@ public partial class StaticRunner {
 
         stage="read the approved mixed study and component instances";
         WithAssemblyPackage(input.model,input,true,(doc,warning)=>{
+            if (expectedWelds!=null) RequireWeldBodies(doc,!request.ContainsKey("cwr"));
             var study=SelectMixedAssemblyStudy(doc,input);
             ModalAssemblyInstances(doc,input.files,input.instances);
             if (request.ContainsKey("cwr")) {
@@ -209,12 +226,16 @@ public partial class StaticRunner {
             stage="reopen the mixed work copy and bind approved weld selections";
             WithAssemblyPackage(model,input,true,(doc,warning)=>{
                 ModalAssemblyInstances(doc,components,input.instances);
+                RequireWeldBodies(doc,true);
                 var study=SelectMixedAssemblyStudy(doc,input);
                 var welds=ReadActiveEdgeWelds(doc,study,false,expectedWelds);
                 Write(Path.Combine(directory,"welds-work.json"),new {warning,welds});
             });
         }
-        SolveAssemblyPackage(input,model,cwr,directory,components,doc=>SelectMixedAssemblyStudy(doc,input),digest=>{
+        SolveAssemblyPackage(input,model,cwr,directory,components,doc=>{
+            if (expectedWelds!=null) RequireWeldBodies(doc,true);
+            return SelectMixedAssemblyStudy(doc,input);
+        },digest=>{
             string modelHash=Hash(model);
             CheckModalFiles(model,modelHash,components);
             CheckModalFiles(input.model,input.model_hash,input.files);

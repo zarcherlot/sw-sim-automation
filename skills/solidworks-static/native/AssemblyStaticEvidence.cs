@@ -47,6 +47,7 @@ public partial class StaticRunner {
         public Dictionary<string,string> files;
         public Dictionary<string,object> instances;
         public object face_groups;
+        public Dictionary<string,string> weldParts { get; set; }
         public double scale, force_tolerance, moment_tolerance;
         public NewAssemblyStaticInputs creation;
 

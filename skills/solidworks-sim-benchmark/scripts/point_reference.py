@@ -44,8 +44,7 @@ def compatible_units(quantity, unit, reference_unit):
     if not specified_text(quantity) or not specified_text(unit) or not specified_text(reference_unit):
         return False
     units = UNITS.get(quantity)
-    # A new quantity can pair in the declared unit without registering a conversion.
-    return unit == reference_unit if units is None else unit in units and reference_unit in units
+    return units is not None and unit in units and reference_unit in units
 
 
 def unit_value(value, quantity, unit, *, from_si=False, interval=False):
@@ -99,21 +98,73 @@ def analysis_label(value):
     return re.sub(r"[\s_-]+", "", value).lower() if specified_text(value) else ""
 
 
+ANALYSES = {
+    "static": ("linear_static", "线性静力", "静力学", "静力", "静态"),
+    "nonlinear_static": ("非线性静力", "非线性静态"),
+    "buckling": ("linear_buckling", "屈曲", "线性屈曲"),
+    "modal": ("frequency", "linear_modal", "模态", "频率", "自由模态"),
+    "steady_thermal": ("steady", "steady_state_thermal", "稳态热", "稳态传热"),
+    "transient_thermal": ("瞬态热", "瞬态传热"),
+    "transient": ("time_history", "瞬态", "瞬态动力学", "时程"),
+    "modal_history": ("modal_time_history", "模态时程"),
+    "drop": ("drop_test", "跌落", "跌落测试"),
+    "impact": ("冲击", "碰撞"),
+    "creep": ("蠕变",),
+    "harmonic": ("harmonic_response", "frequency_response", "谐波响应", "谐响应", "频响"),
+    "random": ("random_vibration", "random_response", "psd", "随机振动", "随机响应"),
+    "dynamic": ("linear_dynamic", "线性动力学", "线性动态"),
+    "step_response": ("阶跃响应",),
+    "curve_response": ("曲线响应",),
+}
+ALIASES = {analysis_label(label): kind for kind, labels in ANALYSES.items() for label in (kind, *labels)}
+TIMED = {"transient", "transient_thermal", "modal_history", "impact", "drop", "creep",
+         "step_response", "curve_response"}
+
+
+def analysis_kind(value):
+    return ALIASES.get(analysis_label(value).removesuffix("分析").removesuffix("analysis"))
+
+
+def analysis_mode(case):
+    kind = analysis_kind(case.get("analysis_type"))
+    if "analysis_subtype" not in case:
+        return kind if kind != "dynamic" else None
+    subtype = analysis_kind(case["analysis_subtype"])
+    if kind == "dynamic" and subtype in TIMED | {"harmonic", "random"}:
+        return subtype
+    return subtype if subtype == kind else None
+
+
 def uses_physical_time(load_case):
-    names = load_case.get("analysis_type"), load_case.get("analysis_subtype")
-    labels = tuple(map(analysis_label, names))
-    if any(term in label for label in labels for term in (
-            "transient", "impact", "drop", "timehistory", "historytime", "timeresponse", "timedomain")):
-        return True
-    if any(term in label for label in labels for term in (
-            "harmonic", "frequency", "random", "psd", "spectral", "spectrum", "sinusoidal")):
-        return False
-    if any(term in label for label in labels for term in (
-            "dynamic", "stepresponse", "responsestep", "curveresponse", "responsecurve", "creep")):
-        return True
-    words = set(re.findall(r"[a-z]+", " ".join(name.lower() for name in names if specified_text(name))))
-    return (("time" in words and bool(words & {"history", "response", "domain"}))
-            or ("response" in words and bool(words & {"step", "curve"})))
+    return analysis_mode(load_case) in TIMED
+
+
+def valid_material(value):
+    if isinstance(value, list):
+        return bool(value) and all(valid_material(item) for item in value)
+    if isinstance(value, dict):
+        return bool(value) and any(valid_material(item) or finite(item) for item in value.values())
+    return physical_origin(value) and value not in {"未知", "未指定", "无"}
+
+
+def check_analysis(case, issue):
+    mode = analysis_mode(case)
+    if not mode:
+        issue("load_case.analysis_type", "unknown_or_inconsistent_analysis")
+    if not valid_material(case.get("material")):
+        issue("load_case.material", "missing_or_invalid_material")
+    if mode == "harmonic":
+        frequency = case.get("frequency_Hz")
+        if not finite(frequency) or frequency <= 0:
+            issue("load_case.frequency_Hz", "missing_or_invalid_frequency")
+        if case.get("response_convention") not in ("complex", "amplitude_phase_deg", "amplitude_phase_rad"):
+            issue("load_case.response_convention", "missing_or_invalid_convention")
+    if mode == "random":
+        band = case.get("frequency_band_Hz")
+        if not (isinstance(band, list) and len(band) == 2 and all(map(finite, band)) and 0 <= band[0] < band[1]):
+            issue("load_case.frequency_band_Hz", "missing_or_invalid_band")
+        if case.get("spectrum") not in ("one_sided_PSD", "two_sided_PSD"):
+            issue("load_case.spectrum", "missing_or_invalid_spectrum")
 
 
 def same_time(actual, reference):
@@ -124,7 +175,7 @@ def same_time(actual, reference):
 def physical_origin(value):
     label = analysis_label(value)
     return (bool(label) and value == value.strip()
-            and label not in {"unknown", "unspecified", "none", "na", "n/a", "notapplicable"})
+            and label not in {"未知", "未指定", "无", "unknown", "unspecified", "none", "na", "n/a", "notapplicable"})
 
 
 def clock_point(load_case):
@@ -188,9 +239,8 @@ def pair_field(actual, reference, field, issue, *, timed=False):
             issue(field, "invalid_step", actual, reference)
         elif actual != reference and not timed:
             issue(field, "scope_mismatch", actual, reference)
-    elif timed and field in {"load_case.analysis_type", "load_case.analysis_subtype"}:
-        label = analysis_label(actual)
-        if not label or label != analysis_label(reference):
+    elif field in {"load_case.analysis_type", "load_case.analysis_subtype"}:
+        if not analysis_kind(actual) or analysis_kind(actual) != analysis_kind(reference):
             issue(field, "scope_mismatch", actual, reference)
     elif field == "load_case.time_s":
         if not all(finite(v) for v in (actual, reference)):
@@ -229,6 +279,9 @@ def point_comparison(observation, reference):
         fields = actual.keys() | expected.keys() | set(required)
         if group == "metric":
             fields.discard("unit")
+        if group == "load_case":
+            check_analysis(actual, issue)
+            check_analysis(expected, issue)
         timed = group == "load_case" and (uses_physical_time(actual) or uses_physical_time(expected))
         if timed:
             fields.difference_update({"time_s", "time_origin", "time_alignment"})
@@ -243,6 +296,9 @@ def point_comparison(observation, reference):
     if not isinstance(reference_metric, dict):
         reference_metric = {}
     actual_unit, reference_unit = actual_metric.get("unit"), reference_metric.get("unit")
+    for side, label, unit in ((observation, "observation", actual_unit), (reference, "reference", reference_unit)):
+        if "unit" in side and side["unit"] != unit:
+            issue(label + ".unit", "conflicting_unit", side["unit"], unit)
     quantity = actual_metric.get("quantity")
     if not compatible_units(quantity,actual_unit,reference_unit):
         issue("metric.unit", "incompatible_or_missing_unit", actual_unit, reference_unit)

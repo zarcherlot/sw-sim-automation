@@ -196,7 +196,10 @@ public partial class StaticRunner {
         object report=null;
         WithAssemblyPackage(input.model,input,true,(doc,warning)=>{
             var instances=ModalAssemblyInstances(doc,input.files,input.instances);
+            RequireWeldBodies(doc,true);
             var study=SelectMixedAssemblyStudy(doc,input);
+            if (fields) Require(study.Results!=null && study.Mesh.MeshState==(int)swsMeshState_e.swsMeshStateExistsAndCurrent,
+                "The saved weld results do not belong to a current mesh.");
             string active=fields ? BoundStudyCwr(study.StaticStudyOptions.ResultFolder,input.model,input.study,cwr) : null;
             if (fields) VerifyStudyCwr(active,cwr,cwrHash);
             var welds=ReadActiveEdgeWelds(doc,study,fields,expected);

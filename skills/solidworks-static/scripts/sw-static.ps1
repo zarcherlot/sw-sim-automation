@@ -12,6 +12,7 @@ param(
     [string]$ContractSha256,
     [string]$InputsSha256,
     [string]$EvaluatorFile,
+    [string]$EvaluatorSha256,
     [string]$RemoteLoadEvidenceFile,
     [string]$RemoteLoadEvidenceSha256,
     [ValidateRange(0,2147483)][int]$NativeWaitSeconds = 0,
@@ -36,7 +37,26 @@ if ($Action -eq 'evaluate') {
     if (!$ExpectedSha256 -or !$ContractFile -or !$ContractSha256 -or !$InputsFile -or !$InputsSha256 -or !$OutputFile) {
         throw 'evaluate requires -ExpectedSha256, -ContractFile, -ContractSha256, -InputsFile, -InputsSha256 and -OutputFile'
     }
-    if (!$EvaluatorFile) { $EvaluatorFile = Join-Path $PSScriptRoot '../../../evaluation/grade.py' }
+    $registrationPath = Join-Path $PSScriptRoot 'evaluator.json'
+    if (!$EvaluatorFile -and (Test-Path -LiteralPath $registrationPath)) {
+        $registered = Get-Content -Raw -LiteralPath $registrationPath | ConvertFrom-Json
+        $EvaluatorFile = $registered.path
+        if (!$EvaluatorSha256) { $EvaluatorSha256 = $registered.sha256 }
+        foreach ($dependency in $registered.dependencies) {
+            if ((Get-FileHash -LiteralPath $dependency.path -Algorithm SHA256).Hash -ne $dependency.sha256) {
+                throw "Evaluator dependency SHA-256 mismatch: $($dependency.path)"
+            }
+        }
+    } elseif (!$EvaluatorFile) {
+        $EvaluatorFile = Join-Path $PSScriptRoot '../../../evaluation/grade.py'
+        if (!(Test-Path -LiteralPath (Join-Path $PSScriptRoot '../../../.github/workflows/offline-regression.yml'))) {
+            throw 'Installed evaluation requires a registered evaluator or -EvaluatorFile and -EvaluatorSha256.'
+        }
+        if (!$EvaluatorSha256) { $EvaluatorSha256 = (Get-FileHash -LiteralPath $EvaluatorFile).Hash }
+    }
+    if (!$EvaluatorSha256 -or (Get-FileHash -LiteralPath $EvaluatorFile -Algorithm SHA256).Hash -ne $EvaluatorSha256) {
+        throw 'Evaluator SHA-256 mismatch. Register the approved evaluator before evaluation.'
+    }
     if (!(Test-Path -LiteralPath $EvaluatorFile -PathType Leaf)) { throw 'Set -EvaluatorFile to evaluation/grade.py in the repository checkout.' }
     & python -B (FullPath $EvaluatorFile) evaluate --evaluation-set $inputPath --evaluation-set-sha256 $ExpectedSha256 `
         --contract (FullPath $ContractFile) --contract-sha256 $ContractSha256 --runs (FullPath $InputsFile) `
@@ -75,8 +95,16 @@ $build = Join-Path ([IO.Path]::GetTempPath()) ('.sw-runtime-' + [guid]::NewGuid(
 $exe = Join-Path $build 'sw-static.exe'
 $references = @('/reference:System.Web.Extensions.dll')
 $sources = @((Join-Path $native 'StudyData.cs'),(Join-Path $native 'ShellBendingData.cs'),(Join-Path $native 'EvidenceBundle.cs'),(Join-Path $native 'AssemblyStaticEvidence.cs'),(Join-Path $native 'NewAssemblyStaticData.cs'))
+$sessionLock = $null
+$acquired = $false
 try {
     if ($online) {
+        # Keep the workflow reservation between the solve and the separate reopen process.
+        # Each process still takes the native adapter lock for compatibility with older callers.
+        $sessionLock = [Threading.Mutex]::new($false, 'Local\SwStaticWorkflow')
+        try { $acquired = $sessionLock.WaitOne($NativeWaitSeconds * 1000) }
+        catch [Threading.AbandonedMutexException] { $acquired = $true }
+        if (!$acquired) { throw 'Another SOLIDWORKS workflow is active. Wait for its independent readback.' }
         $registration = 'Registry::HKEY_CLASSES_ROOT\SldWorks.Application\CLSID'
         if (!(Test-Path -LiteralPath $registration)) { throw 'SOLIDWORKS desktop COM registration is required.' }
         $clsid = (Get-ItemProperty -LiteralPath $registration).'(default)'
@@ -202,6 +230,8 @@ try {
     } else { & $exe $Action $inputPath $outputPath $runPath $inspectionPath $listPath $ExpectedSha256 $remoteEvidencePath $remoteEvidenceDigest }
     $code = $LASTEXITCODE
 } finally {
+    if ($acquired) { $sessionLock.ReleaseMutex() }
+    if ($sessionLock) { $sessionLock.Dispose() }
     try {
         foreach ($file in [IO.Directory]::EnumerateFiles($build)) { [IO.File]::Delete($file) }
         [IO.Directory]::Delete($build)

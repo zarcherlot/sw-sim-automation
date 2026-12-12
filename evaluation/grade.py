@@ -62,7 +62,13 @@ def read_json(path, expected=None):
         require(math.isfinite(value), f"{path}: JSON number outside the finite range")
         return value
 
-    return json.loads(raw.decode("utf-8-sig"), parse_float=json_float, parse_constant=json_float)
+    def unique(pairs):
+        fields = dict(pairs)
+        require(len(fields) == len(pairs), f"{path}: repeated JSON key")
+        return fields
+
+    return json.loads(raw.decode("utf-8-sig"), parse_float=json_float, parse_constant=json_float,
+                      object_pairs_hook=unique)
 
 
 def number(value, field):
@@ -874,7 +880,7 @@ def compare_verified_metrics(args):
     require(reference_path != verification and not reference_path.is_relative_to(sealed.parent) and
             not args.output.resolve().is_relative_to(sealed.parent), "Reference and comparison must stay outside the sealed attempt")
     ref = read_json(reference_path,args.reference_sha256)
-    require(ref["schema_version"]==1 and ref["task_id"]==task_id,
+    require(type(ref["schema_version"]) is int and ref["schema_version"]==1 and ref["task_id"]==task_id,
             "The reference package names another case")
     actual, expected = proof["observations"], ref["metrics"]
     require(isinstance(actual,dict) and isinstance(expected,dict) and expected and actual.keys()==expected.keys(),

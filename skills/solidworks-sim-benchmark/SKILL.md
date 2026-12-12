@@ -37,3 +37,5 @@ description: 组织 SOLIDWORKS Simulation 工具版本和求解流程的开发�
 ## 恢复批次
 
 恢复时运行 `next`，按已有 session 和回合 ID 继续等待或收取交付。盲算派发缺正式 ID 时先按待建立标识或唯一标题找回。评测派发缺回合 ID 时在同一件的 session 中按 `review_key` 找回。确知评测回合已结束且需补做，或确认第一次发送失败后，再用 `retry-review` 登记重试。同件重做盲算时保留原尝试，由主 session 用新尝试编号新建仿真 session。下一件始终由主 session 新建。
+
+落账前按[受信输入与旧格式迁移](references/scoring.md)登记独立参考包并复算。

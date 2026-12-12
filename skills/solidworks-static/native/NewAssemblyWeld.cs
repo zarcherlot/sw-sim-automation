@@ -55,6 +55,7 @@ public partial class StaticRunner {
         stage="bind approved weld-free CAD and study";
         WithAssemblyPackage(input.model,input,true,(doc,warning)=>{
             ModalAssemblyInstances(doc,input.files,input.instances);
+            RequireWeldBodies(doc,true);
             var study=SelectMixedAssemblyStudy(doc,input);
             BindNewEdgeWeld(doc,study,weld);
             Write(Path.Combine(directory,"weld-source.json"),new {study.Name,study.ConfigurationName,
@@ -66,6 +67,7 @@ public partial class StaticRunner {
         var expected=new Dictionary<string,object>(weld);
         WithAssemblyPackage(model,input,false,(doc,warning)=>{
             ModalAssemblyInstances(doc,components,input.instances);
+            RequireWeldBodies(doc,true);
             var study=SelectMixedAssemblyStudy(doc,input);
             var selections=BindNewEdgeWeld(doc,study,weld);
             study.StaticStudyOptions.ResultFolder=directory;

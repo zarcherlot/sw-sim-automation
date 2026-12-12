@@ -49,15 +49,47 @@ public partial class StaticRunner {
         int kind = (int)code;
         Require(Path.IsPathRooted(source) && string.Equals(Path.GetExtension(source),".sldprt",StringComparison.OrdinalIgnoreCase)
             && SameDigest(Hash(source),digest),"Expected the approved absolute SLDPRT and its SHA-256.");
-        var copy=Path.Combine(directory,"advance_"+Guid.NewGuid().ToString("N").Substring(0,8)+".sldprt");
+        var work=Path.Combine(directory,"probe-input");
+        Directory.CreateDirectory(work);
+        var copy=Path.Combine(work,Path.GetFileName(source));
+        Require(sw.GetOpenDocumentByName(Path.GetFileName(source))==null,
+            "Close documents with the probe file name before running the private copy.");
         File.Copy(source,copy);
         Require(SameDigest(Hash(copy),digest),"Source model changed while copying.");
         File.SetAttributes(copy,FileAttributes.Normal);
         bool owned;
-        var doc=OpenPart(copy,false,out owned);
+        var doc=OpenCadPart(copy,false,out owned);
         try {
             Require(owned,"Expected a newly opened advanced study work part.");
+            var part=(IPartDoc)doc;
+            Func<int,int> count=kindCode=>{
+                var bodies=part.GetBodies2(kindCode,false) as Array;
+                return bodies==null ? 0 : bodies.Length;
+            };
+            int solids=count(0), sheets=count(1);
+            bool refresh=solids+sheets==0;
+            if (refresh) {
+                if (configuration!=null && doc.ConfigurationManager.ActiveConfiguration.Name!=configuration)
+                    Require(doc.ShowConfiguration2(configuration) && doc.ConfigurationManager.ActiveConfiguration.Name==configuration,
+                        "Cannot activate the requested configuration.");
+                doc.EditRebuild3();
+                if (count(0)+count(1)==0) Require(doc.ForceRebuild3(false),"Failed to rebuild the private probe part.");
+            }
+            Write(Path.Combine(directory,"bodies.json"),new {solids,sheets,refresh,after_solids=count(0),after_sheets=count(1)});
+            Require(count(0)+count(1)>0,"No solid or sheet body in the private probe part.");
+            ActivateByPath(doc,copy,true);
             var study = SelectStudyByIdentity(doc,kind,name,configuration);
+            if (count(1)>0) {
+                var shellData=Enumerable.Range(0,study.ShellManager.ShellCount).Select(i=>{
+                    int status;
+                    var shell=study.ShellManager.GetShellAt(i,out status);
+                    Check(status,"Read native shell");
+                    return new {shell.Name,shell.State,shell.ShellThickness,shell.ShellUnit,shell.EntityCount};
+                }).ToArray();
+                Write(Path.Combine(directory,"shells.json"),new {shellData});
+                Require(shellData.All(x=>x.State!=0 || (x.ShellThickness>0 && Finite(x.ShellThickness))),
+                    "The reopened probe study has an active shell with missing thickness.");
+            }
             object settings;
             string resultFolder;
             if(kind==frequency) {
@@ -76,7 +108,9 @@ public partial class StaticRunner {
             Write(Path.Combine(directory,"definition.json"),new {study=study.Name,study.ConfigurationName,study.AnalysisType,study.MeshType,settings});
             var mesh=RemeshArchivedShell(study,request,1.0,directory);
             Write(Path.Combine(directory,"mesh.json"),mesh);
+            Write(Path.Combine(directory,"mesh-status.json"),new {mesh.code,label=((swsStudyMeshError_e)mesh.code).ToString()});
             Check(mesh.code,"Probe native remesh");
+            Require(mesh.nodes>0 && mesh.elements>0 && !mesh.failed,"Probe mesh is empty or failed.");
             var initial=Directory.GetFiles(directory,"*.cwr").Select(x=>new {path=Path.GetFileName(x),sha256=Hash(x)}).ToArray();
             int solver=study.RunAnalysis();
             ArchiveSolverLogs(directory);

@@ -9,9 +9,9 @@ import numpy as np
 from scipy.integrate import quad
 from scipy.special import erfc
 
-# Share the repository's rotated Tri6 strip fixture and the same import path as its evaluation suite.
-sys.path.insert(0, str(Path(__file__).resolve().parents[3]/"evaluation"))
-from test_transient_shell_dirichlet import L, W, strip, xyz
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rotated_shell_fixture import L, W, strip, xyz
 from audit_temperature_curve import audit
 from oscillating_slab import solve as oscillating_slab
 from steady_shell_thermal import load_mesh, select_boundary, stiffness

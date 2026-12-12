@@ -55,3 +55,5 @@ description: 在本机 SOLIDWORKS Simulation 中检查零件与装配体、建�
 | `create-assembly-static / rerun-assembly-static` 装配研究 | 对 `assembly-static-manifest.json` 使用 `verify`，用 `reopen-assembly-static` 独立重开原工作副本和 CWR。[装配验封](references/saved-assembly-static.md#取值与验封) |
 
 对已有独立验封的其他指标，可在配套仓库用 `evaluation/grade.py compare-metrics` 对照独立参考包。多工况按冻结合同和各案批准证据运行 `evaluate`，逐项保留有效性、达标状态与后续所需证据。无可配对的完整工况或容差时记录描述性差及不可判定原因。[独立参考配对](references/gates.md#独立参考配对)
+
+工程机械姿态、臂架、孔壁、杆件稳定性与地基的适用边界见[工程机械载荷与独立复核](references/construction-machinery.md)。

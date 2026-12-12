@@ -109,10 +109,7 @@ public partial class StaticRunner {
         Require(doc!=null,"Unable to open the saved assembly: "+error);
         try {
             Require(error==0 && SameModalPath(path,doc.GetPathName()),"SOLIDWORKS did not open the requested assembly.");
-            var active=sw.ActivateDoc3(doc.GetTitle(),false,0,ref error) as IModelDoc2;
-            Require(active!=null && SameModalPath(path,active.GetPathName()) && sim.ActiveDoc!=null,
-                "The requested Simulation assembly is not active.");
-            return active;
+            return ActivateByPath(doc,path,true);
         } catch {
             if (SameModalPath(path,doc.GetPathName())) sw.CloseDoc(doc.GetTitle());
             throw;

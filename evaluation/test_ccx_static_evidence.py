@@ -123,7 +123,40 @@ DISP = (" -4  DISP\n -5  D1\n -5  D2\n -5  D3\n"
         + vectors({10: (0, 0, 0), 20: (0.01, -0.02, -0.02), 30: (0, 0, 0), 40: (0, 0, 0)}))
 
 
+# Approved quadratic facets and signed resultants are separate from the deck under test.
+FIXED_PLANE.update(trim_facets=[[1,3,4,7,10,8]], area_relative_tolerance=.001)
+LOADED_PLANE.update(trim_facets=[[1,2,3,5,6,7]], area_relative_tolerance=.001, force_N=[-9,0,0],
+                    moment_about_model_origin_Nm=[0,0,.0054], force_tolerance_N=1e-8, moment_tolerance_Nm=1e-9)
+END_PLANE.update(trim_facets=[[1,2,4,5,9,8]], area_relative_tolerance=.001)
+for arc, ids, fy in [(POSITIVE_ARC,[1,2,3,5,6,7],-3), (NEGATIVE_ARC,[1,3,4,7,10,8],6)]:
+    arc.update(trim_facets=[ids], area_relative_tolerance=.03, force_N=[0,fy,0], force_tolerance_N=1e-8,
+               moment_about_model_origin_Nm=[-fy/3000,0,fy*(1+2**.5)/3000], moment_tolerance_Nm=1e-9)
+
+
 class CalculixEvidenceTest(unittest.TestCase):
+    def test_shared_quadratic_edges_have_unique_nodes_and_winding(self):
+        from ccx_static_evidence import c3d10_boundary_facets
+        one = tuple(range(1,11))
+        valid = (1,3,2,11,7,6,5,12,13,14)
+        self.assertEqual(len(c3d10_boundary_facets([one,valid])), 6)
+        for other in [(1,3,2,11,6,7,5,12,13,14), (1,2,3,11,5,6,7,12,13,14),
+                      (1,3,2,11,15,6,5,12,13,14), (1,3,2,11,7,6,5,12,13,5)]:
+            with self.assertRaises(ValueError):
+                c3d10_boundary_facets([one,other])
+
+    def test_trim_area_direction_and_resultant(self):
+        self.inp.write_text(QUADRATIC_DECK, encoding="ascii")
+        deck = read_deck(self.inp)
+        for wrong in [dict(area_mm2=.22),dict(force_N=[9,0,0]),dict(trim_facets=[[1,3,4,7,10,8]]),
+                      dict(trim_facets=[]),dict(moment_about_model_origin_Nm=[0,0,0]),
+                      dict(outward_normal=[0,0,1])]:
+            with self.subTest(wrong=wrong):
+                report = audit_c3d10_planar_traction(deck,[FIXED_PLANE],LOADED_PLANE | wrong,"mm","N")
+                self.assertFalse(report["matched"])
+        self.inp.write_text(QUADRATIC_DECK.replace("4,0,0,2", "4,0,0,-2"), encoding="ascii")
+        with self.assertRaisesRegex(ValueError, "Jacobian"):
+            audit_c3d10_planar_traction(read_deck(self.inp),[FIXED_PLANE],LOADED_PLANE,"mm","N")
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

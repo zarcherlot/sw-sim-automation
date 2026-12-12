@@ -5,8 +5,9 @@ import unittest
 
 import numpy as np
 
-sys.path.insert(0,str(Path(__file__).resolve().parents[3]/"evaluation"))
-from test_transient_shell_dirichlet import csv_data, strip
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rotated_shell_fixture import csv_data, strip
 from steady_shell_thermal import load_mesh, select_boundary, stiffness
 from thermal_conductivity import IntegratedThermalProperty
 from transient_shell_dirichlet import shell_capacity, solve

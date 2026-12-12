@@ -223,7 +223,10 @@ def ledger_experiment(batch, ledger_path, case):
             require(is_digest(case.get("comparison_sha256")), "Missing recorded comparison SHA-256")
             path, score = pinned_json(root, case["comparison"], case["comparison_sha256"])
             event["source"] = path.as_uri()
-            checked, verified_metrics = validate_score(root, case, verification, proof, score)
+            archived = "reference_package" not in case and "observations" not in proof
+            if archived:
+                notes.append("历史登记值，仅复核表内算术，未通过独立原值及参考包重算。")
+            checked, verified_metrics = validate_score(root, case, verification, proof, score, archive=archived)
             require(case.get("score", checked) == checked, "Comparison conclusion differs from the ledger")
             metrics = verified_metrics
             verdict = event["verdict"] = VERDICTS[checked]
@@ -289,7 +292,7 @@ def ledger_experiment(batch, ledger_path, case):
             descriptors = case["frozen_checks"]["outputs"]
             if not comparison_metrics(independent) and len(descriptors) == 1 and "open_source_value" in independent:
                 independent = independent | {"metric": descriptors[0]["key"], "value": independent["open_source_value"]}
-            checked, independent_metrics = validate_comparison(independent, status_key="open_source_numerical_status")
+            checked, independent_metrics = validate_comparison(independent, status_key="open_source_numerical_status", archive=True)
             for key, metric in independent_metrics:
                 row = metric_result(key, metric, {}, "开源复算", VERDICTS[checked])
                 output.append(event | row | {"source": path.as_uri(), "note": blocked or row["note"]})
@@ -333,9 +336,9 @@ def historical_experiment(source, data, path, *, root=None):
                 verification, proof = pinned_json(base, path.parent / record["independent_verification"], digest)
                 case = dict(task_id=source["task_id"], verification_sha256=digest)
                 checked, metrics = validate_score(base, case, verification, proof,
-                                                  record | {"independent_verification": verification})
+                                                  record | {"independent_verification": verification}, archive=True)
             else:
-                checked, metrics = validate_comparison(record)
+                checked, metrics = validate_comparison(record, archive=True)
         except (KeyError, OSError, TypeError, ValueError):
             checked, note = "indeterminate", "历史评分证据不足。"
             metrics = insufficient_metrics(record)

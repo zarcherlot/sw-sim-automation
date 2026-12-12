@@ -50,6 +50,8 @@ def axial_preload(lengths, axial_rigidity, force):
 
 
 def bending_matrices(lengths, EI, tension):
+    stiffness = np.broadcast_to(np.asarray(EI, float), lengths.shape)
+    require(np.all(np.isfinite(stiffness)) and stiffness.min()>0, "Invalid bending stiffness")
     size = 2 * (len(lengths) + 1)
     elastic = np.zeros((size, size))
     geometric = np.zeros_like(elastic)
@@ -58,7 +60,7 @@ def bending_matrices(lengths, EI, tension):
     transform = np.diag([1.0, 1.0 / slope_length, 1.0, 1.0 / slope_length])
     for i, h in enumerate(lengths):
         h2 = h * h
-        bending = EI / h**3 * np.array([
+        bending = stiffness[i] / h**3 * np.array([
             [12, 6*h, -12, 6*h],
             [6*h, 4*h2, -6*h, 2*h2],
             [-12, -6*h, 12, -6*h],
@@ -90,7 +92,7 @@ def energy_factor(lengths, EI, tension, mode):
     h = lengths[:, None]
     slope = mode[:-1, 1, None] + (2*a2[:, None]*s + 3*a3[:, None]*s**2) / h
     curvature = (2*a2[:, None] + 6*a3[:, None]*s) / h**2
-    elastic = EI * (lengths @ (curvature**2 @ GAUSS_WEIGHTS))
+    elastic = (EI * lengths) @ (curvature**2 @ GAUSS_WEIGHTS)
     geometric = (-tension * lengths) @ (slope**2 @ GAUSS_WEIGHTS)
     require(elastic > 0 and geometric > 0, "First mode has nonpositive bending or slope energy")
     return float(elastic/geometric)

@@ -11,7 +11,7 @@ from pathlib import Path
 import sys
 from tempfile import NamedTemporaryFile
 
-from comparison_evidence import is_digest, require, validate_comparison
+from comparison_evidence import unique_fields, is_digest, require, validate_comparison
 
 
 def timestamp():
@@ -26,7 +26,7 @@ def read_record(path, expected=None):
     contents = path.read_bytes()
     digest = hash_bytes(contents).hexdigest()
     require(expected is None or digest == expected.lower(), f"SHA-256 mismatch: {path}")
-    value = json.loads(contents.decode("utf-8-sig"))
+    value = json.loads(contents.decode("utf-8-sig"), object_pairs_hook=unique_fields)
     require(isinstance(value, dict), f"Expected a JSON object in {path}")
     return value, digest
 
@@ -452,7 +452,7 @@ def retry_review(args, ledger, case, root):
     case["stage"] = "verified"
 
 
-def validate_score(root, case, verification, proof, score):
+def validate_score(root, case, verification, proof, score, *, archive=False):
     require(score["task_id"] == proof["task_id"] == case["task_id"]
             and proof["native_reopen_verified"] is True and proof["inputs_verified"] is True
             and is_digest(case["verification_sha256"]) and is_digest(score.get("independent_verification_sha256"))
@@ -486,7 +486,18 @@ def validate_score(root, case, verification, proof, score):
             digest = record["case_result_sha256"]
             require(is_digest(digest) and digest.lower() == seal_hash.lower(),
                     "Comparison or ledger names a different sealed case result")
-    return validate_comparison(score, proof)
+    pin = case.get("reference_package")
+    package = None
+    if pin is not None:
+        require(isinstance(pin, dict) and is_digest(pin.get("sha256")) and
+                is_digest(score.get("reference_sha256")) and
+                score["reference_sha256"].lower() == pin["sha256"].lower(),
+                "Reference digest differs from coordinator pin")
+        path, package = pinned_json(root, pin["path"], pin["sha256"])
+        require(path != verification and not path.is_relative_to(sealed.parent)
+                and type(package.get("schema_version")) is int and package["schema_version"] == 1
+                and package.get("task_id") == case["task_id"], "Invalid or misplaced reference package")
+    return validate_comparison(score, proof, package=package, archive=archive)
 
 
 def checked_score(root, case, comparison_path, expected=None):
@@ -584,7 +595,8 @@ def reuse_evidence(root, case, assessment, decisions):
                 verification["approved_model_sha256"].lower()==model_digest and verification["inputs_verified"] is True and
                 verification["native_reopen_verified"] is True and verification["physical_checks_passed"] is True,
                 "The independent verification does not establish the passing part")
-        score_case = dict(task_id=report["task_id"], verification_sha256=report["verification"]["sha256"])
+        score_case = dict(task_id=report["task_id"], verification_sha256=report["verification"]["sha256"],
+                          reference_package=case.get("regression_references", {}).get(report["task_id"]))
         require(is_digest(report["comparison"]["sha256"]), "Missing regression comparison digest")
         _, comparison = pinned_json(root, report["comparison"]["path"], report["comparison"]["sha256"])
         score, _ = validate_score(root, score_case, evidence, verification, comparison)

@@ -1,3 +1,4 @@
+import os
 import hashlib
 import json
 from pathlib import Path
@@ -28,6 +29,15 @@ class BatchStateTests(unittest.TestCase):
         self.ledger = self.root / "batch.json"
         self.first = self.case("fixture-1")
         self.second = self.case("fixture-2")
+        self.first["regression_references"] = {"fixture-2": self.second["reference_package"]}
+
+    def point(self):
+        return dict(model=dict(sha256="a"*64, configuration="default", representation="solid"),
+                    load_case=dict(analysis_type="linear_static", result_step=1, material="steel",
+                                   loads=["16 N"], restraints=["root"], connections=[]),
+                    metric=dict(quantity="displacement", component="Y", aggregation="max", sampling="nodal",
+                                frame="global", region="tip", surface="outer", value_mode="signed", unit="mm"),
+                    value=.05)
 
     def case(self, name):
         case = self.root / "cases" / name
@@ -46,7 +56,11 @@ class BatchStateTests(unittest.TestCase):
             "input_manifest_sha256": digest(manifest),
             "levels": [{"audit": {"path": audit.name, "sha256": digest(audit)}}],
         })
+        ref = dict(self.point(), source="fixture",
+                   tolerance=dict(absolute=0., relative=.05, unit="mm", source="protocol"))
+        package = write(case / "reference.json", dict(schema_version=1, task_id=name, metrics={"tip":ref}))
         return {
+            "reference_package": {"path": str(package), "sha256":digest(package)},
             "task_id": name, "stage": "prepared", "title": f"batch | {name} | 01", "attempt": 1,
             "input_directory": str(inputs), "input_manifest_sha256": digest(manifest),
             "attempt_directory": str(attempt),
@@ -56,6 +70,7 @@ class BatchStateTests(unittest.TestCase):
         attempt = Path(case["attempt_directory"])
         result = attempt / "case-result.json"
         receipt = write(attempt.parent / "verification.json", {
+            "observations": {"tip":dict(self.point(), numerically_valid=True)},
             "schema_version": 1, "task_id": case["task_id"], "case_thread_id": "fixture-thread",
             "inputs_verified": True, "native_reopen_verified": True, "physical_checks_passed": True,
             "case_result": str(result), "case_result_sha256": digest(result),
@@ -67,7 +82,7 @@ class BatchStateTests(unittest.TestCase):
         rows = {} if "metric" in values else {"metrics": {"tip": {
             "value": 0.05, "reference_value": 0.05, "unit": "mm", "relative_tolerance": 0.05}}}
         return write(receipt.with_name("comparison.json"), {
-            "schema_version": 1, "task_id": case["task_id"], "numerical_status": "met", "reference_sha256": "a" * 64,
+            "schema_version": 1, "task_id": case["task_id"], "numerical_status": "met", "reference_sha256": case["reference_package"]["sha256"],
             "independent_verification": str(receipt), "independent_verification_sha256": digest(receipt),
             **(rows | values),
         })
@@ -289,6 +304,9 @@ class BatchStateTests(unittest.TestCase):
                            native_max_displacement_mm=0.5, reference_mm=0.48, relative_tolerance=0.05)
         archive = json.loads(score.read_bytes())
         del archive["schema_version"], archive["reference_sha256"]
+        del self.first["reference_package"], proof["observations"]
+        write(receipt, proof)
+        archive["independent_verification_sha256"] = digest(receipt)
         archive["source_evidence"] = [{"path": "published-results.jsonl", "sha256": "a" * 64}]
         write(score, archive)
         case = dict(self.first, stage="scored", score="met", comparison=str(score),
@@ -535,7 +553,7 @@ class BatchStateTests(unittest.TestCase):
                           metrics={"tip": dict(scope, value=-1.64, source="approved published displacement",
                           tolerance=dict(unit="mm", absolute=0.02, relative=0, source="published tolerance"))}))
         comparison = self.root / "comparison.json"
-        grade = TOOL.parents[3] / "evaluation/grade.py"
+        grade = Path(os.environ.get("SW_EVALUATION_ROOT", TOOL.parents[3])) / "evaluation/grade.py"
         done = subprocess.run([sys.executable, "-B", grade, "compare-metrics", "--verification", receipt,
                                "--verification-sha256", digest(receipt), "--reference", reference,
                                "--reference-sha256", digest(reference), "--output", comparison],
@@ -543,6 +561,7 @@ class BatchStateTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         report = json.loads(comparison.read_bytes())
         case = dict(self.first, stage="review_complete", verification=str(receipt), verification_sha256=digest(receipt))
+        case["reference_package"] = dict(path=str(reference), sha256=digest(reference))
         self.setup_ledger(case)
         row = report["metrics"]["tip"]
         for key, modified in (("observation", dict(row["observation"], value=-0.8)),

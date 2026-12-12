@@ -84,6 +84,22 @@ public partial class StaticRunner {
         bool finished=false;
         try {
             Require(sw.SetCurrentWorkingDirectory(Path.GetDirectoryName(model)),"Cannot set the assembly search directory.");
+            // Resolve the approved shell configuration before opening Simulation.
+            // Creating a missing body *after* study activation can silently create
+            // a fresh shell with zero thickness and lose the saved assignment.
+            if (input.weldParts!=null) foreach (var part in input.weldParts) {
+                string path=Path.Combine(Path.GetDirectoryName(model),part.Key);
+                int status=0,warning=0;
+                var child=sw.OpenDoc6(path,(int)swDocumentTypes_e.swDocPART,
+                    (int)(swOpenDocOptions_e.swOpenDocOptions_Silent | swOpenDocOptions_e.swOpenDocOptions_ReadOnly),
+                    part.Value,ref status,ref warning);
+                Require(child!=null && status==0 && SameModalPath(path,child.GetPathName())
+                    && child.ConfigurationManager.ActiveConfiguration.Name==part.Value,"Cannot preload the approved shell configuration.");
+                var sheet=(IPartDoc)child;
+                if (sheet.GetBodies2((int)swBodyType_e.swSheetBody,false)==null &&
+                    sheet.GetBodies2((int)swBodyType_e.swSolidBody,false)==null)
+                    Require(child.ForceRebuild3(false),"The shell body cache is unavailable.");
+            }
             int warnings;
             assembly=OpenModalAssembly(model,input.configuration,readOnly,out warnings);
             action(assembly,warnings);
