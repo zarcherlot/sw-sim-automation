@@ -257,6 +257,7 @@ public partial class StaticRunner {
         }
         stage="verify the copied study";
         string reboundHash=Hash(model);
+        AssemblyFaceGroup[] workFaces=null;
         WithAssemblyPackage(model,input,true,(doc,warning)=>{
             var study=SelectSavedStudy(doc,input.study,input.configuration);
             var workDefinition=ReadAssemblyStaticDefinition(doc,study,input,components,approvedDefinition);
@@ -266,7 +267,7 @@ public partial class StaticRunner {
                 approvedDefinition=ReadObject(workDefinitionPath);
                 BindNewAssemblyDefinition(doc,input.creation,approvedDefinition);
             }
-            AssemblyStaticFaceGroups(doc,study,AssemblyStaticBoundaries(study),input.face_groups,workDefinition.instances,null);
+            workFaces=AssemblyStaticFaceGroups(doc,study,AssemblyStaticBoundaries(study),input.face_groups,workDefinition.instances,null);
             Write(Path.Combine(directory,"open-work.json"),new {warning});
         });
         CheckModalFiles(model,reboundHash,components);
@@ -280,7 +281,7 @@ public partial class StaticRunner {
             CheckModalFiles(model,modelHash,components);
             Require(SameDigest(AssemblyCwrDigest(directory,cwr,true),solvedHash),"CWR changed during native save.");
             Write(Path.Combine(directory,"cad.json"),new {source_model_sha256=input.model_hash,model_sha256=modelHash,
-                component_sha256=components,saved_references=savedReferences});
+                component_sha256=components,saved_references=savedReferences,work_faces=workFaces});
             string receipt=Path.Combine(directory,AssemblySolveReceipt);
             // Solver scratch files (such as .DSP) may disappear as the native document closes.
             var durable=new[]{"request.json","cad.json","mesh.json","mesh-basis.json","save-mesh.json",

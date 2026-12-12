@@ -57,19 +57,59 @@ def cylinder(base, eye, bore, rod, cap_pressure, rod_pressure, unsupported_lengt
                 compression_to_euler=max(0.,thrust)/euler)
 
 
-def bore_facets(xyz, faces, axis_point, axis, radius, spans, tolerance, area_tolerance):
-    """Match whole cylindrical walls on an exterior triangular mesh, independent of node IDs."""
+def _triangles(xyz, faces):
     p = np.asarray(xyz,float)
     faces = np.asarray(faces)
     require(p.ndim==2 and p.shape[1]==3 and np.isfinite(p).all() and faces.ndim==2 and faces.shape[1]==3
             and np.issubdtype(faces.dtype,np.integer) and faces.size and faces.min()>=0 and faces.max()<len(p)
             and len(np.unique(np.sort(faces,axis=1),axis=0))==len(faces), "Invalid or duplicated facets")
+    return p, faces
+
+
+def orient_exterior_patch(xyz, faces, outward_normals):
+    """Import a single consistently wound CAD patch using independently oriented solid normals.
+
+    The normals must come from the owning solid, never from the intended radial direction.
+    A patch whose mesh convention opposes the solid is reversed as a unit.
+    """
+    p, faces = _triangles(xyz, faces)
+    normals = np.asarray(outward_normals, float)
+    require(normals.shape == (len(faces), 3) and np.isfinite(normals).all() and
+            np.allclose(np.linalg.norm(normals, axis=1), 1., rtol=0, atol=1e-8),
+            "Expected one outward solid unit normal per facet")
+    a, b, c = p[faces].transpose(1, 0, 2)
+    cross = np.cross(b-a, c-a)
+    length = np.linalg.norm(cross, axis=1)
+    require(np.all(length > 0), "Degenerate exterior facet")
+    alignment = np.sum(cross*normals, axis=1)/length
+    require(np.all(alignment > .9) or np.all(alignment < -.9),
+            "Mixed winding or inconsistent solid normals in CAD patch")
+    return faces if alignment[0] > 0 else faces[:, ::-1]
+
+
+def bore_facets(xyz, faces, axis_point, axis, radius, spans, tolerance, area_tolerance,
+                *, facet_owners=None, owner=None):
+    """Select a complete bore on a material-outward exterior mesh.
+
+    Untagged input is a single pre-isolated oriented body. For assemblies pass a body/instance
+    ID for every triangle and the approved owner. Never orient a candidate to fit a bore.
+    """
+    p, faces = _triangles(xyz, faces)
+    require((facet_owners is None) == (owner is None), "Supply both facet owners and the approved owner")
+    if owner is not None:
+        owners = np.asarray(facet_owners, dtype=object)
+        def valid_id(value):
+            return (isinstance(value, str) and value.strip() or
+                    isinstance(value, (int, np.integer)) and not isinstance(value, bool))
+        require(owners.shape == (len(faces),) and valid_id(owner) and all(map(valid_id, owners)),
+                "Invalid exterior facet ownership")
     require(len(spans) and 0 < tolerance < radius and np.isfinite(radius)
             and 0 <= area_tolerance < 1, "Invalid bore geometry or tolerance")
     r = p-vector(axis_point)
     axis = unit(axis)
     z = r@axis
-    radial = np.linalg.norm(r-z[:,None]*axis,axis=1)
+    offsets = r-z[:,None]*axis
+    radial = np.linalg.norm(offsets,axis=1)
     wall = np.abs(radial-radius) <= tolerance
     groups = []
     previous = -np.inf
@@ -78,24 +118,38 @@ def bore_facets(xyz, faces, axis_point, axis, radius, spans, tolerance, area_tol
                 "Invalid or overlapping bore intervals")
         previous = hi
         mask = wall & (z>=lo-tolerance) & (z<=hi+tolerance)
-        tri = faces[mask[faces].all(axis=1)]
+        selected = mask[faces].all(axis=1)
+        if owner is not None:
+            require(np.all(owners[selected] == owner), "Ambiguous bore or wrong solid/instance owner")
+        tri = faces[selected]
         require(len(tri) and abs(z[tri].min()-lo)<=tolerance and abs(z[tri].max()-hi)<=tolerance,
                 "Empty or incomplete bearing surface")
         a,b,c = p[tri].transpose(1,0,2)
-        area = .5*np.linalg.norm(np.cross(b-a,c-a),axis=1)
+        cross = np.cross(b-a,c-a)
+        area = .5*np.linalg.norm(cross,axis=1)
         require(area.min()>0 and abs(area.sum()/(2*np.pi*radius*(hi-lo))-1)<=area_tolerance,
                 "Bearing area differs from the full approved wall")
+        # On an inner wall material lies away from the axis. The oriented triangle normal
+        # must point into the cavity at every centroid, independent of the axis sign.
+        direction = offsets[tri].mean(axis=1)
+        require(np.all(np.sum(cross*direction,axis=1) < -.9*2*area*np.linalg.norm(direction,axis=1)),
+                "Expected inward radial normals on the bore, found an outer shaft or inconsistent winding")
         # Topological edge incidence catches internal holes and disconnected sectors.
-        edges,counts = np.unique(np.sort(np.concatenate([tri[:,[0,1]],tri[:,[1,2]],tri[:,[2,0]]]),axis=1),
-                                 axis=0,return_counts=True)
+        directed = np.concatenate([tri[:,[0,1]],tri[:,[1,2]],tri[:,[2,0]]])
+        edges,counts = np.unique(np.sort(directed,axis=1),axis=0,return_counts=True)
         rim = edges[counts==1]
-        require(counts.max()<=2 and len(rim)>0 and
+        require(len(np.unique(directed,axis=0))==len(directed) and counts.max()<=2 and len(rim)>0 and
                 np.all((np.abs(z[rim]-lo)<=tolerance).all(axis=1) | (np.abs(z[rim]-hi)<=tolerance).all(axis=1)),
                 "Open sector or nonmanifold wall")
         for end in (lo,hi):
             ring = rim[(np.abs(z[rim]-end)<=tolerance).all(axis=1)]
+            require(len(ring)>=3 and np.all(np.unique(ring,return_counts=True)[1]==2),
+                    "Invalid bore rim connectivity")
             lengths = np.linalg.norm(p[ring[:,0]]-p[ring[:,1]],axis=1)
-            require(abs(lengths.sum()/(2*np.pi*radius)-1)<=area_tolerance, "Missing circumferential coverage")
+            u,v = offsets[ring].transpose(1,0,2)
+            angles = np.arctan2(abs(np.cross(u,v)@axis), np.sum(u*v, axis=1))
+            require(abs(lengths.sum()/(2*np.pi*radius)-1)<=area_tolerance and
+                    abs(angles.sum()-2*np.pi)<1e-7, "Missing circumferential coverage")
         groups.append(tri)
     return np.concatenate(groups)
 

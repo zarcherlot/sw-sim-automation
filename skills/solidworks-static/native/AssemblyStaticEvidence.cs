@@ -124,6 +124,8 @@ public partial class StaticRunner {
         public Dictionary<string,string> components;
         public Dictionary<string,object> definition, work_definition, mesh, reopened;
         public Dictionary<string,object>[] source_bolt_seats;
+        public Dictionary<string,object>[] work_faces;
+        public Dictionary<Tuple<string,string>,string> bound_faces=new Dictionary<Tuple<string,string>,string>();
         public bool require_contact_binding;
     }
 
@@ -194,6 +196,7 @@ public partial class StaticRunner {
         Require(database.bytes>0 && bundle.files.Keys.Count(path=>AssemblyFileType(path,".cwr"))==1,
             "Expected exactly one nonempty native CWR in the run.");
         var cad=record("cad.json");
+        if (cad.ContainsKey("work_faces")) result.work_faces=AssemblyEvidenceRows(cad["work_faces"],"work faces");
         Require(SameDigest(TextField(cad,"source_model_sha256"),input.model_hash) &&
             SameDigest(TextField(cad,"model_sha256"),bundle.files[model].sha256),"Assembly CAD binding differs.");
         var components=ObjectAt(cad["component_sha256"],"component_sha256");
@@ -229,7 +232,13 @@ public partial class StaticRunner {
                     "Approved CAD contact faces differ from the original request.");
                 result.require_contact_binding=true;
             }
-            CheckNewAssemblyDefinition(input.creation,definition,null);
+            CheckNewAssemblyDefinition(input.creation,definition,(saved,face)=>{
+                var key=Tuple.Create(face.instance,face.id);
+                string existing;
+                Require(!result.bound_faces.TryGetValue(key,out existing) || existing==saved,
+                    "One approved face maps to different work selections.");
+                result.bound_faces[key]=saved;
+            });
         }
         var state=ObjectAt(definition["definition"],"study definition");
         Require(TextField(state,"study")==input.study && TextField(state,"configuration")==input.configuration,
@@ -308,27 +317,187 @@ public partial class StaticRunner {
         return signedAxial;
     }
 
-    static Dictionary<int,double[]> ReadAssemblyEvidenceNodes(string path, double expectedCount) {
-        var positions=new Dictionary<int,double[]>();
-        using (var reader=new StreamReader(path)) {
-            Require(reader.ReadLine()=="id,x_mm,y_mm,z_mm","Unexpected archived assembly node table header.");
-            string line;
-            while ((line=reader.ReadLine())!=null) {
-                var fields=line.Split(',');
-                int id=0;
-                Require(fields.Length==4 && int.TryParse(fields[0],NumberStyles.None,CultureInfo.InvariantCulture,out id) &&
-                    id>0 && !positions.ContainsKey(id),"Invalid or repeated archived assembly mesh node ID.");
-                var xyz=new double[3];
-                for (int i=0;i<3;i++) {
-                    Require(double.TryParse(fields[i+1],NumberStyles.Float,CultureInfo.InvariantCulture,out xyz[i]) &&
-                        Finite(xyz[i]),"Invalid archived assembly mesh node coordinate.");
-                    xyz[i]/=1000;
+    static Dictionary<int,double[]> AssemblyField(Bundle bundle, string name, string header, double count,
+            Dictionary<int,double[]> nodes=null) {
+        string key="reopened/"+name;
+        var rows=new Dictionary<int,double[]>();
+        int width=header.Split(',').Length-1;
+        using (var stream=File.OpenRead(bundle.Local(key)))
+        using (var hash=System.Security.Cryptography.SHA256.Create()) {
+            Require(SameDigest(BitConverter.ToString(hash.ComputeHash(stream)).Replace("-",""),bundle.files[key].sha256),
+                "Assembly table fingerprint changed: "+name);
+            stream.Position=0;
+            using (var reader=new StreamReader(stream)) {
+                Require(reader.ReadLine()==header,"Unexpected assembly header or units: "+name);
+                string line;
+                while ((line=reader.ReadLine())!=null) {
+                    var fields=line.Split(',');
+                    int id=0;
+                    Require(fields.Length==width+1 && int.TryParse(fields[0],NumberStyles.None,CultureInfo.InvariantCulture,out id)
+                        && id>0 && !rows.ContainsKey(id) && (nodes==null || nodes.ContainsKey(id)),
+                        "Invalid, unknown or repeated assembly row ID: "+name);
+                    var values=new double[width];
+                    for (int i=0;i<width;i++)
+                        Require(double.TryParse(fields[i+1],NumberStyles.Float,CultureInfo.InvariantCulture,out values[i])
+                            && Finite(values[i]),"Invalid assembly field: "+name);
+                    rows.Add(id,values);
                 }
-                positions.Add(id,xyz);
             }
         }
-        Require(positions.Count==expectedCount,"Archived assembly node count differs from the solved mesh.");
-        return positions;
+        Require(rows.Count==count,"Assembly row count differs from the solved mesh: "+name);
+        return rows;
+    }
+
+    static int AssemblyIndex(object raw, string label, int minimum) {
+        double n=Number(raw,label);
+        Require(n>=minimum && n<=int.MaxValue && n==Math.Truncate(n),"Invalid assembly index: "+label);
+        return (int)n;
+    }
+
+    // Compare JSON and round-trip CSV numbers, without a physical tolerance or a zero cutoff.
+    static bool SameAssemblyField(double a, double b) {
+        return Finite(a) && Finite(b) && Math.Abs(a-b)<=8e-15*Math.Max(Math.Abs(a),Math.Abs(b));
+    }
+
+    static void CheckAssemblyPeak(object raw, string label, Dictionary<int,double[]> xyz, ICollection<int> ids,
+            Func<int,double> value, bool maximum) {
+        var peak=ObjectAt(raw,label);
+        Keys(peak,"node value xyz_m");
+        int id=AssemblyIndex(peak["node"],label,1);
+        double expected=maximum ? ids.Max(value) : ids.Min(value);
+        // The native exporter may report any tied node. Verify the reported node itself.
+        Require(ids.Contains(id) && SameAssemblyField(value(id),expected) &&
+            SameAssemblyField(Number(peak["value"],label),expected) &&
+            AssemblyVector(peak["xyz_m"],label).Zip(xyz[id],SameAssemblyField).All(x=>x),
+            "Assembly extremum, controlling node or coordinates disagree with archived field: "+label);
+    }
+
+    static void CheckAssemblyGroup(VerifiedAssemblyStatic job, Dictionary<string,object> request,
+            Dictionary<string,object> group, Dictionary<string,object> region, int i,
+            HashSet<Tuple<string,int,string>> used) {
+        Keys(request,"item component selection_index","face_id selection_source");
+        Keys(group,"item component selection_index selection_source persist_ref area_mm2 ids");
+        Keys(region,"item component selection_index nodes displacement_extrema_mm von_nodal_max_MPa");
+        var name=TextField(request,"item");
+        var component=TextField(request,"component");
+        var slot=AssemblyIndex(request["selection_index"],"selection_index",0);
+        Require(job.input.instances.ContainsKey(component) && used.Add(Tuple.Create(name,slot,component)),
+            "Unknown instance or duplicate assembly face group: "+name);
+        foreach (string field in new[]{"item","component","selection_index"})
+            Require(SameJson(request[field],group[field]) && SameJson(request[field],region[field]),
+                "Assembly region differs from approved face group: "+name);
+        var state=ObjectAt(job.work_definition["definition"],"definition");
+        var boundaries=AssemblyEvidenceRows(Field(state,"boundaries"),"boundaries");
+        int index=Array.FindIndex(boundaries,b=>TextField(b,"name")==name);
+        bool hasId=request.ContainsKey("face_id");
+        string source=request.ContainsKey("selection_source") ? TextField(request,"selection_source")
+            : hasId && index<0 ? "cad_face" : "saved_study";
+        string persist=TextField(group,"persist_ref");
+        DecodeCadId(persist);
+        Require(TextField(group,"selection_source")==source && Number(group["area_mm2"],"face area")>0,
+            "Invalid archived face source or area: "+name);
+        if (job.work_faces!=null) {
+            var face=job.work_faces[i];
+            foreach (string field in new[]{"item","component","selection_index","selection_source","persist_ref"})
+                Require(SameJson(Field(face,field),group[field]),"Assembly selection differs from solve receipt: "+name);
+            Require(Close(Number(face["area_mm2"],"work face area"),Number(group["area_mm2"],"reopened area")),
+                "Assembly face area changed on reopen: "+name);
+        }
+        if (source=="saved_study") {
+            Require(index>=0 && boundaries.Count(b=>TextField(b,"name")==name)==1 &&
+                Number(Field(boundaries[index],"state"),"state")==0,"Expected one active saved face group: "+name);
+            var selected=AssemblyEvidenceRows(Field(boundaries[index],"selected"),"selected");
+            string key="boundary/"+index+"/"+slot;
+            Require(slot<selected.Length && TextField(selected[slot],"kind")=="face" &&
+                TextField(selected[slot],"instance")==component &&
+                TextField(ObjectAt(job.work_definition["selection_ids"],"work selections"),key)==persist &&
+                (!hasId || TextField(ObjectAt(job.definition["selection_ids"],"source selections"),key)==TextField(request,"face_id")),
+                "Assembly group differs from saved boundary: "+name);
+        } else {
+            Require(source=="cad_face" && hasId,"Expected an approved CAD face: "+name);
+            var id=TextField(request,"face_id");
+            DecodeCadId(id);
+            string saved;
+            if (job.bound_faces.TryGetValue(Tuple.Create(component,id),out saved))
+                Require(saved==persist,"Assembly group differs from bound CAD selection: "+name);
+            else if (job.work_faces==null)
+                Require(id==persist || LegacyIndependentFace(id,persist,job,component),
+                    "Independent CAD face has no matching work selection: "+name);
+        }
+    }
+
+    // Older receipts did not snapshot independent (non-boundary) CAD faces. Accept only
+    // the same bytes or the legacy length-prefixed component path relocation, witnessed
+    // by another bound selection on the same instance. Never guess from the group name.
+    static bool LegacyIndependentFace(string id, string persist, VerifiedAssemblyStatic job, string component) {
+        var instance=ObjectAt(job.input.instances[component],component);
+        string path=Path.Combine(Path.GetDirectoryName(job.input.model),TextField(instance,"file"));
+        if (path.Length>254) return false;
+        var oldPath=new[]{(byte)path.Length}.Concat(System.Text.Encoding.Unicode.GetBytes(path)).ToArray();
+        var bytes=DecodeCadId(id);
+        var saved=DecodeCadId(persist);
+        int length=oldPath.Length+saved.Length-bytes.Length;
+        if (length<3 || length>509 || length%2==0) return false;
+        for (int k=0;k<=bytes.Length-oldPath.Length;k++) {
+            if (bytes[k]!=oldPath[0] || !bytes.Skip(k).Take(oldPath.Length).SequenceEqual(oldPath)) continue;
+            var moved=saved.Skip(k).Take(length).ToArray();
+            if (moved[0]*2+1!=length) return false;
+            string dest=System.Text.Encoding.Unicode.GetString(moved,1,length-1);
+            if (!dest.EndsWith("\\work\\"+Path.GetFileName(path),StringComparison.OrdinalIgnoreCase)) return false;
+            Func<byte[],byte[]> replace=data=>data.Take(k).Concat(moved).Concat(data.Skip(k+oldPath.Length)).ToArray();
+            return replace(bytes).SequenceEqual(saved) && job.bound_faces.Any(pair=>pair.Key.Item1==component &&
+                DecodeCadId(pair.Key.Item2).Skip(k).Take(oldPath.Length).SequenceEqual(oldPath) &&
+                replace(DecodeCadId(pair.Key.Item2)).SequenceEqual(DecodeCadId(pair.Value)));
+        }
+        return false;
+    }
+
+    static Dictionary<int,double[]> CheckAssemblyFields(Bundle bundle, VerifiedAssemblyStatic job,
+            Dictionary<string,object> result, Dictionary<string,object> groups) {
+        int n=AssemblyIndex(result["nodes"],"nodes",1), m=AssemblyIndex(result["elements"],"elements",1);
+        Require(TextField(result,"frame")=="model_global" && Number(Field(groups,"nodes"),"group nodes")==n &&
+            Number(Field(groups,"elements"),"group elements")==m,"Assembly frame or group mesh counts differ.");
+        var xyz=AssemblyField(bundle,"nodes.csv","id,x_mm,y_mm,z_mm",n);
+        foreach (var point in xyz.Values) for (int i=0;i<3;i++) point[i]/=1000;
+        var disp=AssemblyField(bundle,"displacements.csv","id,ux_mm,uy_mm,uz_mm",n,xyz);
+        var stress=AssemblyField(bundle,"equivalent-stress.csv","id,von_MPa",n,xyz);
+        Require(stress.Values.All(v=>v[0]>=0),"Negative nodal equivalent stress.");
+        AssemblyField(bundle,"reactions.csv","id,fx_N,fy_N,fz_N,mx_N_m,my_N_m,mz_N_m",n,xyz);
+        var elements=AssemblyField(bundle,"tet10.csv","id,n1,n2,n3,n4,n5,n6,n7,n8,n9,n10",m);
+        Require(elements.Values.All(row=>row.Distinct().Count()==10 &&
+            row.All(v=>xyz.ContainsKey(AssemblyIndex(v,"Tet10 node",1)))),"Invalid assembly Tet10 connectivity.");
+        Func<int,double> von=id=>stress[id][0];
+        CheckAssemblyPeak(Field(result,"ures_max_mm"),"ures_max_mm",xyz,xyz.Keys,id=>Norm(disp[id]),true);
+        CheckAssemblyPeak(Field(result,"von_nodal_max_MPa"),"von_nodal_max_MPa",xyz,xyz.Keys,von,true);
+        var requests=AssemblyEvidenceRows(job.input.face_groups,"face_groups");
+        var sets=AssemblyEvidenceRows(Field(groups,"selection_node_sets"),"selection_node_sets");
+        var regions=AssemblyEvidenceRows(Field(result,"regions"),"regions");
+        Require(sets.Length==requests.Length && regions.Length==requests.Length &&
+            (job.work_faces==null || job.work_faces.Length==requests.Length),"Assembly region count differs from approval.");
+        var used=new HashSet<Tuple<string,int,string>>();
+        for (int i=0;i<sets.Length;i++) {
+            var region=regions[i];
+            CheckAssemblyGroup(job,requests[i],sets[i],region,i,used);
+            var list=sets[i]["ids"] as IList;
+            Require(list!=null && list.Count>0 && list.Count==Number(region["nodes"],"regional node count"),
+                "Invalid assembly face node count.");
+            var ids=new HashSet<int>();
+            foreach (var raw in list) {
+                int id=AssemblyIndex(raw,"face node",1);
+                Require(xyz.ContainsKey(id) && ids.Add(id),"Unknown or repeated assembly face node.");
+            }
+            CheckAssemblyPeak(region["von_nodal_max_MPa"],"regional von_MPa",xyz,ids,von,true);
+            var extrema=AssemblyEvidenceRows(region["displacement_extrema_mm"],"displacement_extrema_mm");
+            Require(extrema.Length==3,"Expected three signed displacement components.");
+            for (int k=0;k<3;k++) {
+                string channel="U"+"XYZ"[k];
+                Keys(extrema[k],"component minimum maximum");
+                Require(TextField(extrema[k],"component")==channel,"Unexpected displacement component: "+channel);
+                CheckAssemblyPeak(extrema[k]["minimum"],channel+" minimum",xyz,ids,id=>disp[id][k],false);
+                CheckAssemblyPeak(extrema[k]["maximum"],channel+" maximum",xyz,ids,id=>disp[id][k],true);
+            }
+        }
+        return xyz;
     }
 
     static double[] CheckAssemblyBoltImprint(Dictionary<string,object> bearing, AssemblyBoltEnd end, double diameter,
@@ -456,8 +625,18 @@ public partial class StaticRunner {
             var source=AssemblyVector(Field(row,"source_N"),"source contact force");
             var target=AssemblyVector(Field(row,"target_N"),"target contact force");
             var residual=source.Zip(target,(a,b)=>a+b).ToArray();
-            Require(AssemblyVectorsMatch(Field(row,"residual_N"),residual,"contact residual") &&
-                Norm(residual)<=input.force_tolerance,"Contact action–reaction exceeds the approved tolerance: "+type);
+            var stored=AssemblyVector(Field(row,"residual_N"),"contact residual");
+            for (int i=0;i<3;i++) {
+                // JSON Decimal -> Double can round each operand before cancellation.
+                // Bound this serialization check separately from either physical balance test.
+                const double eps=2.2204460492503131e-16;
+                double scale=Math.Max(Math.Abs(source[i]),Math.Max(Math.Abs(target[i]),Math.Abs(residual[i])));
+                double allowance=Math.Max(1e-12,Math.Min(1e-9,4*eps*scale));
+                Require(Finite(residual[i]) && Math.Abs(stored[i]-residual[i])<=allowance,
+                    "Inconsistent contact residual: "+type+" "+"XYZ"[i]);
+            }
+            Require(Norm(residual)<=input.force_tolerance && Norm(stored)<=input.force_tolerance,
+                "Contact action–reaction exceeds the approved tolerance: "+type);
             if (type=="normal" && Math.Max(Norm(source),Norm(target))>input.force_tolerance) activation="active";
         }
         Require(TextField(contact,"activation")==activation,"Reported contact activation differs from the normal forces.");
@@ -508,6 +687,9 @@ public partial class StaticRunner {
             foreach (string phase in legacy ? new[]{"live","reopened"} : new[]{"reopened"})
                 Require(SameDigest(table.Value as string,bundle.files[phase+"/"+table.Key].sha256),
                     "Result table differs: "+phase+"/"+table.Key);
+        Require(SameJson(Field(verified.work_definition,"selection_ids"),Field(reopenDefinition,"selection_ids")),
+            "Assembly work selections differ on reopen.");
+        var positions=CheckAssemblyFields(bundle,verified,reopened,record("reopened/face-node-groups.json"));
         CheckAssemblyBalance(reopened,input);
         if (input.creation!=null && input.creation.contact!=null) {
             const string contactPath="reopened/contact-result.json";
@@ -526,7 +708,6 @@ public partial class StaticRunner {
             var definition=ObjectAt(Field(verified.work_definition,"definition"),"solved definition");
             var nativeBolts=AssemblyEvidenceRows(Field(definition,"boundaries"),"solved boundaries")
                 .Where(row=>Number(Field(row,"type"),"boundary type")==AssemblyBoltType).ToArray();
-            var positions=ReadAssemblyEvidenceNodes(bundle.Local("reopened/nodes.csv"),Number(mesh["nodes"],"mesh node count"));
             var imprintNodes=new HashSet<int>();
             for (int i=0;i<bolts.Length;i++) {
                 var boundary=multiple ? nativeBolts.Single(row=>Number(

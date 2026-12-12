@@ -73,24 +73,50 @@ class AssemblyStaticEvidence(unittest.TestCase):
         for phase in ("live", "reopened"):
             stage = self.run / phase
             stage.mkdir()
-            tables = {}
-            for table in ("nodes.csv", "tet10.csv", "displacements.csv", "equivalent-stress.csv",
-                          "reactions.csv", "face-node-groups.json"):
-                file = stage / table
-                file.write_text(table, encoding="utf-8")
-                tables[table] = digest(file)
             applied = dict(force_N=[0, 1, 0], moment_about_global_origin_Nm=[0, 0, 2])
             supported = dict(force_N=[0, -1, 0], moment_about_global_origin_Nm=[0, 0, -2])
             balance = dict(applied=applied, support_union=supported, force_residual_N=[0, 0, 0],
                            moment_residual_Nm=[0, 0, 0], force_residual_norm_N=0, moment_residual_norm_Nm=0,
                            force_tolerance_N=0.01, moment_tolerance_Nm=0.001)
-            write_json(stage / "result.json", dict(study="Static", configuration="Default", result_step=1,
-                       nodes=10, elements=1, tables=tables, balance=balance, cwr_sha256=digest(self.cwr)))
+            result = dict(study="Static", configuration="Default", result_step=1,
+                          balance=balance, cwr_sha256=digest(self.cwr))
+            self.write_fields(stage, result, [(i, 0, 0) for i in range(10)], "saved_study")
+            write_json(stage / "result.json", result)
+
+    def write_fields(self, stage, result, xyz, source):
+        # Tied stress peaks, a signed displacement range and a different global URES controller.
+        n = len(xyz)
+        nodes = range(1, n+1)
+        files = {
+            "nodes.csv": ("id,x_mm,y_mm,z_mm", xyz),
+            "tet10.csv": ("id,n1,n2,n3,n4,n5,n6,n7,n8,n9,n10", [range(1, 11)]),
+            "displacements.csv": ("id,ux_mm,uy_mm,uz_mm", [(j, -j, 0) for j in nodes]),
+            "equivalent-stress.csv": ("id,von_MPa", [(10 if j <= 3 else 5,) for j in nodes]),
+            "reactions.csv": ("id,fx_N,fy_N,fz_N,mx_N_m,my_N_m,mz_N_m", [[0]*6]*n),
+        }
+        for name, (header, rows) in files.items():
+            (stage/name).write_text(header+"\n"+"".join(
+                f"{idx},"+",".join(map(str, row))+"\n" for idx, row in enumerate(rows, 1)), encoding="utf-8")
+        identity = dict(item="Fixture", component="Arm-1", selection_index=0)
+        group = dict(identity, area_mm2=2., selection_source=source, persist_ref="BA==", ids=[1, 2])
+        write_json(stage/"face-node-groups.json", dict(nodes=n, elements=1, selection_node_sets=[group]))
+
+        def peak(node, value):
+            return dict(node=node, value=value, xyz_m=[v/1000 for v in xyz[node-1]])
+
+        extrema = [dict(component="UX", minimum=peak(1, 1), maximum=peak(2, 2)),
+                   dict(component="UY", minimum=peak(2, -2), maximum=peak(1, -1)),
+                   dict(component="UZ", minimum=peak(1, 0), maximum=peak(2, 0))]
+        region = dict(identity, nodes=2, displacement_extrema_mm=extrema, von_nodal_max_MPa=peak(2, 10))
+        result.update(nodes=n, elements=1, frame="model_global", ures_max_mm=peak(n, math.sqrt(2*n*n)),
+                      von_nodal_max_MPa=peak(3, 10), regions=[region],
+                      tables={name: digest(stage/name) for name in [*files, "face-node-groups.json"]})
 
     def write_definitions(self):
         for phase in ("source", "work", "reopened"):
-            write_json(self.run / f"definition-{phase}.json", dict(definition={
-                "study": "Static", "configuration": "Default", "component_instances": self.instances
+            write_json(self.run / f"definition-{phase}.json", dict(selection_ids={"boundary/0/0": "BA=="}, definition={
+                "study": "Static", "configuration": "Default", "component_instances": self.instances,
+                "boundaries": [dict(name="Fixture", state=0, selected=[dict(instance="Arm-1", kind="face")])]
             }))
 
     def inventory(self):
@@ -122,6 +148,67 @@ class AssemblyStaticEvidence(unittest.TestCase):
 
     def test_verified_nested_run(self):
         self.verify(0, '"ok":true')
+
+    def test_resealed_summary_must_match_nodal_fields(self):
+        self.prepare_separate_reopen(process=200)
+        path = self.run/"reopened/result.json"
+        initial = path.read_bytes()
+        for label, change, message in (
+            ("global stress", lambda r: r["von_nodal_max_MPa"].update(value=1), "Assembly extremum"),
+            ("norm", lambda r: r["ures_max_mm"].update(value=10), "Assembly extremum"),
+            ("coordinate", lambda r: r["ures_max_mm"].update(xyz_m=[9, 0, 0]), "Assembly extremum"),
+            ("controller", lambda r: r["von_nodal_max_MPa"].update(node=4, xyz_m=[.003, 0, 0]), "Assembly extremum"),
+            ("outside tie", lambda r: r["regions"][0].update(von_nodal_max_MPa=r["von_nodal_max_MPa"]),
+             "Assembly extremum"),
+            ("signed", lambda r: r["regions"][0]["displacement_extrema_mm"][1]["minimum"].update(value=2),
+             "Assembly extremum"),
+            ("channel", lambda r: r["regions"][0]["displacement_extrema_mm"][0].update(component="UY"),
+             "Unexpected displacement component"),
+            ("region", lambda r: r["regions"][0].update(component="Child-1/Arm-1"), "approved face group"),
+            ("omitted", lambda r: r.update(regions=[]), "region count"),
+            ("count", lambda r: r["regions"][0].update(nodes=1), "face node count"),
+            ("missing", lambda r: r.pop("ures_max_mm"), "ures_max_mm"),
+        ):
+            with self.subTest(label=label):
+                result = json.loads(initial)
+                change(result)
+                write_json(path, result)
+                self.verify_created(2, message)
+
+    def test_resealed_malformed_tables(self):
+        self.prepare_separate_reopen(process=200)
+        stage = self.run/"reopened"
+        path = stage/"result.json"
+        for table, original, replacement, message in (
+            ("nodes.csv", "x_mm", "x_m", "header or units"),
+            ("nodes.csv", "2,1,0,0", "1,1,0,0", "row ID"),
+            ("displacements.csv", "3,3,-3,0", "3,NaN,-3,0", "Invalid assembly field"),
+            ("displacements.csv", "3,3,-3,0\n", "", "row count"),
+            ("equivalent-stress.csv", "4,5", "11,5", "row ID"),
+            ("equivalent-stress.csv", "4,5", "4,-5", "Negative nodal"),
+            ("face-node-groups.json", "[1, 2]", "[1, 1]", "repeated assembly face node"),
+            ("face-node-groups.json", "BA==", "AQ==", "saved boundary"),
+            ("face-node-groups.json", '"nodes": 10', '"nodes": 11', "mesh counts"),
+        ):
+            with self.subTest(table=table, replacement=replacement):
+                data = stage/table
+                result, content = path.read_bytes(), data.read_bytes()
+                self.assertIn(original, data.read_text())
+                data.write_text(data.read_text().replace(original, replacement))
+                row = json.loads(result)
+                row["tables"][table] = digest(data)
+                write_json(path, row)
+                self.verify_created(2, message)
+                data.write_bytes(content)
+                path.write_bytes(result)
+
+    def test_legacy_both_summaries_changed(self):
+        for phase in ["live", "reopened"]:
+            path = self.run/phase/"result.json"
+            result = read_json(path)
+            result["von_nodal_max_MPa"]["value"] = 1
+            write_json(path, result)
+        self.verify(2, "Assembly extremum")
 
     def test_sealing_the_separate_native_reopen(self):
         self.prepare_separate_reopen(process=200)
@@ -156,7 +243,7 @@ class AssemblyStaticEvidence(unittest.TestCase):
         support = dict(component=base, face_id="AQ==")
         contact_source = dict(component=base, face_id="Ag==")
         contact_target = dict(component=top, face_id="Aw==")
-        request["face_groups"][0]["selection_source"] = "cad_face"
+        request["face_groups"][0].update(selection_source="cad_face", face_id=support["face_id"])
         request["create"] = dict(material=material, fixed_faces=[support], face_forces=[], bonded_pairs=[],
                                  no_penetration_pair=dict(source=contact_source, target=contact_target,
                                                           friction_coefficient=0), bolts=[])
@@ -165,7 +252,7 @@ class AssemblyStaticEvidence(unittest.TestCase):
         cwr_hash = digest(self.cwr)
         bolt_results, bolt_seats = [], []
         selection_ids = {"boundary/0/0": "BA==", "contacts/0/source/0": "BQ==", "contacts/0/target/0": "Bg=="}
-        boundaries = [dict(state=0, type=1, parameters=dict(kind="restraint", restraint_type="swsRestraintTypeFixed"),
+        boundaries = [dict(name="Fixture", state=0, type=1, parameters=dict(kind="restraint", restraint_type="swsRestraintTypeFixed"),
                            selected=[dict(kind="face", instance=base)])]
         mesh_coords = [(99, 99, 99)]
         for index in range(count):
@@ -220,13 +307,9 @@ class AssemblyStaticEvidence(unittest.TestCase):
         self.prepare_separate_reopen(process=200)
 
         stage = self.run / "reopened"
-        nodes = stage / "nodes.csv"
-        nodes.write_text("id,x_mm,y_mm,z_mm\n" + "".join(f"{index},{x},{y},{z}\n"
-                         for index, (x, y, z) in enumerate(mesh_coords, 1)), encoding="utf-8")
         result_file = stage / "result.json"
         result = read_json(result_file)
-        result["nodes"] = len(mesh_coords)
-        result["tables"]["nodes.csv"] = digest(nodes)
+        self.write_fields(stage, result, mesh_coords, "cad_face")
         result["balance"]["applied"]["force_N"] = result["balance"]["support_union"]["force_N"] = [0, 0, 0]
         for side in ("applied", "support_union"):
             result["balance"][side]["moment_about_global_origin_Nm"] = [0, 0, 0]
@@ -267,6 +350,21 @@ class AssemblyStaticEvidence(unittest.TestCase):
     def test_dual_bolt_bound_contact_format(self):
         self.prepare_bolt_reopen(2, bound_contact=True)
         self.verify_created(0, '"ok":true')
+
+    def test_contact_cancellation_checked_separately_from_physical_balance(self):
+        result = self.prepare_bolt_reopen(2, bound_contact=True)
+        row = result["local_contact"]["observations"][0]
+        row.update(source_N=[0, 0, -7999.999989439881], target_N=[0, 0, 7999.999989439876],
+                   residual_N=[0, 0, -4.547473508864641e-12])
+        self.write_bolt_reopen(result)
+        self.verify_created(0, '"ok":true')
+        for magnitude, residual in [(8000, 1.e-10), (1.e16, 1.e-7)]:
+            row.update(source_N=[0, 0, -magnitude], target_N=[0, 0, magnitude], residual_N=[0, 0, residual])
+            self.write_bolt_reopen(result)
+            self.verify_created(2, "Inconsistent contact residual")
+        row.update(source_N=[-8000, 0, 0], target_N=[8000, 0, .01], residual_N=[0, 0, .0100000000001])
+        self.write_bolt_reopen(result)
+        self.verify_created(2, "Contact action–reaction exceeds")
 
     def test_rehashed_native_bolt_axial_or_shear_summary(self):
         result = self.prepare_bolt_reopen(2, bound_contact=True)

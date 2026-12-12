@@ -56,4 +56,6 @@ description: 在本机 SOLIDWORKS Simulation 中检查零件与装配体、建�
 
 对已有独立验封的其他指标，可在配套仓库用 `evaluation/grade.py compare-metrics` 对照独立参考包。多工况按冻结合同和各案批准证据运行 `evaluate`，逐项保留有效性、达标状态与后续所需证据。无可配对的完整工况或容差时记录描述性差及不可判定原因。[独立参考配对](references/gates.md#独立参考配对)
 
-工程机械姿态、臂架、孔壁、杆件稳定性与地基的适用边界见[工程机械载荷与独立复核](references/construction-machinery.md)。
+装配局部结果判定前，用 `assembly_convergence.py` 对固定测区的应力和位移分别执行[多档收敛检查](references/assembly-convergence.md)。单档验封只确认该档证据。缺档、定义变化、热点漂移或超限时保留未通过结论。
+
+工程机械姿态、臂架、孔壁、杆件稳定性与地基的适用边界见[工程机械载荷与独立复核](references/construction-machinery.md)。`machine_case.py` 逐姿态列出载荷来源、根截面及沿程正应力控制位置。

@@ -36,17 +36,42 @@ class LoadChecks(unittest.TestCase):
         points,faces = ring()
         order = np.random.default_rng(4).permutation(len(points))
         points = (points@R.T+shift)[order]
-        faces = np.argsort(order)[faces[::-1]]
+        # ring() winds like a shaft. This isolated material boundary encloses a bore.
+        faces = np.argsort(order)[faces[::-1, ::-1]]
         def select(rows,axis=R[:,2],radius=2.):
             return loads.bore_facets(points,rows,shift,axis,radius,[(0.,3.)],1e-6,.01)
         self.assertEqual(len(select(faces)),len(faces))
-        for patch in (faces[1:],np.vstack([faces,faces[:1,::-1]]),faces[:0]):
+        mixed = faces.copy()
+        mixed[3] = mixed[3, ::-1]
+        for patch in (faces[1:], np.vstack([faces,faces[:1,::-1]]), faces[:0], faces[:, ::-1], mixed):
             with self.assertRaises(ValueError):
                 select(patch)
         with self.assertRaises(ValueError):
             select(faces,R[:,0])
         with self.assertRaises(ValueError):
             select(faces,radius=2.1)
+
+    def test_owner_and_imported_patch_orientation(self):
+        points, shaft = ring()
+        radial = points[shaft].mean(axis=1)
+        radial[:, 2] = 0
+        radial /= np.linalg.norm(radial, axis=1)[:, None]
+        inward = loads.orient_exterior_patch(points, shaft, -radial)
+        self.assertTrue(np.array_equal(inward, shaft[:, ::-1]))
+        np.testing.assert_array_equal(loads.orient_exterior_patch(points, inward, -radial), inward)
+        with self.assertRaises(ValueError):
+            loads.orient_exterior_patch(points, shaft, np.vstack([radial[:1], -radial[1:]]))
+
+        def select(rows, tags, owner="lug-1"):
+            return loads.bore_facets(points, rows, [0, 0, 3], [0, 0, -1], 2., [(0., 3.)], 1e-6, .01,
+                                     facet_owners=tags, owner=owner)
+        tags = ["lug-1"]*len(shaft)
+        self.assertEqual(len(select(inward, tags)), len(shaft))
+        with self.assertRaises(ValueError):
+            select(loads.orient_exterior_patch(points, shaft, radial), tags)
+        for bad in (tags[:-1], ["lug-2"]*len(tags), ["lug-2"]+tags[1:], None):
+            with self.assertRaises(ValueError):
+                select(inward, bad)
 
     def test_eccentric_load_and_torsion(self):
         x,_ = ring()

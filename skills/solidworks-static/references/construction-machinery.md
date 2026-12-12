@@ -13,6 +13,7 @@ python -B scripts/machine_case.py $request --sha256 $approvedDigest --output $ne
 | 字段 | 约定 |
 | --- | --- |
 | schema | `box-cantilever-v1` |
+| purpose | 可选的非空用途说明，原文保留 |
 | section | length_mm、width_mm、height_mm、wall_mm、young_MPa、poisson、density_kg_m3 |
 | gravity_m_s2 | 世界系三分量加速度。随姿态旋转的是构件 |
 | poses | 非空列表。每个姿态有唯一 name、从局部到世界的 3×3 正交旋转 rotation、根部 translation_mm 及 forces |
@@ -20,6 +21,22 @@ python -B scripts/machine_case.py $request --sha256 $approvedDigest --output $ne
 | cylinder | 可选。每姿态支持一个油缸，给出世界系 base_mm、局部 local_eye_mm、bore_mm、rod_mm、cap_MPa、rod_MPa、unsupported_length_mm、effective_length_factor 和 young_MPa |
 
 液压推力按两个有效面积的压差求得。受压比限定为外露实心圆杆的 Euler 初筛。伸出长度、两端实际约束和缸筒导向应独立确定。模型不会由载荷反推液压回路压力或额定起重量。
+
+各层字段按上表精确匹配。仅采用字段名声明的单位。重复键、额外支承或质量项、`cylinders`、未知单位、布尔值充当数字、数值字符串、非有限量和错误维数均会停止运行。`forces` 必须是数组，无外加端载时可在有单缸的姿态中填空数组。所有端载和缸眼都要求局部 x 等于梁长。模型固定根部，自重由截面积、长度、密度和世界系加速度产生。输入摘要不能代替对缸数和实际作业载荷的确认。
+
+核对每个姿态的 `load_basis`。其中 `force_count` 只计显式端载，`cylinder_count` 取 0 或 1。`attachments` 按来源列出局部和世界坐标、世界系力及局部自由矩。另列缸参数、根部坐标、姿态、重心和自重。对梁的缸力只计缸眼一端。力用 N，输入自由矩用 N·mm，关于支承的输出合矩用 N·m。
+
+### 根部和全长正应力
+
+沿局部正 x 截面取拉为正，坐标以根部形心为原点。自由端距截面为 s = L − x，远端内力合量按 F + s w 和 M + eₓ × (s F + s² w / 2) 计算。正应力为 N/A + Mᵧ z/Iᵧ − M𝓏 y/I𝓏。四个外角各自的应力是 s 的二次或更低次多项式，核对两端及区间内的导数零点。扭转剪应力单列。
+
+`local.axial_stress.root` 与 `full_length` 分别给出根截面与全长的 `minimum`、`maximum`、`controlling`。各项保留带符号的 `stress_Pa` 和位置 `x_m, y_m, z_m`。绝对值并列时给出一个控制位置。`root_extreme_axial_Pa` 保留旧根截面绝对值口径，`extreme_axial_Pa` 现为全长最大绝对值。旧文件里的同名字段只代表根部。根弯矩被端力抵消时仍要检查跨中。
+
+### 孔壁网格的面向和归属
+
+`bore_facets` 要求三角片按右手序指向实体材料之外。孔内壁的外法向朝轴线，轴外壁相反。逐片与径向的夹角余弦须小于 −0.9，内部共边必须反向成对，两端环闭合且各自覆盖整周。粗糙片、开口、缺片、重片或混合片序均需先检查网格。裸数组仅用于已经隔离且确认外向的单实体。装配传入逐片 `facet_owners` 和批准的 `owner`，同一实例有多个体时用能唯一识别实例和实体的标识。候选壁包含别的归属时拒绝。
+
+独立曲面网格若采用参数面方向，先从封闭实体确认该面属于外边界，再在三角片质心投影处取得 CAD 单位法向。以法向两侧的材料内外判别确认外向。对每个 CAD 面调用 `orient_exterior_patch(xyz, triangles, outward_normals)`，只在整片与外法向一致相反时统一调整片序。输入法向与片法向夹角余弦绝对值要大于 0.9。混合或来源不明时停止。不得从目标孔轴反推所谓的外法向。孤立无向圆柱片不能证明材料在哪一侧。
 
 ## 其他可复用接口
 

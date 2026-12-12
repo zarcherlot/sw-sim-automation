@@ -69,6 +69,40 @@ def plate(length, width, thickness, young, nu, pressure, intervals):
                              anchor_reaction_N=pressure*width*thickness))
 
 
+def _box_stress(length, width, height, area, iy, iz, f, m, w):
+    """Signed normal stress on the positive x face, tension positive.
+
+    At distance s from the tip, sigma = N/A + My*z/Iy - Mz*y/Iz.
+    The field is affine in y,z and quadratic in s at each outer corner.
+    """
+    root, span = [], []
+    for y in (-width/2, width/2):
+        for z in (-height/2, height/2):
+            constant = f[0]/area + m[1]*z/iy - m[2]*y/iz
+            linear = w[0]/area - f[2]*z/iy - f[1]*y/iz
+            curvature = -w[2]*z/iy - w[1]*y/iz
+            stations = [length, 0.]
+            if curvature and abs(linear) < length*abs(curvature) and linear != 0:
+                stationary = -linear/curvature
+                if stationary > 0:
+                    stations.append(stationary)
+            for s in stations:
+                stress = constant+s*(linear+.5*s*curvature)
+                require(np.isfinite(stress), "Nonfinite axial stress")
+                point = dict(stress_Pa=stress, x_m=length-s, y_m=y, z_m=z)
+                span.append(point)
+                if s == length:
+                    root.append(point)
+
+    def extremes(points):
+        low = min(points, key=lambda p: p["stress_Pa"])
+        high = max(points, key=lambda p: p["stress_Pa"])
+        control = max((low, high), key=lambda p: abs(p["stress_Pa"]))
+        return dict(minimum=low, maximum=high, controlling=control, absolute_Pa=abs(control["stress_Pa"]))
+
+    return dict(root=extremes(root), full_length=extremes(span))
+
+
 def box_cantilever(length, width, height, wall, young, nu, tip_force, tip_moment, gravity_per_length):
     """Uniform closed box. Euler-Bernoulli bending, Bredt torsion. Local x along the boom."""
     forces = np.asarray([tip_force,tip_moment,gravity_per_length],float)
@@ -89,6 +123,8 @@ def box_cantilever(length, width, height, wall, young, nu, tip_force, tip_moment
     moment = m+np.cross(e,length*f+.5*length**2*w)
     displacement = (length**3*f/3+length**4*w/8+length**2*np.cross(m,e)/2)/(young*np.array([1,iz,iy]))
     displacement[0] = (f[0]*length+.5*length**2*w[0])/(young*area)
+    stress = _box_stress(length,width,height,area,iy,iz,f,m,w)
     return dict(support_force_N=-force,support_moment_Nm=-moment,tip_displacement_m=displacement,
                 twist_rad=m[0]*length/(shear*torsion),torsional_shear_Pa=m[0]/(2*enclosed*wall),
-                extreme_axial_Pa=abs(force[0])/area+abs(moment[1])*height/(2*iy)+abs(moment[2])*width/(2*iz))
+                axial_stress=stress, root_extreme_axial_Pa=stress["root"]["absolute_Pa"],
+                extreme_axial_Pa=stress["full_length"]["absolute_Pa"])
